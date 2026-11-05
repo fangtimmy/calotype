@@ -1,8 +1,12 @@
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{Error, Result};
 
+static NEXT_IMAGE_ID: AtomicU64 = AtomicU64::new(1);
+
 pub(crate) struct Image {
+    id: u64,
     width: u32,
     height: u32,
     pixels: Vec<f32>,
@@ -21,6 +25,7 @@ impl Image {
             )));
         }
         Ok(Self {
+            id: NEXT_IMAGE_ID.fetch_add(1, Ordering::Relaxed),
             width,
             height,
             pixels,
@@ -29,6 +34,10 @@ impl Image {
 
     pub(crate) fn width(&self) -> u32 {
         self.width
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     pub(crate) fn height(&self) -> u32 {
@@ -140,5 +149,12 @@ mod tests {
         let pixels = synthetic_pattern(10, 8);
         assert_eq!(pixels.len(), 10 * 8 * 4);
         assert!(pixels.chunks_exact(4).all(|pixel| pixel[3] == u16::MAX));
+    }
+
+    #[test]
+    fn images_have_unique_ids() {
+        let first = Image::new(1, 1, vec![0.0; 4]).unwrap();
+        let second = Image::new(1, 1, vec![0.0; 4]).unwrap();
+        assert_ne!(first.id(), second.id());
     }
 }

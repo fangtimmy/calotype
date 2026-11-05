@@ -194,6 +194,11 @@ Eviction policy considers:
 
 A cache miss must never trigger a silent precision or color-space downgrade.
 
+The initial implementation keeps one GPU texture for the most recently rendered
+decoded source. This removes the full-resolution upload from repeated previews
+while bounding the cache to one source image. Intermediate-node and multi-image
+LRU caches remain implementation work for a later phase.
+
 ## 11. Performance targets
 
 These are goals for a warm cache on a representative mid-range GPU. They are not

@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
@@ -132,6 +132,7 @@ struct GpuRenderer {
     exposure: Kernel,
     color_matrix: Kernel,
     output: Kernel,
+    source_cache: Mutex<Option<(u64, GpuImage)>>,
 }
 
 impl GpuRenderer {
@@ -181,6 +182,7 @@ impl GpuRenderer {
             exposure,
             color_matrix,
             output,
+            source_cache: Mutex::new(None),
         })
     }
 
@@ -326,12 +328,7 @@ impl GpuRenderer {
                 let pixels = synthetic_pattern(*width, *height);
                 self.upload_source(*width, *height, &pixels)
             }
-            Node::Decoded { image } => self.upload_float(
-                image.width(),
-                image.height(),
-                image.pixels(),
-                "decoded source",
-            ),
+            Node::Decoded { image } => self.decoded_source(image),
             Node::Exposure { input, ev } => {
                 let source = self.evaluate_image(graph, *input)?;
                 self.apply_exposure(&source, *ev)
@@ -352,6 +349,26 @@ impl GpuRenderer {
             .map(|value| *value as f32 / u16::MAX as f32)
             .collect();
         self.upload_float(width, height, &pixels, "synthetic source")
+    }
+
+    fn decoded_source(&self, image: &crate::source::Image) -> Result<GpuImage> {
+        let mut cache = self
+            .source_cache
+            .lock()
+            .map_err(|_| Error::render("source cache lock is poisoned"))?;
+        if let Some((id, cached)) = cache.as_ref()
+            && *id == image.id()
+        {
+            return Ok(cached.clone());
+        }
+        let uploaded = self.upload_float(
+            image.width(),
+            image.height(),
+            image.pixels(),
+            "decoded source",
+        )?;
+        *cache = Some((image.id(), uploaded.clone()));
+        Ok(uploaded)
     }
 
     fn upload_float(
@@ -561,6 +578,7 @@ impl GpuRenderer {
     }
 }
 
+#[derive(Clone)]
 struct GpuImage {
     texture: wgpu::Texture,
     width: u32,
