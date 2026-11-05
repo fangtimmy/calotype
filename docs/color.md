@@ -79,6 +79,13 @@ linear middle gray `0.18`. An amount of `0` is identity, negative values reduce
 contrast, and positive values expand it. Hue is preserved by scaling RGB with
 the luminance ratio. The operation does not clamp scene-linear highlights.
 
+The `log_tone_curve` node applies a piecewise-linear curve to Rec.2020 luminance
+in EV relative to linear middle gray `0.18`. A point `(0, 0)` is therefore middle
+gray; negative coordinates describe shadows and positive coordinates describe
+highlights. Input and output values are stops, so the identity curve is
+`[(-x, -x), (x, x)]`. The node holds the endpoint output outside the configured
+input range and preserves hue by scaling RGB with the resulting luminance ratio.
+
 ### 3.2 Encoded images
 
 JPEG, PNG, TIFF, HEIF, and other encoded inputs are converted to working color

@@ -71,6 +71,12 @@ def test_invalid_graph_inputs_fail_at_the_boundary() -> None:
     with pytest.raises(ValueError, match="contrast amount"):
         graph.contrast(source, amount=1.1)
 
+    with pytest.raises(ValueError, match="between 2 and 16"):
+        graph.log_tone_curve(source, points=[(0.0, 0.0)])
+
+    with pytest.raises(ValueError, match="strictly increasing"):
+        graph.log_tone_curve(source, points=[(1.0, 1.0), (1.0, 2.0)])
+
 
 def test_primary_color_nodes_render(tmp_path: Path) -> None:
     with ct.Engine() as engine:
@@ -89,6 +95,36 @@ def test_primary_color_nodes_render(tmp_path: Path) -> None:
 
         assert (result.width, result.height) == (120, 80)
         assert neutral_path.read_bytes() != desaturated_path.read_bytes()
+
+
+def test_log_tone_curve_preserves_identity_and_alters_tonality(tmp_path: Path) -> None:
+    with ct.Engine() as engine:
+        graph = ct.Graph()
+        source = graph.synthetic_pattern(width=240, height=160)
+        neutral = graph.output(source)
+        identity = graph.log_tone_curve(source, points=[(-16.0, -16.0), (16.0, 16.0)])
+        identity = graph.output(identity)
+        curved = graph.log_tone_curve(
+            source,
+            points=[
+                (-8.0, -9.0),
+                (-2.0, -2.6),
+                (0.0, 0.0),
+                (2.0, 2.7),
+                (8.0, 6.5),
+            ],
+        )
+        curved = graph.output(curved)
+
+        neutral_path = tmp_path / "neutral.png"
+        identity_path = tmp_path / "identity.png"
+        curved_path = tmp_path / "curved.png"
+        engine.render(neutral, long_edge=120).save(neutral_path)
+        engine.render(identity, long_edge=120).save(identity_path)
+        engine.render(curved, long_edge=120).save(curved_path)
+
+        assert identity_path.read_bytes() == neutral_path.read_bytes()
+        assert curved_path.read_bytes() != neutral_path.read_bytes()
 
 
 def test_closed_engine_cannot_render() -> None:

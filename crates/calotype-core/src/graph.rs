@@ -6,6 +6,7 @@ use crate::source::Image;
 use crate::{Error, Result};
 
 pub type NodeId = u32;
+pub const MAX_TONE_CURVE_POINTS: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ColorSpace {
@@ -53,6 +54,10 @@ pub(crate) enum Node {
         input: NodeId,
         amount: f32,
     },
+    LogToneCurve {
+        input: NodeId,
+        points: Vec<(f32, f32)>,
+    },
     Output {
         input: NodeId,
         color_space: ColorSpace,
@@ -68,6 +73,7 @@ impl Node {
                 | Self::Exposure { .. }
                 | Self::ColorMatrix { .. }
                 | Self::Contrast { .. }
+                | Self::LogToneCurve { .. }
         )
     }
 }
@@ -143,6 +149,12 @@ impl Graph {
         Ok(self.push(Node::Contrast { input, amount }))
     }
 
+    pub fn log_tone_curve(&mut self, input: NodeId, points: Vec<(f32, f32)>) -> Result<NodeId> {
+        self.require_image(input)?;
+        validate_tone_curve(&points)?;
+        Ok(self.push(Node::LogToneCurve { input, points }))
+    }
+
     pub fn output(&mut self, input: NodeId, color_space: ColorSpace) -> Result<NodeId> {
         self.require_image(input)?;
         Ok(self.push(Node::Output { input, color_space }))
@@ -167,7 +179,8 @@ impl Graph {
             Node::Decoded { image } => Ok((image.width(), image.height())),
             Node::Exposure { input, .. }
             | Node::ColorMatrix { input, .. }
-            | Node::Contrast { input, .. } => self.image_dimensions(*input),
+            | Node::Contrast { input, .. }
+            | Node::LogToneCurve { input, .. } => self.image_dimensions(*input),
             Node::Output { .. } => Err(Error::graph(format!(
                 "output node {id} cannot be used as an image input"
             ))),
@@ -187,4 +200,24 @@ impl Graph {
         self.nodes.push(node);
         id
     }
+}
+
+fn validate_tone_curve(points: &[(f32, f32)]) -> Result<()> {
+    if !(2..=MAX_TONE_CURVE_POINTS).contains(&points.len()) {
+        return Err(Error::graph(format!(
+            "tone curve requires between 2 and {MAX_TONE_CURVE_POINTS} points"
+        )));
+    }
+    if points
+        .iter()
+        .any(|(input, output)| !input.is_finite() || !output.is_finite())
+    {
+        return Err(Error::graph("tone curve points must be finite"));
+    }
+    if points.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+        return Err(Error::graph(
+            "tone curve input values must be strictly increasing",
+        ));
+    }
+    Ok(())
 }

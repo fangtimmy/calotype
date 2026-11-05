@@ -175,6 +175,18 @@ impl Graph {
         Ok(self.node(id))
     }
 
+    #[pyo3(signature = (image, *, points))]
+    fn log_tone_curve(&self, image: &Node, points: Vec<(f32, f32)>) -> PyResult<Node> {
+        self.ensure_same_graph(image)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .log_tone_curve(image.id, points)
+            .map_err(to_value_error)?;
+        Ok(self.node(id))
+    }
+
     #[pyo3(signature = (image, *, color_space="srgb"))]
     fn output(&self, image: &Node, color_space: &str) -> PyResult<Node> {
         self.ensure_same_graph(image)?;

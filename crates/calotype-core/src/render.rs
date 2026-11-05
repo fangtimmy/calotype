@@ -8,7 +8,7 @@ use image::ImageEncoder;
 use wgpu::util::DeviceExt;
 
 use crate::color::rec2020_to;
-use crate::graph::{ColorSpace, Graph, Node, NodeId};
+use crate::graph::{ColorSpace, Graph, MAX_TONE_CURVE_POINTS, Node, NodeId};
 use crate::source::synthetic_pattern;
 use crate::{Error, Result};
 
@@ -132,6 +132,7 @@ struct GpuRenderer {
     exposure: Kernel,
     color_matrix: Kernel,
     contrast: Kernel,
+    log_tone_curve: Kernel,
     output: Kernel,
     source_cache: Mutex<Option<(u64, GpuImage)>>,
 }
@@ -174,6 +175,7 @@ impl GpuRenderer {
         let exposure = Kernel::exposure(&device);
         let color_matrix = Kernel::color_matrix(&device);
         let contrast = Kernel::contrast(&device);
+        let log_tone_curve = Kernel::log_tone_curve(&device);
         let output = Kernel::output(&device);
 
         Ok(Self {
@@ -184,6 +186,7 @@ impl GpuRenderer {
             exposure,
             color_matrix,
             contrast,
+            log_tone_curve,
             output,
             source_cache: Mutex::new(None),
         })
@@ -343,6 +346,10 @@ impl GpuRenderer {
             Node::Contrast { input, amount } => {
                 let source = self.evaluate_image(graph, *input)?;
                 self.apply_contrast(&source, *amount)
+            }
+            Node::LogToneCurve { input, points } => {
+                let source = self.evaluate_image(graph, *input)?;
+                self.apply_log_tone_curve(&source, points)
             }
             Node::Output { .. } => {
                 Err(Error::render("output node cannot be evaluated as an image"))
@@ -576,6 +583,57 @@ impl GpuRenderer {
         Ok(destination)
     }
 
+    fn apply_log_tone_curve(&self, source: &GpuImage, points: &[(f32, f32)]) -> Result<GpuImage> {
+        let destination = self.create_float_texture(source.width, source.height, "log tone curve");
+        let mut params = ToneCurveParams {
+            points: [[0.0; 4]; MAX_TONE_CURVE_POINTS],
+            count: points.len() as u32,
+            _padding: [0; 3],
+        };
+        for (target, point) in params.points.iter_mut().zip(points) {
+            *target = [point.0, point.1, 0.0, 0.0];
+        }
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("log tone curve parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let source_view = source
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("log tone curve bind group"),
+            layout: &self.log_tone_curve.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: param_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(
+            &self.log_tone_curve,
+            &bind_group,
+            source.width,
+            source.height,
+            "log tone curve",
+        );
+        Ok(destination)
+    }
+
     fn dispatch(
         &self,
         kernel: &Kernel,
@@ -717,6 +775,24 @@ impl Kernel {
         )
     }
 
+    fn log_tone_curve(device: &wgpu::Device) -> Self {
+        let label = "log tone curve";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                storage_texture_entry(1, wgpu::TextureFormat::Rgba32Float),
+                uniform_entry(2),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            include_str!("shaders/log_tone_curve.wgsl"),
+            bind_group_layout,
+        )
+    }
+
     fn new(
         device: &wgpu::Device,
         label: &str,
@@ -806,6 +882,14 @@ struct ColorMatrixParams {
 struct ContrastParams {
     amount: f32,
     _padding: [f32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ToneCurveParams {
+    points: [[f32; 4]; MAX_TONE_CURVE_POINTS],
+    count: u32,
+    _padding: [u32; 3],
 }
 
 #[repr(C)]
