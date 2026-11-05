@@ -1,0 +1,109 @@
+{
+  "white_balance": {
+    "temperature": 4,
+    "tint": 4
+  },
+  "basic": {
+    "exposure": 0.2,
+    "contrast": 16,
+    "highlights": -25,
+    "shadows": 20,
+    "whites": 2,
+    "blacks": -3
+  },
+  "presence": {
+    "texture": 9,
+    "clarity": 14,
+    "dehaze": 20,
+    "vibrance": 10,
+    "saturation": -5,
+    "brilliance": 0
+  },
+  "tone_curve": {
+    "parametric": {
+      "shadows": 0,
+      "darks": 0,
+      "lights": 0,
+      "highlights": 0
+    },
+    "points": [
+      [0.0, 0.025],
+      [0.2, 0.19],
+      [0.5, 0.52],
+      [0.8, 0.83],
+      [1.0, 0.97]
+    ]
+  },
+  "color_mixer": {
+    "orange": {
+      "hue": 0,
+      "saturation": 14,
+      "luminance": 3
+    },
+    "yellow": {
+      "hue": 0,
+      "saturation": -12,
+      "luminance": 0
+    },
+    "green": {
+      "hue": 8,
+      "saturation": -12,
+      "luminance": 1
+    },
+    "aqua": {
+      "hue": 0,
+      "saturation": 4,
+      "luminance": 0
+    },
+    "blue": {
+      "hue": 0,
+      "saturation": 5,
+      "luminance": 0
+    }
+  },
+  "color_grading": {
+    "shadows": {
+      "hue": 210,
+      "saturation": 9,
+      "luminance": -2
+    },
+    "midtones": {
+      "hue": 38,
+      "saturation": 3,
+      "luminance": 0
+    },
+    "highlights": {
+      "hue": 215,
+      "saturation": 6,
+      "luminance": -2
+    },
+    "blending": 55,
+    "balance": 0
+  },
+  "detail": {
+    "sharpen_amount": 48,
+    "sharpen_radius": 0.9,
+    "sharpen_detail": 30,
+    "sharpen_masking": 50,
+    "nr_luminance": 8,
+    "nr_chroma": 6
+  },
+  "effects": {
+    "vignette_amount": -16,
+    "vignette_midpoint": 48,
+    "vignette_feather": 65,
+    "vignette_highlights": 25,
+    "grain_amount": 7,
+    "grain_size": 28,
+    "grain_roughness": 55
+  },
+  "geometry": {
+    "crop": [
+      0.08,
+      0.12,
+      0.92,
+      0.647
+    ],
+    "angle": 0
+  }
+}

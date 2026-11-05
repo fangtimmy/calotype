@@ -1,0 +1,72 @@
+{
+  "white_balance": {
+    "temperature": 3,
+    "tint": 5
+  },
+  "basic": {
+    "exposure": 0.12,
+    "contrast": 6,
+    "highlights": -18,
+    "shadows": 16,
+    "whites": -4,
+    "blacks": -5
+  },
+  "presence": {
+    "texture": 4,
+    "clarity": 8,
+    "dehaze": 15,
+    "vibrance": 12,
+    "saturation": -3,
+    "brilliance": 0
+  },
+  "color_mixer": {
+    "orange": {
+      "hue": 0,
+      "saturation": 6,
+      "luminance": 2
+    },
+    "yellow": {
+      "hue": 0,
+      "saturation": -6,
+      "luminance": 1
+    },
+    "green": {
+      "hue": 3,
+      "saturation": -5,
+      "luminance": 1
+    }
+  },
+  "color_grading": {
+    "shadows": {
+      "hue": 215,
+      "saturation": 4,
+      "luminance": 0
+    },
+    "midtones": {
+      "hue": 0,
+      "saturation": 0,
+      "luminance": 0
+    },
+    "highlights": {
+      "hue": 40,
+      "saturation": 3,
+      "luminance": 0
+    },
+    "blending": 50,
+    "balance": 0
+  },
+  "detail": {
+    "sharpen_amount": 40,
+    "sharpen_radius": 0.9,
+    "sharpen_detail": 25,
+    "sharpen_masking": 45,
+    "nr_luminance": 8,
+    "nr_chroma": 6
+  },
+  "effects": {
+    "vignette_amount": -8,
+    "vignette_midpoint": 50,
+    "vignette_feather": 60,
+    "vignette_highlights": 25
+  }
+}
