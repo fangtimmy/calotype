@@ -18,7 +18,7 @@ The API does not expose command strings, a REPL grammar, or a protocol parser.
 ## 2. Import shape
 
 ```python
-import photolab as pl
+import calotype as ct
 ```
 
 The top-level package exposes stable concepts and constructors. Lower-level
@@ -27,10 +27,10 @@ implementations remain private except where explicitly documented.
 Illustrative API:
 
 ```python
-with pl.Engine() as engine:
+with ct.Engine() as engine:
     photo = engine.open("input.nef")
 
-    graph = pl.Graph()
+    graph = ct.Graph()
     source = graph.source(photo)
     base = graph.exposure(source, ev=0.3)
     curve = graph.tone_curve(base, points=[(0, 0), (0.4, 0.35), (1, 1)])
@@ -46,7 +46,7 @@ with pl.Engine() as engine:
 The engine owns GPU and decoder resources.
 
 ```python
-with pl.Engine() as engine:
+with ct.Engine() as engine:
     ...
 ```
 
@@ -60,7 +60,7 @@ The default engine:
 Optional configuration should stay small and capability-oriented:
 
 ```python
-engine = pl.Engine(
+engine = ct.Engine(
     profile_paths=[...],
     memory_budget_mb=4096,
 )
@@ -99,7 +99,7 @@ The graph API creates nodes and returns typed handles. It does not execute work
 immediately.
 
 ```python
-graph = pl.Graph()
+graph = ct.Graph()
 source = graph.source(photo)
 adjusted = graph.exposure(source, ev=0.5)
 ```
@@ -179,8 +179,8 @@ This is a diagnostic escape hatch. It is not the default rendering path.
 Graphs serialize independently of Python objects:
 
 ```python
-graph.save("grade.photolab.json")
-restored = pl.Graph.load("grade.photolab.json")
+graph.save("grade.calotype.json")
+restored = ct.Graph.load("grade.calotype.json")
 ```
 
 Serialized graphs use stable node identifiers, typed ports, explicit parameter
@@ -194,7 +194,7 @@ Errors are Python exceptions with a stable base class:
 ```python
 try:
     photo = engine.open(path)
-except pl.UnsupportedFormatError as error:
+except ct.UnsupportedFormatError as error:
     print(error.format_hint)
 ```
 
@@ -215,7 +215,7 @@ fallback.
 
 An MCP server may later expose selected SDK operations as tools. It should:
 
-- Import `photolab`.
+- Import `calotype`.
 - Hold an `Engine` in process.
 - Translate protocol requests into SDK calls.
 - Return SDK-produced preview files or image content.

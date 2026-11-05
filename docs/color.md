@@ -30,6 +30,17 @@ The graph may explicitly transform to other spaces, including ACEScg, CIELAB,
 OKLab, or display-encoded spaces when a node requires them. The working-space
 default must not become an implicit global that bypasses port metadata.
 
+The initial built-in color spaces are:
+
+- Scene-linear Rec.2020.
+- Linear camera RGB before the camera-profile transform.
+- sRGB.
+- Display P3.
+
+Display P3 means the photographic D65 white point with the sRGB transfer
+function. DCI-P3 is a different cinema projection target and is not the initial
+"P3" output.
+
 ## 3. Input transforms
 
 ### 3.1 Camera RAW
@@ -57,7 +68,10 @@ a graph operation. Neither may silently overwrite the other.
 JPEG, PNG, TIFF, HEIF, and other encoded inputs are converted to working color
 before creative grading.
 
-- ICC profiles are honored when present.
+- Embedded ICC profiles are recognized when they identify a built-in supported
+  color space.
+- An unsupported ICC profile fails explicitly. It is never approximated with a
+  nearby built-in space.
 - Untagged sRGB data is treated as sRGB only when format conventions justify it.
 - Embedded previews are never mistaken for full image data.
 - 8-bit, 16-bit, and floating-point inputs retain their declared precision and
@@ -71,18 +85,22 @@ to guess.
 
 ## 4. Intermediate representation
 
-GPU image resources use a wide linear representation, initially `RGBA16Float`
-with `f32` shader arithmetic.
+GPU image resources use one wide linear representation: `RGBA32Float`, with
+`f32` shader arithmetic.
 
 Reasons:
 
-- Sufficient dynamic range for RAW highlights and aggressive grading.
-- Half-size storage compared with `RGBA32Float`.
-- Broad support across graphics backends.
-- No need to expose backend-specific texture formats in the public API.
+- One path avoids promotion rules, mixed-precision shader variants, and dual
+  cache formats.
+- Thirty-two-bit storage preserves scene-linear highlights and repeated
+  intermediate operations without visible half-precision quantization.
+- Tiled execution keeps memory bounded without requiring a second texture format.
+- Precision is not exposed as a public tuning knob.
 
-The engine may promote specific intermediates to higher precision when a node
-requires it. Precision requirements are part of node metadata and cache keys.
+Half-precision storage may be evaluated later as an internal, behavior-preserving
+optimization. It is adopted only if benchmarks show a material benefit and
+cross-platform conformance remains within tolerance. It does not create a
+second public precision mode.
 
 Clamping is an explicit output transform, not an intermediate default.
 
@@ -94,7 +112,8 @@ Supported transform categories should include:
 - Chromatic adaptation matrix.
 - Transfer function: linear, sRGB, gamma, PQ, HLG, and registered custom curves.
 - Camera profile: matrix, matrix plus LUT, or other documented characterization.
-- ICC profile transform at input/output boundaries.
+- ICC profile transforms at input/output boundaries when a supported profile is
+  available.
 - One-dimensional curve LUT.
 - Three-dimensional color LUT.
 - Display rendering or tone mapping.
@@ -163,6 +182,11 @@ LUT and profile files are versioned data resources, not node code.
 
 Creative LUTs are not a substitute for input color management. Their placement is
 defined by the graph.
+
+The initial implementation resolves built-in sRGB and Display P3 profiles
+directly. Arbitrary ICC profile support may later add LittleCMS behind the same
+transform boundary if real inputs require it; it is not part of the initial
+dependency stack.
 
 ## 10. Scopes and analysis
 

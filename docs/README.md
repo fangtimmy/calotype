@@ -47,6 +47,8 @@ The following rules apply throughout the documentation:
 - [ADR 0002: wgpu as the GPU boundary](decisions/0002-wgpu.md)
 - [ADR 0003: Free-form typed image DAG](decisions/0003-typed-dag.md)
 - [ADR 0004: No UI, CLI, or protocol in the engine](decisions/0004-no-ui-cli-or-protocol-core.md)
+- [ADR 0005: Decoder boundary and profile data](decisions/0005-decoder-boundary.md)
+- [ADR 0006: rawler as the initial RAW decoder](decisions/0006-rawler-decoder.md)
 
 ## Documentation status
 

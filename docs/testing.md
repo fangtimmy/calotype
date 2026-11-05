@@ -10,7 +10,7 @@ The strategy has four layers:
 
 1. Pure unit tests.
 2. Graph and SDK integration tests.
-3. Cross-platform and cross-decoder conformance tests.
+3. Cross-platform and decoder/profile conformance tests.
 4. Performance and memory benchmarks.
 
 ## 2. Synthetic-first fixtures
@@ -76,7 +76,8 @@ Cover:
 - Known input/output matrices.
 - Round trips where mathematically valid.
 - Camera profile fixtures independent of one camera.
-- ICC input and output.
+- Built-in sRGB and Display P3 profile input and output.
+- Explicit failure for unsupported ICC profiles.
 - LUT interpolation.
 - Out-of-gamut and clipping behavior.
 - Output dither and bit-depth policy.

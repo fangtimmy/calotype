@@ -2,32 +2,33 @@
 
 ## 1. System boundary
 
-photolab is an embeddable image-grading engine with one public surface: the
+calotype is an embeddable image-grading engine with one public surface: the
 Python SDK.
 
-The SDK is not a wrapper around a separate executable. Importing `photolab` loads
+The SDK is not a wrapper around a separate executable. Importing `calotype` loads
 a native extension and creates an engine in the current Python process. Images,
 graphs, caches, and GPU resources remain inside that process.
 
 ```text
 user or AI-written Python
-            |
-            v
-       photolab SDK
-            |
-       PyO3 binding
-            |
-            v
-       Rust engine
-   +--------+---------+----------+
-   |                  |          |
- input/camera       image graph  color
-   |                  |          |
-   +--------+---------+----------+
+             |
+             v
+       calotype SDK
+             |
+        PyO3 binding
+             |
+             v
+        Rust engine
+   +--------+---------+---------+
+   |                  |         |
+ rawler and          image     color
+ encoded input        graph
+   |                  |         |
+   +--------+---------+---------+
             |
           wgpu
             |
-   Metal / Vulkan / other backend
+  Metal / Vulkan / other backend
 ```
 
 No network service, editing daemon, command interpreter, or second process is
@@ -267,6 +268,23 @@ GPU layer
 
 Lower layers never import or call upward into Python. Platform names do not
 appear in engine or node code.
+
+The initial implementation stack is deliberately small:
+
+| Layer | Choice |
+| --- | --- |
+| Python orchestration | Python SDK managed with `uv` |
+| Native binding | PyO3, packaged with `maturin` |
+| Engine | Rust 1.89 minimum, Rust 2024 edition |
+| RAW input | rawler `0.8.0`, pinned exactly |
+| Encoded input | `image` 0.25 for the supported JPEG, PNG, and TIFF subset |
+| Color | Built-in transforms for the supported color spaces |
+| GPU | `wgpu` and shared WGSL |
+
+OpenColorIO, LittleCMS, a second RAW decoder, and C++ native dependencies are
+not part of the initial stack. They are added only when a concrete supported
+input requires them and the additional packaging and semantic complexity is
+accepted in a new decision record.
 
 ## 12. Extensibility rules
 

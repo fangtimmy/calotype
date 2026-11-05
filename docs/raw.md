@@ -135,6 +135,11 @@ The decoder boundary is intentionally narrow:
 Supporting a new camera family should add decoder/profile data, not modify the
 graph compiler or Python API.
 
+The initial RAW implementation uses rawler pinned to one exact release. See
+[ADR 0006](decisions/0006-rawler-decoder.md). Rawler supplies RAW pixels,
+metadata, demosaicing, and a linear image. Its built-in display rendering is not
+calotype's final look pipeline.
+
 ## 8. Demosaicing
 
 Demosaicing is a quality-critical operation and must be selectable by policy:
@@ -254,5 +259,8 @@ the generic model:
 - LinearRaw and demosaiced RGB paths.
 - Explicit profile lookup.
 - Typed failure for unsupported files.
+- rawler as the only linked RAW decoder.
+- Built-in sRGB and Display P3 profile resolution.
+- Explicit failure for unsupported ICC profiles.
 
 Adding a new decoder or profile pack must not require a graph schema change.

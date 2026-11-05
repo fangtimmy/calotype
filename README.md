@@ -1,9 +1,9 @@
-# photolab
+# calotype
 
 **Status:** documentation-first rewrite. This branch contains the project contracts
 and architecture, not an implementation yet.
 
-photolab is a local, deterministic, non-destructive image color-grading engine
+calotype is a local, deterministic, non-destructive image color-grading engine
 designed to be driven by AI-written Python programs.
 
 The public contract is a Python SDK. The image-processing core is implemented in
@@ -14,11 +14,11 @@ be an optional adapter over the Python SDK, not part of the engine.
 ## Product shape
 
 ```python
-import photolab as pl
+import calotype as ct
 
-with pl.Engine() as engine:
+with ct.Engine() as engine:
     photo = engine.open("input.dng")
-    graph = pl.Graph()
+    graph = ct.Graph()
 
     source = graph.source(photo)
     balanced = graph.white_balance(source, temperature=5200, tint=8)
@@ -44,6 +44,8 @@ This example describes the intended API shape, not implemented behavior.
   explicit input, working-space, and output transforms.
 - **GPU first.** Rendering, masks, curves, and compositing run on the GPU through
   one cross-platform abstraction.
+- **One numeric path.** Image intermediates use `RGBA32Float`; there is no public
+  or platform-specific half-precision path.
 - **One implementation path.** macOS and Linux share the same Rust source,
   shaders, and Python API. The GPU backend (Metal, Vulkan, or another supported
   backend) is selected at runtime by `wgpu`.
@@ -75,9 +77,9 @@ PyO3 boundary
         |
         v
 Rust engine
-  +-- input decoding and camera profiles
+  +-- rawler and encoded-image decoding
+  +-- camera profiles and built-in color transforms
   +-- typed image graph
-  +-- color management
   +-- scheduling, caching, and resource lifetime
         |
         v

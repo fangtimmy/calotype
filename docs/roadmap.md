@@ -35,9 +35,10 @@ Deliverables:
 
 - Rust workspace and Python package.
 - PyO3 extension built with `maturin`.
+- `uv`-managed Python development environment.
 - `Engine`, `Graph`, `Node`, and `RenderResult` skeleton.
 - `wgpu` initialization and adapter diagnostics.
-- Synthetic 16-bit source image.
+- Synthetic 16-bit source image with `RGBA32Float` GPU intermediates.
 - Exposure and output-transform nodes.
 - JPEG/PNG preview export.
 - Python type stubs and one executable example.
@@ -75,12 +76,14 @@ Deliverables:
 
 - Content-based format probing.
 - Normalized input metadata.
-- Encoded image decoders with ICC handling.
+- Encoded image support for JPEG, PNG, and TIFF with built-in profile handling.
 - RAW decoder boundary.
+- rawler pinned to an exact version as the only RAW decoder.
 - Bayer CFA and LinearRaw paths.
 - Dynamic black/white levels and active-area handling.
 - Camera profile data lookup.
 - Missing-profile and unsupported-format errors.
+- Explicit failure for unsupported ICC profiles.
 - Multi-manufacturer test fixtures.
 
 Exit criteria:

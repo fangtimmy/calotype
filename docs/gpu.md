@@ -61,7 +61,8 @@ conditionals.
 
 Each render plan declares requirements such as:
 
-- `rgba16float` storage access.
+- `rgba32float` texture access.
+- `float32-filterable` sampling where a node performs interpolated sampling.
 - Single-channel mask storage.
 - 3D texture support for LUTs.
 - Maximum texture size sufficient for the requested image or tile.
@@ -81,16 +82,17 @@ Initial image resources:
 
 | Resource | Format | Notes |
 | --- | --- | --- |
-| Color image | `RGBA16Float` | Linear, unclamped, alpha reserved for composition |
-| Mask | `R16Float` | Scalar coverage, no color transform |
-| LUT 1D | `R32Float` or `RGBA16Float` | Curve interpolation |
-| LUT 3D | `RGBA16Float` or backend-supported equivalent | Color transform |
+| Color image | `RGBA32Float` | Linear, unclamped, alpha reserved for composition |
+| Mask | `R32Float` | Scalar coverage, no color transform |
+| LUT 1D | `R32Float` | Curve interpolation |
+| LUT 3D | `RGBA32Float` | Color transform |
 | Readback preview | `RGBA8UnormSrgb` or encoded bytes | Final display path |
 
-Shader arithmetic uses `f32` where practical. The engine does not require shader
-`f16` support in the portable base profile.
+Shader arithmetic and intermediate storage both use `f32`. The portable base
+profile does not require shader `f16` support.
 
-Precision changes are explicit in node metadata and cache keys.
+There is no public precision setting. An internal behavior-preserving storage
+optimization must invalidate affected cache entries.
 
 ## 6. Render plan
 
