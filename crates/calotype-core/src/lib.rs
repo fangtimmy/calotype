@@ -3,9 +3,11 @@
 mod color;
 mod error;
 mod graph;
+mod raw;
 mod render;
 mod source;
 
 pub use error::{Error, Result};
 pub use graph::{ColorSpace, Graph, NodeId};
+pub use raw::Photo;
 pub use render::{AdapterInfo, Engine, Frame};

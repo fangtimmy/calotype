@@ -323,6 +323,12 @@ impl GpuRenderer {
                 let pixels = synthetic_pattern(*width, *height);
                 self.upload_source(*width, *height, &pixels)
             }
+            Node::Decoded { image } => self.upload_float(
+                image.width(),
+                image.height(),
+                image.pixels(),
+                "decoded source",
+            ),
             Node::Exposure { input, ev } => {
                 let source = self.evaluate_image(graph, *input)?;
                 self.apply_exposure(&source, *ev)
@@ -338,8 +344,35 @@ impl GpuRenderer {
             .iter()
             .map(|value| *value as f32 / u16::MAX as f32)
             .collect();
+        self.upload_float(width, height, &pixels, "synthetic source")
+    }
+
+    fn upload_float(
+        &self,
+        width: u32,
+        height: u32,
+        pixels: &[f32],
+        label: &str,
+    ) -> Result<GpuImage> {
+        let row_bytes = width
+            .checked_mul(16)
+            .ok_or_else(|| Error::render("source row size overflow"))?;
+        let padded_row_bytes = row_bytes.div_ceil(COPY_ROW_ALIGNMENT) * COPY_ROW_ALIGNMENT;
+        let upload_data = if padded_row_bytes == row_bytes {
+            Cow::Borrowed(bytemuck::cast_slice(pixels))
+        } else {
+            let mut padded = vec![0_u8; padded_row_bytes as usize * height as usize];
+            let source = bytemuck::cast_slice::<f32, u8>(pixels);
+            for row in 0..height as usize {
+                let source_start = row * row_bytes as usize;
+                let target_start = row * padded_row_bytes as usize;
+                padded[target_start..target_start + row_bytes as usize]
+                    .copy_from_slice(&source[source_start..source_start + row_bytes as usize]);
+            }
+            Cow::Owned(padded)
+        };
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("synthetic source"),
+            label: Some(label),
             size: extent(width, height),
             mip_level_count: 1,
             sample_count: 1,
@@ -355,10 +388,10 @@ impl GpuRenderer {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            bytemuck::cast_slice(&pixels),
+            &upload_data,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(width * 16),
+                bytes_per_row: Some(padded_row_bytes),
                 rows_per_image: Some(height),
             },
             extent(width, height),

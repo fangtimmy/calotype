@@ -1,3 +1,55 @@
+use std::fmt;
+
+use crate::{Error, Result};
+
+pub(crate) struct Image {
+    width: u32,
+    height: u32,
+    pixels: Vec<f32>,
+}
+
+impl Image {
+    pub(crate) fn new(width: u32, height: u32, pixels: Vec<f32>) -> Result<Self> {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| Error::decode("decoded image dimensions overflow address space"))?;
+        if pixels.len() != expected {
+            return Err(Error::decode(format!(
+                "decoded image has {} values; expected {expected}",
+                pixels.len()
+            )));
+        }
+        Ok(Self {
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    pub(crate) fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub(crate) fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub(crate) fn pixels(&self) -> &[f32] {
+        &self.pixels
+    }
+}
+
+impl fmt::Debug for Image {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Image")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
+    }
+}
+
 pub(crate) fn synthetic_pattern(width: u32, height: u32) -> Vec<u16> {
     let mut pixels = vec![0_u16; width as usize * height as usize * 4];
 

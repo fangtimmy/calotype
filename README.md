@@ -1,8 +1,9 @@
 # calotype
 
-**Status:** early implementation. The first native vertical slice renders a
-synthetic 16-bit source through a Rust graph on `wgpu`, then exports PNG or JPEG.
-RAW ingestion and broader grading nodes are not implemented yet.
+**Status:** early implementation. The native vertical slice decodes camera RAW,
+takes it into linear Rec.2020 with camera balancing and profiling, grades it
+through a Rust graph on `wgpu`, then exports PNG or JPEG. The grading node set is
+still intentionally small.
 
 calotype is a local, deterministic, non-destructive image color-grading engine
 designed to be driven by AI-written Python programs.
@@ -18,8 +19,10 @@ be an optional adapter over the Python SDK, not part of the engine.
 import calotype as ct
 
 with ct.Engine() as engine:
+    photo = engine.open("input.ARW")
+
     graph = ct.Graph()
-    source = graph.synthetic_pattern(width=1600, height=1000)
+    source = graph.source(photo)
     exposed = graph.exposure(source, ev=0.35)
     output = graph.output(exposed, color_space="display-p3")
 
@@ -34,7 +37,8 @@ contract, including features that are not implemented yet.
 
 ```bash
 uv sync
-uv run maturin develop
+uv run maturin develop --release
+uv run python examples/raw_preview.py input.ARW
 uv run python examples/synthetic_preview.py
 uv run pytest
 cargo test

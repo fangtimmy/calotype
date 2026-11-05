@@ -101,6 +101,11 @@ Cover:
 The private validation corpus may be broad, but committed fixtures must be small
 and legally distributable.
 
+The first RAW implementation is manually checked against a private camera corpus
+for metadata, orientation, visual sanity, and preview latency. Those local files
+are not repository dependencies; automated tests cover decoder failure at the SDK
+boundary until small redistributable RAW fixtures are added.
+
 ### 3.6 GPU tests
 
 Cover:

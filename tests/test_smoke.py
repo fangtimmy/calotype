@@ -71,3 +71,11 @@ def test_closed_engine_cannot_render() -> None:
 
     with pytest.raises(RuntimeError, match="closed"):
         engine.render(output)
+
+
+def test_open_missing_file_reports_decode_error(tmp_path: Path) -> None:
+    with (
+        ct.Engine() as engine,
+        pytest.raises(RuntimeError, match="failed to open RAW file"),
+    ):
+        engine.open(tmp_path / "missing.arw")

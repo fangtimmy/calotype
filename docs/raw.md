@@ -137,8 +137,10 @@ graph compiler or Python API.
 
 The initial RAW implementation uses rawler pinned to one exact release. See
 [ADR 0006](decisions/0006-rawler-decoder.md). Rawler supplies RAW pixels,
-metadata, demosaicing, and a linear image. Its built-in display rendering is not
-calotype's final look pipeline.
+metadata, and demosaicing. calotype applies the as-shot white balance, adapts the
+camera matrix to D65 when necessary, and maps camera RGB into linear Rec.2020.
+Rawler's built-in sRGB rendering is not used, so its display look cannot leak
+into the graph.
 
 ## 8. Demosaicing
 

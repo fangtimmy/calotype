@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use calotype_core::{ColorSpace, Engine as CoreEngine, Frame, Graph as CoreGraph, NodeId};
+use calotype_core::{
+    ColorSpace, Engine as CoreEngine, Frame, Graph as CoreGraph, NodeId, Photo as CorePhoto,
+};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
@@ -54,6 +56,16 @@ impl Engine {
     #[getter]
     fn adapter_info(&self) -> BTreeMap<String, String> {
         self.adapter_info.clone()
+    }
+
+    fn open(&self, py: Python<'_>, path: PathBuf) -> PyResult<Photo> {
+        self.inner
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("engine is closed"))?;
+        let photo = py
+            .detach(|| CorePhoto::open(path))
+            .map_err(to_runtime_error)?;
+        Ok(Photo { inner: photo })
     }
 
     #[pyo3(signature = (output, *, long_edge=None))]
@@ -106,6 +118,15 @@ impl Graph {
         Ok(self.node(id))
     }
 
+    fn source(&self, photo: &Photo) -> PyResult<Node> {
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .source(&photo.inner);
+        Ok(self.node(id))
+    }
+
     #[pyo3(signature = (image, *, ev))]
     fn exposure(&self, image: &Node, ev: f32) -> PyResult<Node> {
         self.ensure_same_graph(image)?;
@@ -148,6 +169,89 @@ impl Graph {
                 "node belongs to a different graph instance",
             ))
         }
+    }
+}
+
+#[pyclass(module = "calotype._native")]
+#[derive(Clone)]
+struct Photo {
+    inner: CorePhoto,
+}
+
+#[pymethods]
+impl Photo {
+    #[getter]
+    fn width(&self) -> u32 {
+        self.inner.width()
+    }
+
+    #[getter]
+    fn height(&self) -> u32 {
+        self.inner.height()
+    }
+
+    #[getter]
+    fn format(&self) -> &str {
+        self.inner.format()
+    }
+
+    #[getter]
+    fn decoder(&self) -> &'static str {
+        self.inner.decoder()
+    }
+
+    #[getter]
+    fn camera_make(&self) -> &str {
+        self.inner.camera_make()
+    }
+
+    #[getter]
+    fn camera_model(&self) -> &str {
+        self.inner.camera_model()
+    }
+
+    #[getter]
+    fn lens_model(&self) -> Option<&str> {
+        self.inner.lens_model()
+    }
+
+    #[getter]
+    fn orientation(&self) -> Option<u16> {
+        self.inner.orientation()
+    }
+
+    #[getter]
+    fn metadata(&self) -> BTreeMap<String, String> {
+        let mut metadata = BTreeMap::from([
+            ("decoder".to_string(), self.inner.decoder().to_string()),
+            ("format".to_string(), self.inner.format().to_string()),
+            (
+                "camera_make".to_string(),
+                self.inner.camera_make().to_string(),
+            ),
+            (
+                "camera_model".to_string(),
+                self.inner.camera_model().to_string(),
+            ),
+        ]);
+        if let Some(lens_model) = self.inner.lens_model() {
+            metadata.insert("lens_model".to_string(), lens_model.to_string());
+        }
+        if let Some(orientation) = self.inner.orientation() {
+            metadata.insert("orientation".to_string(), orientation.to_string());
+        }
+        metadata
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "<calotype.Photo format={} camera={} {} size={}x{}>",
+            self.inner.format(),
+            self.inner.camera_make(),
+            self.inner.camera_model(),
+            self.inner.width(),
+            self.inner.height()
+        )
     }
 }
 
@@ -202,6 +306,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Engine>()?;
     module.add_class::<Graph>()?;
     module.add_class::<Node>()?;
+    module.add_class::<Photo>()?;
     module.add_class::<RenderResult>()?;
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())

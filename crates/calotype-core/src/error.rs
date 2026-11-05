@@ -6,6 +6,8 @@ pub enum Error {
     Graph(String),
     #[error("render error: {0}")]
     Render(String),
+    #[error("decode error: {0}")]
+    Decode(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("image encoding error: {0}")]
@@ -21,5 +23,9 @@ impl Error {
 
     pub(crate) fn render(message: impl fmt::Display) -> Self {
         Self::Render(message.to_string())
+    }
+
+    pub(crate) fn decode(message: impl fmt::Display) -> Self {
+        Self::Decode(message.to_string())
     }
 }

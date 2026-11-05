@@ -9,5 +9,6 @@ bytemuck.workspace = true
 image.workspace = true
 moxcms.workspace = true
 pollster.workspace = true
+rawler.workspace = true
 thiserror.workspace = true
 wgpu.workspace = true

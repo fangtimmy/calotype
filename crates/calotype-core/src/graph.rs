@@ -1,3 +1,7 @@
+use std::sync::Arc;
+
+use crate::Photo;
+use crate::source::Image;
 use crate::{Error, Result};
 
 pub type NodeId = u32;
@@ -33,6 +37,9 @@ pub(crate) enum Node {
         width: u32,
         height: u32,
     },
+    Decoded {
+        image: Arc<Image>,
+    },
     Exposure {
         input: NodeId,
         ev: f32,
@@ -45,7 +52,10 @@ pub(crate) enum Node {
 
 impl Node {
     fn is_image(&self) -> bool {
-        matches!(self, Self::Synthetic { .. } | Self::Exposure { .. })
+        matches!(
+            self,
+            Self::Synthetic { .. } | Self::Decoded { .. } | Self::Exposure { .. }
+        )
     }
 }
 
@@ -67,6 +77,12 @@ impl Graph {
             return Err(Error::graph("synthetic image exceeds the 8192-pixel limit"));
         }
         Ok(self.push(Node::Synthetic { width, height }))
+    }
+
+    pub fn source(&mut self, photo: &Photo) -> NodeId {
+        self.push(Node::Decoded {
+            image: photo.image(),
+        })
     }
 
     pub fn exposure(&mut self, input: NodeId, ev: f32) -> Result<NodeId> {
@@ -98,6 +114,7 @@ impl Graph {
     pub(crate) fn image_dimensions(&self, id: NodeId) -> Result<(u32, u32)> {
         match self.node(id)? {
             Node::Synthetic { width, height } => Ok((*width, *height)),
+            Node::Decoded { image } => Ok((image.width(), image.height())),
             Node::Exposure { input, .. } => self.image_dimensions(*input),
             Node::Output { .. } => Err(Error::graph(format!(
                 "output node {id} cannot be used as an image input"
