@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use crate::Photo;
+use crate::color;
 use crate::source::Image;
 use crate::{Error, Result};
 
@@ -44,6 +45,10 @@ pub(crate) enum Node {
         input: NodeId,
         ev: f32,
     },
+    ColorMatrix {
+        input: NodeId,
+        matrix: [[f32; 3]; 3],
+    },
     Output {
         input: NodeId,
         color_space: ColorSpace,
@@ -54,7 +59,10 @@ impl Node {
     fn is_image(&self) -> bool {
         matches!(
             self,
-            Self::Synthetic { .. } | Self::Decoded { .. } | Self::Exposure { .. }
+            Self::Synthetic { .. }
+                | Self::Decoded { .. }
+                | Self::Exposure { .. }
+                | Self::ColorMatrix { .. }
         )
     }
 }
@@ -93,6 +101,35 @@ impl Graph {
         Ok(self.push(Node::Exposure { input, ev }))
     }
 
+    pub fn white_balance(&mut self, input: NodeId, temperature: f32, tint: f32) -> Result<NodeId> {
+        self.require_image(input)?;
+        if !temperature.is_finite() || !(2000.0..=25000.0).contains(&temperature) {
+            return Err(Error::graph(
+                "white-balance temperature must be between 2000 and 25000 kelvin",
+            ));
+        }
+        if !tint.is_finite() || !(-100.0..=100.0).contains(&tint) {
+            return Err(Error::graph(
+                "white-balance tint must be between -100 and 100",
+            ));
+        }
+        Ok(self.push(Node::ColorMatrix {
+            input,
+            matrix: color::white_balance_matrix(temperature, tint),
+        }))
+    }
+
+    pub fn saturation(&mut self, input: NodeId, amount: f32) -> Result<NodeId> {
+        self.require_image(input)?;
+        if !amount.is_finite() || !(0.0..=4.0).contains(&amount) {
+            return Err(Error::graph("saturation amount must be between 0 and 4"));
+        }
+        Ok(self.push(Node::ColorMatrix {
+            input,
+            matrix: color::saturation_matrix(amount),
+        }))
+    }
+
     pub fn output(&mut self, input: NodeId, color_space: ColorSpace) -> Result<NodeId> {
         self.require_image(input)?;
         Ok(self.push(Node::Output { input, color_space }))
@@ -115,7 +152,9 @@ impl Graph {
         match self.node(id)? {
             Node::Synthetic { width, height } => Ok((*width, *height)),
             Node::Decoded { image } => Ok((image.width(), image.height())),
-            Node::Exposure { input, .. } => self.image_dimensions(*input),
+            Node::Exposure { input, .. } | Node::ColorMatrix { input, .. } => {
+                self.image_dimensions(*input)
+            }
             Node::Output { .. } => Err(Error::graph(format!(
                 "output node {id} cannot be used as an image input"
             ))),

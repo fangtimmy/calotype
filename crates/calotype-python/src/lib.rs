@@ -139,6 +139,30 @@ impl Graph {
         Ok(self.node(id))
     }
 
+    #[pyo3(signature = (image, *, temperature=6500.0, tint=0.0))]
+    fn white_balance(&self, image: &Node, temperature: f32, tint: f32) -> PyResult<Node> {
+        self.ensure_same_graph(image)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .white_balance(image.id, temperature, tint)
+            .map_err(to_value_error)?;
+        Ok(self.node(id))
+    }
+
+    #[pyo3(signature = (image, *, amount=1.0))]
+    fn saturation(&self, image: &Node, amount: f32) -> PyResult<Node> {
+        self.ensure_same_graph(image)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .saturation(image.id, amount)
+            .map_err(to_value_error)?;
+        Ok(self.node(id))
+    }
+
     #[pyo3(signature = (image, *, color_space="srgb"))]
     fn output(&self, image: &Node, color_space: &str) -> PyResult<Node> {
         self.ensure_same_graph(image)?;

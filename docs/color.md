@@ -63,6 +63,17 @@ sensor values
 An as-shot white balance is metadata. A user-requested creative white balance is
 a graph operation. Neither may silently overwrite the other.
 
+The initial `white_balance` node has `6500 K` and tint `0` as its identity point.
+It follows the photographic convention: lower temperatures make the result
+cooler, higher temperatures make it warmer, and positive tint moves toward
+magenta. The node builds a daylight-locus white point, applies a Bradford
+adaptation back to D65, and converts that transform into the linear Rec.2020
+working space. Temperature is limited to `2000..25000 K` and tint to `-100..100`.
+
+The initial `saturation` node mixes each pixel toward Rec.2020 luminance. An
+amount of `1` is identity and `0` produces a neutral image. Values above `1`
+increase distance from the luminance axis without clipping intermediate values.
+
 ### 3.2 Encoded images
 
 JPEG, PNG, TIFF, HEIF, and other encoded inputs are converted to working color

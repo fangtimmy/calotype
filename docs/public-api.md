@@ -32,8 +32,10 @@ with ct.Engine() as engine:
 
     graph = ct.Graph()
     source = graph.source(photo)
-    base = graph.exposure(source, ev=0.3)
-    curve = graph.tone_curve(base, points=[(0, 0), (0.4, 0.35), (1, 1)])
+    balanced = graph.white_balance(source, temperature=5200, tint=5)
+    base = graph.exposure(balanced, ev=0.3)
+    saturated = graph.saturation(base, amount=1.1)
+    curve = graph.tone_curve(saturated, points=[(0, 0), (0.4, 0.35), (1, 1)])
     output = graph.output(curve, color_space="display-p3")
 
     result = engine.render(output, long_edge=2400)
@@ -106,6 +108,15 @@ adjusted = graph.exposure(source, ev=0.5)
 
 Operations are added in any order. Node creation does not imply a global
 pipeline. See [node-graph.md](node-graph.md).
+
+Implemented numerical nodes currently include:
+
+| Method | Parameters | Semantics |
+| --- | --- | --- |
+| `graph.exposure(image, ev=...)` | Finite EV | Linear-light exposure scale |
+| `graph.white_balance(image, temperature=..., tint=...)` | Kelvin and tint | Creative D65-relative adaptation |
+| `graph.saturation(image, amount=...)` | `0..4`, identity `1` | Rec.2020 luminance-axis mix |
+| `graph.output(image, color_space=...)` | `srgb`, `display-p3` | Display encoding and ICC metadata |
 
 The SDK should offer concise helpers for common sequences, but helpers must be
 ordinary graph builders. There must be no hidden undeletable nodes.

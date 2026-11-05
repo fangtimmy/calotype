@@ -18,12 +18,106 @@ const DISPLAY_P3_TO_XYZ: [[f32; 3]; 3] = [
     [0.000_000, 0.045_113, 1.043_944],
 ];
 
+const D65_XY: [f32; 2] = [0.312_71, 0.329_02];
+
+const BRADFORD: [[f32; 3]; 3] = [
+    [0.895_1, 0.266_4, -0.161_4],
+    [-0.750_2, 1.713_5, 0.036_7],
+    [0.038_9, -0.068_5, 1.029_6],
+];
+
+const BRADFORD_INVERSE: [[f32; 3]; 3] = [
+    [0.986_992_9, -0.147_054_3, 0.159_962_7],
+    [0.432_305_3, 0.518_360_3, 0.049_291_2],
+    [-0.008_528_7, 0.040_042_8, 0.968_486_7],
+];
+
 pub(crate) fn rec2020_to(color_space: ColorSpace) -> [[f32; 3]; 3] {
     let target_to_xyz = match color_space {
         ColorSpace::Srgb => SRGB_TO_XYZ,
         ColorSpace::DisplayP3 => DISPLAY_P3_TO_XYZ,
     };
     multiply(inverse(target_to_xyz), REC2020_TO_XYZ)
+}
+
+pub(crate) fn white_balance_matrix(temperature: f32, tint: f32) -> [[f32; 3]; 3] {
+    let [x, y] = temperature_tint_xy(temperature, tint);
+    let target_white = [x / y, 1.0, (1.0 - x - y) / y];
+    let d65_white = [
+        D65_XY[0] / D65_XY[1],
+        1.0,
+        (1.0 - D65_XY[0] - D65_XY[1]) / D65_XY[1],
+    ];
+    let adaptation = bradford_adaptation(target_white, d65_white);
+    multiply(
+        multiply(inverse(REC2020_TO_XYZ), adaptation),
+        REC2020_TO_XYZ,
+    )
+}
+
+pub(crate) fn saturation_matrix(amount: f32) -> [[f32; 3]; 3] {
+    const REC2020_LUMA: [f32; 3] = [0.262_7, 0.677_998, 0.059_302];
+    let mut matrix = [[0.0; 3]; 3];
+    for (row, values) in matrix.iter_mut().enumerate() {
+        for (column, value) in values.iter_mut().enumerate() {
+            *value = REC2020_LUMA[column] * (1.0 - amount);
+            if row == column {
+                *value += amount;
+            }
+        }
+    }
+    matrix
+}
+
+fn temperature_tint_xy(temperature: f32, tint: f32) -> [f32; 2] {
+    let [x, y] = daylight_xy(temperature);
+    let [reference_x, reference_y] = daylight_xy(6500.0);
+    let mut x = x + (D65_XY[0] - reference_x);
+    let mut y = y + (D65_XY[1] - reference_y);
+
+    let denominator = -2.0 * x + 12.0 * y + 3.0;
+    let u = 4.0 * x / denominator;
+    let v = 6.0 * y / denominator + tint / 100.0 * 0.05;
+    let denominator = 2.0 * u - 8.0 * v + 4.0;
+    x = 3.0 * u / denominator;
+    y = 2.0 * v / denominator;
+    [x, y]
+}
+
+fn daylight_xy(temperature: f32) -> [f32; 2] {
+    let temperature = temperature as f64;
+    let x = if temperature <= 7000.0 {
+        -4.6070e9 / temperature.powi(3)
+            + 2.9678e6 / temperature.powi(2)
+            + 0.09911e3 / temperature
+            + 0.244063
+    } else {
+        -2.0064e9 / temperature.powi(3)
+            + 1.9018e6 / temperature.powi(2)
+            + 0.24748e3 / temperature
+            + 0.237040
+    };
+    let y = -3.0 * x * x + 2.870 * x - 0.275;
+    [x as f32, y as f32]
+}
+
+fn bradford_adaptation(source: [f32; 3], destination: [f32; 3]) -> [[f32; 3]; 3] {
+    let source_lms = multiply_row(&BRADFORD, source);
+    let destination_lms = multiply_row(&BRADFORD, destination);
+    let scale = [
+        [destination_lms[0] / source_lms[0], 0.0, 0.0],
+        [0.0, destination_lms[1] / source_lms[1], 0.0],
+        [0.0, 0.0, destination_lms[2] / source_lms[2]],
+    ];
+    multiply(multiply(BRADFORD_INVERSE, scale), BRADFORD)
+}
+
+fn multiply_row(matrix: &[[f32; 3]; 3], vector: [f32; 3]) -> [f32; 3] {
+    matrix.map(|row| dot3(row, vector))
+}
+
+fn dot3(left: [f32; 3], right: [f32; 3]) -> f32 {
+    left[0] * right[0] + left[1] * right[1] + left[2] * right[2]
 }
 
 fn multiply(left: [[f32; 3]; 3], right: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
@@ -92,6 +186,48 @@ mod tests {
             for (column, value) in values.iter().enumerate() {
                 let expected = if row == column { 1.0 } else { 0.0 };
                 assert!((value - expected).abs() < 1.0e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn default_white_balance_is_identity() {
+        let matrix = white_balance_matrix(6500.0, 0.0);
+        for (row, values) in matrix.iter().enumerate() {
+            for (column, value) in values.iter().enumerate() {
+                let expected = if row == column { 1.0 } else { 0.0 };
+                assert!((value - expected).abs() < 1.0e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn white_balance_temperature_direction_matches_lightroom_convention() {
+        let cool = multiply_row(&white_balance_matrix(3200.0, 0.0), [1.0; 3]);
+        let warm = multiply_row(&white_balance_matrix(9000.0, 0.0), [1.0; 3]);
+        assert!(cool[2] > cool[0]);
+        assert!(warm[0] > warm[2]);
+    }
+
+    #[test]
+    fn positive_tint_moves_toward_magenta() {
+        let magenta = multiply_row(&white_balance_matrix(6500.0, 50.0), [1.0; 3]);
+        let green = multiply_row(&white_balance_matrix(6500.0, -50.0), [1.0; 3]);
+        assert!(magenta[0] + magenta[2] > 2.0 * magenta[1]);
+        assert!(2.0 * green[1] > green[0] + green[2]);
+    }
+
+    #[test]
+    fn saturation_zero_produces_neutral() {
+        let red = [1.0, 0.0, 0.0];
+        let gray = multiply_row(&saturation_matrix(0.0), red);
+        assert!((gray[0] - gray[1]).abs() < 1.0e-6);
+        assert!((gray[1] - gray[2]).abs() < 1.0e-6);
+        let identity = saturation_matrix(1.0);
+        for (row, values) in identity.iter().enumerate() {
+            for (column, value) in values.iter().enumerate() {
+                let expected = if row == column { 1.0 } else { 0.0 };
+                assert_eq!(*value, expected);
             }
         }
     }
