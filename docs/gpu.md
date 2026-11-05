@@ -1,0 +1,262 @@
+# GPU and Platform Model
+
+## 1. Goals
+
+The GPU layer must:
+
+- Execute grading, masks, curves, filtering, and compositing at interactive speed.
+- Use one source implementation on macOS and Linux.
+- Hide backend-specific APIs from the Python SDK and graph.
+- Adapt to device capabilities without branching on operating system.
+- Avoid CPU/GPU copies in the normal editing path.
+- Fail clearly when required capabilities are unavailable.
+
+The GPU layer is not where camera or format behavior lives.
+
+## 2. Graphics abstraction
+
+`wgpu` is the only graphics API used by the engine.
+
+At runtime, an adapter and backend are selected from those available on the
+system. On the primary target platforms this normally means:
+
+| Platform | Typical backend |
+| --- | --- |
+| macOS | Metal |
+| Linux | Vulkan |
+
+Those names describe runtime backends, not separate application code paths.
+Engine and shader code must not contain:
+
+- `if operating_system == "macos"` rendering branches.
+- Separate Metal and Vulkan node implementations.
+- Platform-specific graph or color behavior.
+- A public "use Metal" or "use Vulkan" switch.
+
+Diagnostics may report the selected backend. Behavior must remain defined by
+capabilities and documented semantics.
+
+## 3. Adapter selection
+
+The engine requests the best available device for image compute.
+
+Selection considers:
+
+- Compute support.
+- Required storage texture formats.
+- Maximum texture dimension.
+- Workgroup limits.
+- Uniform and storage buffer limits.
+- Timestamp query support for diagnostics, when available.
+- Available memory and adapter type.
+
+The default policy prefers a high-performance adapter. A caller may later request
+a low-power or explicit diagnostic adapter, but such controls must not change
+image semantics.
+
+## 4. Capability-driven code
+
+Portability is achieved through runtime capability checks, not platform
+conditionals.
+
+Each render plan declares requirements such as:
+
+- `rgba16float` storage access.
+- Single-channel mask storage.
+- 3D texture support for LUTs.
+- Maximum texture size sufficient for the requested image or tile.
+- Maximum workgroup size.
+- Optional shader features.
+
+If a requirement is missing, the engine either:
+
+1. Selects a documented, lower-capability algorithm, or
+2. Raises a typed unsupported-capability error.
+
+It must not silently produce a different visual result.
+
+## 5. Resource formats
+
+Initial image resources:
+
+| Resource | Format | Notes |
+| --- | --- | --- |
+| Color image | `RGBA16Float` | Linear, unclamped, alpha reserved for composition |
+| Mask | `R16Float` | Scalar coverage, no color transform |
+| LUT 1D | `R32Float` or `RGBA16Float` | Curve interpolation |
+| LUT 3D | `RGBA16Float` or backend-supported equivalent | Color transform |
+| Readback preview | `RGBA8UnormSrgb` or encoded bytes | Final display path |
+
+Shader arithmetic uses `f32` where practical. The engine does not require shader
+`f16` support in the portable base profile.
+
+Precision changes are explicit in node metadata and cache keys.
+
+## 6. Render plan
+
+A render request is compiled into a plan:
+
+```text
+validated graph
+  -> cache lookup
+  -> pass lowering
+  -> resource allocation
+  -> command encoding
+  -> queue submission
+  -> completion
+  -> statistics/readback
+  -> encoding
+```
+
+The plan may reuse:
+
+- Decoded source textures.
+- Intermediate node outputs.
+- Masks.
+- LUT textures.
+- Final preview transforms.
+
+Resource aliasing and buffer/texture reuse are allowed only when lifetimes are
+proven disjoint.
+
+## 7. Tiling and memory
+
+The engine must not assume every image fits in one GPU texture.
+
+The scheduler selects full-frame or tiled rendering from:
+
+- Adapter maximum texture dimension.
+- Image dimensions.
+- Intermediate count.
+- Graph dependencies.
+- Configured memory budget.
+- Readback requirements.
+
+Tiling is a scheduling decision. Tiled and full-frame rendering must produce
+equivalent results within the documented tolerance, including filter halos and
+mask overlaps.
+
+Nodes with neighborhood operations declare their halo requirements. The graph
+compiler uses that information to calculate tile overlap.
+
+## 8. CPU/GPU boundaries
+
+CPU work:
+
+- File probing.
+- RAW decompression and metadata parsing.
+- Demosaicing unless a decoder or future node provides a GPU path.
+- Profile/LUT file parsing.
+- JPEG/PNG/TIFF encoding.
+- Filesystem access.
+
+GPU work:
+
+- Creative grading.
+- Curves and LUT application.
+- Color-space transforms.
+- Masks and compositing.
+- Spatial filters and detail operations.
+- Statistics and scope generation where practical.
+
+Only small analysis data and encoded output cross back to the CPU.
+
+## 9. Shader organization
+
+Shaders are authored in WGSL.
+
+Guidelines:
+
+- One shared shader library for all platforms.
+- Node shaders receive explicit uniform/parameter blocks.
+- Color-space assumptions are encoded in shader interfaces, not inferred.
+- Boundary handling is explicit for spatial operations.
+- No platform-conditional shader code.
+- Shader source and node ABI are versioned together.
+
+Backend-specific workarounds, if ever required, must be capability-detected and
+documented. They may not create different graded results.
+
+## 10. Caching on the GPU
+
+The engine caches textures and small generated resources, not only encoded
+previews.
+
+Eviction policy considers:
+
+- Memory budget.
+- Recently used nodes.
+- Cost to regenerate.
+- Shared dependencies across active outputs.
+- Pinned resources required by an active render.
+
+A cache miss must never trigger a silent precision or color-space downgrade.
+
+## 11. Performance targets
+
+These are goals for a warm cache on a representative mid-range GPU. They are not
+promises for every device or graph.
+
+| Operation | Target |
+| --- | --- |
+| 2K-long-edge preview, common grading graph | under 100 ms |
+| Single-node parameter change with cached upstream nodes | under 50 ms |
+| 24 MP export, excluding file encode | under 3 seconds |
+| Repeated preview with no graph change | effectively instantaneous |
+| Full-resolution CPU/GPU copy | eliminated from normal path |
+
+Benchmarks record:
+
+- Adapter and backend.
+- Image dimensions.
+- Graph shape.
+- Cold and warm timings.
+- Peak GPU/CPU memory.
+- Readback and encode time.
+
+Performance work must preserve color behavior and cross-platform equivalence.
+
+## 12. Device loss and errors
+
+The engine distinguishes:
+
+- No adapter.
+- Adapter does not satisfy required capabilities.
+- Shader compilation failure.
+- Out-of-memory.
+- Device lost.
+- Validation error caused by an engine bug.
+- Unsupported output format or readback.
+
+Device loss invalidates GPU caches. CPU-side source data and serialized graphs
+remain valid. Recovery may recreate the device and replay the graph, but only
+when the public API explicitly supports it.
+
+## 13. Platform support policy
+
+Primary supported platforms:
+
+- macOS on Apple Silicon and supported Intel hardware.
+- Linux on common Vulkan-capable GPUs.
+
+Source portability is not the same as single-binary portability. Wheels are built
+per target, and Linux requires an appropriate graphics driver/runtime. That is
+packaging and runtime support, not a separate engine implementation.
+
+Additional platforms may be supported if `wgpu` provides the required
+capabilities and all conformance tests pass.
+
+## 14. Conformance
+
+The same graph and input must produce equivalent output on every supported
+platform within the documented tolerance.
+
+Conformance covers:
+
+- Matrix and transfer transforms.
+- Curves and LUT interpolation.
+- Mask generation and compositing.
+- Spatial filtering at tile boundaries.
+- Resize and output transforms.
+- Statistics.
+- Serialization and cache round trips.

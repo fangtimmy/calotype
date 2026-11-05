@@ -1,9 +1,37 @@
+# Python
 .venv/
 __pycache__/
-*.pyc
+*.py[cod]
+*.egg-info/
+dist/
+build/
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
 .benchmarks/
-web/node_modules/
-web/dist/
+
+# Rust
+target/
+
+# Native artifacts
+*.so
+*.dylib
+*.dll
+
+# Local caches and outputs
+.photolab-cache/
+artifacts/
+benchmark-results/
+*.log
+
+# Local-only test material
+tests/fixtures/local/
+
+# Editors and operating systems
 .DS_Store
+.idea/
+.vscode/
+.env
+
+# JavaScript tooling, if a separate tool ever needs it
+node_modules/

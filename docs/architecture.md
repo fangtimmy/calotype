@@ -1,0 +1,306 @@
+# Architecture
+
+## 1. System boundary
+
+photolab is an embeddable image-grading engine with one public surface: the
+Python SDK.
+
+The SDK is not a wrapper around a separate executable. Importing `photolab` loads
+a native extension and creates an engine in the current Python process. Images,
+graphs, caches, and GPU resources remain inside that process.
+
+```text
+user or AI-written Python
+            |
+            v
+       photolab SDK
+            |
+       PyO3 binding
+            |
+            v
+       Rust engine
+   +--------+---------+----------+
+   |                  |          |
+ input/camera       image graph  color
+   |                  |          |
+   +--------+---------+----------+
+            |
+          wgpu
+            |
+   Metal / Vulkan / other backend
+```
+
+No network service, editing daemon, command interpreter, or second process is
+required for normal operation.
+
+## 2. Layers and ownership
+
+### 2.1 Python SDK
+
+Responsibilities:
+
+- Present ergonomic, typed Python objects and functions.
+- Validate user-facing argument shapes at the Python/native boundary.
+- Convert paths and small metadata values.
+- Provide type stubs and examples for AI-assisted programming.
+- Translate native failures into stable Python exception types.
+
+The Python SDK does not own pixel buffers. Its image and node objects are handles
+into native state. Returning a NumPy array is an explicit diagnostic operation,
+not the primary image transport.
+
+### 2.2 Native binding
+
+The PyO3 layer is intentionally thin:
+
+- Map Python calls to Rust operations.
+- Hold native resource owners for Python lifetimes.
+- Release the GIL during decode, render, encode, and other long-running work.
+- Convert native errors without embedding policy in the binding.
+
+The binding must not contain grading behavior or platform-specific renderer
+selection.
+
+### 2.3 Rust engine
+
+The engine is the source of truth for:
+
+- Format detection and decoder selection.
+- Camera metadata normalization.
+- Node graph validation and compilation.
+- Color transform selection.
+- Render scheduling and cache invalidation.
+- GPU resource and memory budgets.
+- Deterministic serialization of graphs and results.
+
+The engine is independent of Python. Binding-specific concerns stay outside it.
+
+### 2.4 GPU layer
+
+The GPU layer owns:
+
+- Adapter capability discovery.
+- Texture and buffer allocation.
+- Shader compilation.
+- Compute-pass execution.
+- Readback for previews, statistics, and final encoding.
+
+The GPU layer does not know whether an image came from a RAW file, a TIFF, or a
+synthetic test buffer. It receives normalized resources from the engine.
+
+## 3. Runtime object model
+
+The minimum public runtime model is:
+
+| Object | Responsibility |
+| --- | --- |
+| `Engine` | Owns the adapter, device, decoder registry, profile store, and render caches |
+| `Image` or `Photo` | Owns one immutable decoded source and its metadata |
+| `Graph` | Owns nodes and edges; can serialize and restore its definition |
+| `Node` | A typed handle to one graph operation and its ports |
+| `RenderResult` | Owns rendered image data, statistics, and output metadata |
+| `ProfileStore` | Resolves camera, ICC, and LUT profiles by stable identifiers |
+
+Concrete naming may change before 1.0. The ownership relationships must not.
+
+An `Engine` is explicit. The SDK should not hide a process-global GPU device
+behind a convenience function. A module-level convenience context may exist
+later, but the explicit object remains the canonical API.
+
+## 4. Lifecycle
+
+```text
+create Engine
+  -> select adapter and initialize device
+  -> open source image
+  -> decode and normalize metadata
+  -> build or load graph
+  -> validate graph
+  -> compile graphics plan
+  -> reuse cached nodes where possible
+  -> execute GPU work
+  -> compute statistics
+  -> encode preview or export
+  -> release engine
+```
+
+Resources are scoped:
+
+- Engine-owned resources live until the engine is closed.
+- Image-owned resources live while any node or result references the image.
+- Graph-owned definitions are cheap and serializable.
+- Cached GPU intermediates follow a configurable memory budget.
+- `RenderResult` owns any CPU-side output needed for its documented lifetime.
+
+## 5. Data movement
+
+The default path keeps pixels on the GPU:
+
+```text
+file bytes
+  -> CPU decoder
+  -> normalized input representation
+  -> GPU upload
+  -> GPU graph evaluation
+  -> GPU preview transform
+  -> GPU readback
+  -> CPU encoder
+  -> output bytes
+```
+
+CPU/GPU round trips are only allowed at explicit boundaries:
+
+- Initial upload.
+- Final preview/export readback.
+- Small statistics or scope readback.
+- Operations that are documented as CPU-only because a robust GPU
+  implementation is not available yet.
+
+Python must not receive a full-resolution pixel array in the normal editing
+path. That would make the Python SDK a second image transport and undermine the
+GPU design.
+
+## 6. Decoder boundary
+
+Input formats are handled through a decoder boundary rather than branching in
+the graph or renderer.
+
+A decoder reports:
+
+- Format and decoder version.
+- Native image or mosaic representation.
+- Dimensions, active area, orientation, and cropping metadata.
+- Bit depth and channel interpretation.
+- Per-channel black and white levels.
+- CFA or channel layout when applicable.
+- As-shot white balance and camera color metadata.
+- Lens metadata when available.
+- Embedded profile and preview capabilities.
+
+The engine normalizes those values before the graph sees an image. No camera
+model or extension-specific branch appears in node implementations.
+
+Supporting a new format should add a decoder, not modify the graph compiler.
+Supporting a new camera profile should add profile data, not modify the SDK.
+
+## 7. Graph compilation
+
+There is no central fixed grading pipeline. A graph is validated and compiled:
+
+1. Verify node identities, parameter types, and port types.
+2. Detect cycles and reject invalid connections.
+3. Resolve the requested output and prune dead branches.
+4. Determine required color transforms and output precision.
+5. Decide the working resolution or tile schedule.
+6. Query caches using node and dependency hashes.
+7. Emit GPU passes for missing work.
+8. Reuse or evict intermediates according to the memory budget.
+
+Compilation is deterministic for the same graph, image metadata, engine version,
+and profile versions.
+
+## 8. Caching
+
+There are three cache levels:
+
+| Level | Key | Typical use |
+| --- | --- | --- |
+| Decode cache | Source identity, decoder version, decode options | Reopening the same image across scripts |
+| Graph-node cache | Node definition, input hashes, color metadata, render scale | Iterative editing and branched graphs |
+| Export cache | Final graph hash, output settings, encoder version | Repeated preview or export requests |
+
+Caches are implementation details and never required for correctness. Disabling
+all caches must produce the same output, only slower.
+
+Cache entries must include engine and operation versions. A cache hit from an
+incompatible implementation is a correctness bug.
+
+## 9. Concurrency
+
+The first public contract is synchronous:
+
+```python
+result = engine.render(output, long_edge=2048)
+```
+
+Internally, GPU setup is asynchronous. The Python call blocks while releasing the
+GIL until the result is ready.
+
+The initial engine may serialize work on one device queue. Batch code should be
+able to submit independent graphs without reopening the source or rebuilding the
+device. Parallel submission may improve throughput later; it must not change
+graph semantics.
+
+Graph definitions are immutable once rendered. Mutating a rendered graph creates
+a new revision rather than changing results already in flight.
+
+## 10. Error model
+
+Errors are grouped by stable, user-actionable categories:
+
+- Invalid input path or unreadable file.
+- Unsupported or ambiguous file format.
+- Decoder failure or missing camera profile.
+- Invalid graph structure.
+- Invalid node parameter or incompatible port type.
+- Unsupported color transform.
+- GPU adapter unavailable or required capability missing.
+- Out-of-memory or image too large for the current scheduling limit.
+- Encoding failure.
+
+Errors include the failing object and the available alternatives where possible.
+They do not silently downgrade to a hidden CPU engine or a different image
+interpretation.
+
+## 11. Dependency direction
+
+```text
+Python SDK
+    depends on native binding
+native binding
+    depends on Rust engine
+Rust engine
+    depends on decoders, color data, graph compiler
+GPU layer
+    depends on wgpu and shader sources
+```
+
+Lower layers never import or call upward into Python. Platform names do not
+appear in engine or node code.
+
+## 12. Extensibility rules
+
+Safe extension points:
+
+- New input decoders.
+- New camera, ICC, and LUT profile data.
+- New node types that obey the typed-port contract.
+- New output encoders.
+- New color transforms with explicit metadata.
+- New GPUs supported by the same graphics abstraction.
+
+Unsafe extension points:
+
+- Camera-specific parameters leaking into generic nodes.
+- Per-platform shader variants selected by operating system.
+- A hidden default pipeline that users cannot inspect or replace.
+- Python callbacks executed per pixel.
+- Graph nodes with non-deterministic outputs or hidden global state.
+
+The engine should be general first. Optimizations for a particular GPU, codec,
+or image class must remain capability-detected and behaviorally equivalent.
+
+## 13. Versioning
+
+The following are independently versioned:
+
+- Python API compatibility.
+- Graph serialization schema.
+- Node behavior.
+- Decoder implementations.
+- Camera/profile data packs.
+- Shader ABI and rendered output format.
+
+A serialized graph records the graph schema version and the engine version that
+created it. Reproducing an old result may require the corresponding profile and
+decoder data, not only the graph JSON.

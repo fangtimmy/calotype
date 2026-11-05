@@ -1,0 +1,237 @@
+# Public Python API
+
+## 1. Contract
+
+The Python SDK is the only public interface.
+
+It must be:
+
+- Usable from ordinary Python scripts and notebooks.
+- Typed and documented for AI-assisted code generation.
+- Explicit about resource ownership.
+- Independent of camera model, RAW format, GPU vendor, and operating system.
+- Synchronous by default.
+- Deterministic for the same inputs and versions.
+
+The API does not expose command strings, a REPL grammar, or a protocol parser.
+
+## 2. Import shape
+
+```python
+import photolab as pl
+```
+
+The top-level package exposes stable concepts and constructors. Lower-level
+implementations remain private except where explicitly documented.
+
+Illustrative API:
+
+```python
+with pl.Engine() as engine:
+    photo = engine.open("input.nef")
+
+    graph = pl.Graph()
+    source = graph.source(photo)
+    base = graph.exposure(source, ev=0.3)
+    curve = graph.tone_curve(base, points=[(0, 0), (0.4, 0.35), (1, 1)])
+    output = graph.output(curve, color_space="display-p3")
+
+    result = engine.render(output, long_edge=2400)
+    result.save("preview.jpg")
+    print(result.stats.mean_luminance)
+```
+
+## 3. Engine
+
+The engine owns GPU and decoder resources.
+
+```python
+with pl.Engine() as engine:
+    ...
+```
+
+The default engine:
+
+- Selects the highest-performance available adapter.
+- Uses the platform backend chosen by `wgpu`.
+- Loads the default profile set.
+- Initializes a default memory budget.
+
+Optional configuration should stay small and capability-oriented:
+
+```python
+engine = pl.Engine(
+    profile_paths=[...],
+    memory_budget_mb=4096,
+)
+```
+
+Do not expose backend-specific tuning knobs in the first public API. Backend
+selection diagnostics may be available through an inspection object.
+
+## 4. Opening images
+
+```python
+photo = engine.open(path)
+```
+
+Opening performs format detection and may decode the file eagerly or prepare a
+lazy source. The distinction is private; callers see one `Photo` handle.
+
+The API accepts path-like objects and returns a source object with metadata:
+
+```python
+photo.width
+photo.height
+photo.orientation
+photo.color_profile
+photo.camera_profile
+photo.source_hash
+photo.metadata
+```
+
+Metadata is read-only. Fields vary by input format; unsupported values are
+explicitly `None`, not fabricated defaults.
+
+## 5. Graph construction
+
+The graph API creates nodes and returns typed handles. It does not execute work
+immediately.
+
+```python
+graph = pl.Graph()
+source = graph.source(photo)
+adjusted = graph.exposure(source, ev=0.5)
+```
+
+Operations are added in any order. Node creation does not imply a global
+pipeline. See [node-graph.md](node-graph.md).
+
+The SDK should offer concise helpers for common sequences, but helpers must be
+ordinary graph builders. There must be no hidden undeletable nodes.
+
+## 6. Masks and branching
+
+Masks are node outputs or external resources with explicit dimensions and color
+semantics. They are not special global state.
+
+```python
+source = graph.source(photo)
+sky = graph.sky_mask(source)
+warm = graph.color_grade(source, look="warm")
+cool = graph.color_grade(source, look="cool")
+mixed = graph.blend(warm, cool, mask=sky, mode="normal", opacity=0.8)
+```
+
+This example uses a semantic mask node for illustration. The graph contract does
+not depend on the availability of a particular model or segmentation backend.
+
+## 7. Rendering
+
+```python
+result = engine.render(
+    node,
+    long_edge=2048,
+    output_format="jpeg",
+)
+```
+
+Common render controls:
+
+| Argument | Meaning |
+| --- | --- |
+| `long_edge` | Limit the longest output side; used for previews |
+| `region` | Render a crop or inspection region |
+| `output_format` | Encoding request; not graph color semantics |
+| `quality` | Encoder quality where applicable |
+| `metadata` | Preserve, replace, or omit supported metadata |
+
+Render options must not change the graph's color interpretation. Resizing and
+encoding happen at the output boundary.
+
+## 8. Render results
+
+A result contains:
+
+- A preview/export handle.
+- Output dimensions and color space.
+- Statistics such as clipping, luminance percentiles, and channel ranges.
+- Optional histogram, waveform, or vectorscope data.
+- Diagnostics such as cache hit ratio and render duration.
+
+Saving is explicit:
+
+```python
+result.save("/tmp/preview.jpg", quality=90)
+```
+
+For analysis, a result may expose a downsampled NumPy view with an explicit copy
+contract:
+
+```python
+small = result.to_numpy(max_edge=512)
+```
+
+This is a diagnostic escape hatch. It is not the default rendering path.
+
+## 9. Graph persistence
+
+Graphs serialize independently of Python objects:
+
+```python
+graph.save("grade.photolab.json")
+restored = pl.Graph.load("grade.photolab.json")
+```
+
+Serialized graphs use stable node identifiers, typed ports, explicit parameter
+values, and a schema version. They may reference source files by content hash and
+path, but they never serialize Python object pointers or closures.
+
+## 10. Errors
+
+Errors are Python exceptions with a stable base class:
+
+```python
+try:
+    photo = engine.open(path)
+except pl.UnsupportedFormatError as error:
+    print(error.format_hint)
+```
+
+Error categories are defined in [architecture.md](architecture.md#10-error-model).
+Messages should identify the node, port, profile, or decoder involved.
+
+## 11. No implicit fallback
+
+If a profile is missing, a required color transform is unsupported, or a GPU
+capability is absent, the SDK fails clearly. It must not silently change color
+spaces, choose a different camera interpretation, or switch to a second product
+renderer.
+
+Tests may use a CPU reference implementation. That reference is not a public
+fallback.
+
+## 12. MCP and other adapters
+
+An MCP server may later expose selected SDK operations as tools. It should:
+
+- Import `photolab`.
+- Hold an `Engine` in process.
+- Translate protocol requests into SDK calls.
+- Return SDK-produced preview files or image content.
+
+The engine and Python SDK must not depend on MCP types or transport behavior.
+Adding a new adapter should require no change to the Rust core.
+
+## 13. API stability
+
+Before 1.0, concrete names and signatures may change. The following concepts are
+contractual:
+
+- The Python package is the public surface.
+- Resource ownership is explicit.
+- Graphs are free-form typed DAGs.
+- Pixel data is not transported through Python by default.
+- Platform and camera details do not appear in generic operations.
+- Color spaces and transforms are explicit.
+- There is no hidden fixed pipeline.
