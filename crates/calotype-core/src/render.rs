@@ -131,6 +131,7 @@ struct GpuRenderer {
     adapter_info: AdapterInfo,
     exposure: Kernel,
     color_matrix: Kernel,
+    contrast: Kernel,
     output: Kernel,
     source_cache: Mutex<Option<(u64, GpuImage)>>,
 }
@@ -172,6 +173,7 @@ impl GpuRenderer {
 
         let exposure = Kernel::exposure(&device);
         let color_matrix = Kernel::color_matrix(&device);
+        let contrast = Kernel::contrast(&device);
         let output = Kernel::output(&device);
 
         Ok(Self {
@@ -181,6 +183,7 @@ impl GpuRenderer {
             adapter_info,
             exposure,
             color_matrix,
+            contrast,
             output,
             source_cache: Mutex::new(None),
         })
@@ -336,6 +339,10 @@ impl GpuRenderer {
             Node::ColorMatrix { input, matrix } => {
                 let source = self.evaluate_image(graph, *input)?;
                 self.apply_color_matrix(&source, *matrix)
+            }
+            Node::Contrast { input, amount } => {
+                let source = self.evaluate_image(graph, *input)?;
+                self.apply_contrast(&source, *amount)
             }
             Node::Output { .. } => {
                 Err(Error::render("output node cannot be evaluated as an image"))
@@ -522,6 +529,53 @@ impl GpuRenderer {
         Ok(destination)
     }
 
+    fn apply_contrast(&self, source: &GpuImage, amount: f32) -> Result<GpuImage> {
+        let destination = self.create_float_texture(source.width, source.height, "contrast");
+        let params = ContrastParams {
+            amount,
+            _padding: [0.0; 3],
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("contrast parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let source_view = source
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("contrast bind group"),
+            layout: &self.contrast.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: param_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(
+            &self.contrast,
+            &bind_group,
+            source.width,
+            source.height,
+            "contrast",
+        );
+        Ok(destination)
+    }
+
     fn dispatch(
         &self,
         kernel: &Kernel,
@@ -645,6 +699,24 @@ impl Kernel {
         )
     }
 
+    fn contrast(device: &wgpu::Device) -> Self {
+        let label = "contrast";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                storage_texture_entry(1, wgpu::TextureFormat::Rgba32Float),
+                uniform_entry(2),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            include_str!("shaders/contrast.wgsl"),
+            bind_group_layout,
+        )
+    }
+
     fn new(
         device: &wgpu::Device,
         label: &str,
@@ -727,6 +799,13 @@ struct ColorMatrixParams {
     row_0: [f32; 4],
     row_1: [f32; 4],
     row_2: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ContrastParams {
+    amount: f32,
+    _padding: [f32; 3],
 }
 
 #[repr(C)]

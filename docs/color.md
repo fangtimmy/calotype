@@ -74,6 +74,11 @@ The initial `saturation` node mixes each pixel toward Rec.2020 luminance. An
 amount of `1` is identity and `0` produces a neutral image. Values above `1`
 increase distance from the luminance axis without clipping intermediate values.
 
+The initial `contrast` node works on Rec.2020 luminance in log2 space around
+linear middle gray `0.18`. An amount of `0` is identity, negative values reduce
+contrast, and positive values expand it. Hue is preserved by scaling RGB with
+the luminance ratio. The operation does not clamp scene-linear highlights.
+
 ### 3.2 Encoded images
 
 JPEG, PNG, TIFF, HEIF, and other encoded inputs are converted to working color

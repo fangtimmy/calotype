@@ -163,6 +163,18 @@ impl Graph {
         Ok(self.node(id))
     }
 
+    #[pyo3(signature = (image, *, amount=0.0))]
+    fn contrast(&self, image: &Node, amount: f32) -> PyResult<Node> {
+        self.ensure_same_graph(image)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .contrast(image.id, amount)
+            .map_err(to_value_error)?;
+        Ok(self.node(id))
+    }
+
     #[pyo3(signature = (image, *, color_space="srgb"))]
     fn output(&self, image: &Node, color_space: &str) -> PyResult<Node> {
         self.ensure_same_graph(image)?;

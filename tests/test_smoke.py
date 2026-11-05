@@ -68,6 +68,9 @@ def test_invalid_graph_inputs_fail_at_the_boundary() -> None:
     with pytest.raises(ValueError, match="saturation amount"):
         graph.saturation(source, amount=-0.1)
 
+    with pytest.raises(ValueError, match="contrast amount"):
+        graph.contrast(source, amount=1.1)
+
 
 def test_primary_color_nodes_render(tmp_path: Path) -> None:
     with ct.Engine() as engine:
@@ -76,6 +79,7 @@ def test_primary_color_nodes_render(tmp_path: Path) -> None:
         neutral = graph.output(source)
         balanced = graph.white_balance(source, temperature=4000.0, tint=15.0)
         desaturated = graph.saturation(balanced, amount=0.0)
+        desaturated = graph.contrast(desaturated, amount=0.6)
         result = engine.render(graph.output(desaturated), long_edge=120)
 
         neutral_path = tmp_path / "neutral.png"

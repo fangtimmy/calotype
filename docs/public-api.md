@@ -35,7 +35,8 @@ with ct.Engine() as engine:
     balanced = graph.white_balance(source, temperature=5200, tint=5)
     base = graph.exposure(balanced, ev=0.3)
     saturated = graph.saturation(base, amount=1.1)
-    curve = graph.tone_curve(saturated, points=[(0, 0), (0.4, 0.35), (1, 1)])
+    contrasted = graph.contrast(saturated, amount=0.15)
+    curve = graph.tone_curve(contrasted, points=[(0, 0), (0.4, 0.35), (1, 1)])
     output = graph.output(curve, color_space="display-p3")
 
     result = engine.render(output, long_edge=2400)
@@ -116,6 +117,7 @@ Implemented numerical nodes currently include:
 | `graph.exposure(image, ev=...)` | Finite EV | Linear-light exposure scale |
 | `graph.white_balance(image, temperature=..., tint=...)` | Kelvin and tint | Creative D65-relative adaptation |
 | `graph.saturation(image, amount=...)` | `0..4`, identity `1` | Rec.2020 luminance-axis mix |
+| `graph.contrast(image, amount=...)` | `-1..1`, identity `0` | Log-luminance contrast around linear middle gray |
 | `graph.output(image, color_space=...)` | `srgb`, `display-p3` | Display encoding and ICC metadata |
 
 The SDK should offer concise helpers for common sequences, but helpers must be

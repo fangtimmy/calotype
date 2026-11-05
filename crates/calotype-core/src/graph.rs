@@ -49,6 +49,10 @@ pub(crate) enum Node {
         input: NodeId,
         matrix: [[f32; 3]; 3],
     },
+    Contrast {
+        input: NodeId,
+        amount: f32,
+    },
     Output {
         input: NodeId,
         color_space: ColorSpace,
@@ -63,6 +67,7 @@ impl Node {
                 | Self::Decoded { .. }
                 | Self::Exposure { .. }
                 | Self::ColorMatrix { .. }
+                | Self::Contrast { .. }
         )
     }
 }
@@ -130,6 +135,14 @@ impl Graph {
         }))
     }
 
+    pub fn contrast(&mut self, input: NodeId, amount: f32) -> Result<NodeId> {
+        self.require_image(input)?;
+        if !amount.is_finite() || !(-1.0..=1.0).contains(&amount) {
+            return Err(Error::graph("contrast amount must be between -1 and 1"));
+        }
+        Ok(self.push(Node::Contrast { input, amount }))
+    }
+
     pub fn output(&mut self, input: NodeId, color_space: ColorSpace) -> Result<NodeId> {
         self.require_image(input)?;
         Ok(self.push(Node::Output { input, color_space }))
@@ -152,9 +165,9 @@ impl Graph {
         match self.node(id)? {
             Node::Synthetic { width, height } => Ok((*width, *height)),
             Node::Decoded { image } => Ok((image.width(), image.height())),
-            Node::Exposure { input, .. } | Node::ColorMatrix { input, .. } => {
-                self.image_dimensions(*input)
-            }
+            Node::Exposure { input, .. }
+            | Node::ColorMatrix { input, .. }
+            | Node::Contrast { input, .. } => self.image_dimensions(*input),
             Node::Output { .. } => Err(Error::graph(format!(
                 "output node {id} cannot be used as an image input"
             ))),
