@@ -278,7 +278,7 @@ The initial implementation stack is deliberately small:
 | Engine | Rust 1.89 minimum, Rust 2024 edition |
 | RAW input | rawler `0.8.0`, pinned exactly |
 | Encoded input | `image` 0.25 for the supported JPEG, PNG, and TIFF subset |
-| Color | Built-in transforms for the supported color spaces |
+| Color | Built-in transforms; standard ICC profiles serialized with moxcms |
 | GPU | `wgpu` and shared WGSL |
 
 OpenColorIO, LittleCMS, a second RAW decoder, and C++ native dependencies are

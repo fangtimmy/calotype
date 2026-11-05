@@ -1,0 +1,121 @@
+use crate::{Error, Result};
+
+pub type NodeId = u32;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ColorSpace {
+    Srgb,
+    DisplayP3,
+}
+
+impl ColorSpace {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "srgb" => Ok(Self::Srgb),
+            "display-p3" => Ok(Self::DisplayP3),
+            _ => Err(Error::graph(format!(
+                "unsupported output color space {value:?}; available: srgb, display-p3"
+            ))),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Srgb => "srgb",
+            Self::DisplayP3 => "display-p3",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Node {
+    Synthetic {
+        width: u32,
+        height: u32,
+    },
+    Exposure {
+        input: NodeId,
+        ev: f32,
+    },
+    Output {
+        input: NodeId,
+        color_space: ColorSpace,
+    },
+}
+
+impl Node {
+    fn is_image(&self) -> bool {
+        matches!(self, Self::Synthetic { .. } | Self::Exposure { .. })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Graph {
+    nodes: Vec<Node>,
+}
+
+impl Graph {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn synthetic_pattern(&mut self, width: u32, height: u32) -> Result<NodeId> {
+        if width == 0 || height == 0 {
+            return Err(Error::graph("synthetic image dimensions must be positive"));
+        }
+        if width > 8192 || height > 8192 {
+            return Err(Error::graph("synthetic image exceeds the 8192-pixel limit"));
+        }
+        Ok(self.push(Node::Synthetic { width, height }))
+    }
+
+    pub fn exposure(&mut self, input: NodeId, ev: f32) -> Result<NodeId> {
+        self.require_image(input)?;
+        if !ev.is_finite() {
+            return Err(Error::graph("exposure EV must be finite"));
+        }
+        Ok(self.push(Node::Exposure { input, ev }))
+    }
+
+    pub fn output(&mut self, input: NodeId, color_space: ColorSpace) -> Result<NodeId> {
+        self.require_image(input)?;
+        Ok(self.push(Node::Output { input, color_space }))
+    }
+
+    pub(crate) fn node(&self, id: NodeId) -> Result<&Node> {
+        self.nodes
+            .get(id as usize)
+            .ok_or_else(|| Error::graph(format!("node {id} does not exist")))
+    }
+
+    pub(crate) fn output_node(&self, id: NodeId) -> Result<(NodeId, ColorSpace)> {
+        match self.node(id)? {
+            Node::Output { input, color_space } => Ok((*input, *color_space)),
+            _ => Err(Error::graph(format!("node {id} is not an output node"))),
+        }
+    }
+
+    pub(crate) fn image_dimensions(&self, id: NodeId) -> Result<(u32, u32)> {
+        match self.node(id)? {
+            Node::Synthetic { width, height } => Ok((*width, *height)),
+            Node::Exposure { input, .. } => self.image_dimensions(*input),
+            Node::Output { .. } => Err(Error::graph(format!(
+                "output node {id} cannot be used as an image input"
+            ))),
+        }
+    }
+
+    fn require_image(&self, id: NodeId) -> Result<()> {
+        if self.node(id)?.is_image() {
+            Ok(())
+        } else {
+            Err(Error::graph(format!("node {id} is not an image node")))
+        }
+    }
+
+    fn push(&mut self, node: Node) -> NodeId {
+        let id = self.nodes.len() as NodeId;
+        self.nodes.push(node);
+        id
+    }
+}

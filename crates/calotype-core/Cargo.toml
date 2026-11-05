@@ -1,0 +1,13 @@
+[package]
+name = "calotype-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+image.workspace = true
+moxcms.workspace = true
+pollster.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true

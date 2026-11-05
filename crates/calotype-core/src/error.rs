@@ -1,0 +1,25 @@
+use std::fmt;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("graph error: {0}")]
+    Graph(String),
+    #[error("render error: {0}")]
+    Render(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("image encoding error: {0}")]
+    Image(#[from] image::ImageError),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    pub(crate) fn graph(message: impl fmt::Display) -> Self {
+        Self::Graph(message.to_string())
+    }
+
+    pub(crate) fn render(message: impl fmt::Display) -> Self {
+        Self::Render(message.to_string())
+    }
+}

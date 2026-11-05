@@ -1,7 +1,8 @@
 # calotype
 
-**Status:** documentation-first rewrite. This branch contains the project contracts
-and architecture, not an implementation yet.
+**Status:** early implementation. The first native vertical slice renders a
+synthetic 16-bit source through a Rust graph on `wgpu`, then exports PNG or JPEG.
+RAW ingestion and broader grading nodes are not implemented yet.
 
 calotype is a local, deterministic, non-destructive image color-grading engine
 designed to be driven by AI-written Python programs.
@@ -11,25 +12,33 @@ Rust and executes on the GPU through `wgpu`. There is no bundled web UI, command
 line interface, REPL protocol, or agent protocol. A future MCP integration would
 be an optional adapter over the Python SDK, not part of the engine.
 
-## Product shape
+## Working example
 
 ```python
 import calotype as ct
 
 with ct.Engine() as engine:
-    photo = engine.open("input.dng")
     graph = ct.Graph()
+    source = graph.synthetic_pattern(width=1600, height=1000)
+    exposed = graph.exposure(source, ev=0.35)
+    output = graph.output(exposed, color_space="display-p3")
 
-    source = graph.source(photo)
-    balanced = graph.white_balance(source, temperature=5200, tint=8)
-    looked = graph.tone_curve(balanced, points=[(0, 0), (0.28, 0.24), (1, 1)])
-    output = graph.output(looked, color_space="srgb")
-
-    result = engine.render(output, long_edge=2048)
+    result = engine.render(output, long_edge=1200)
     result.save("preview.jpg")
 ```
 
-This example describes the intended API shape, not implemented behavior.
+The SDK remains an early API. The rest of the documentation describes the target
+contract, including features that are not implemented yet.
+
+## Development
+
+```bash
+uv sync
+uv run maturin develop
+uv run python examples/synthetic_preview.py
+uv run pytest
+cargo test
+```
 
 ## Design goals
 

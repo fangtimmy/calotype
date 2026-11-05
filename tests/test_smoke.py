@@ -1,0 +1,73 @@
+from pathlib import Path
+
+import calotype as ct
+import pytest
+
+
+def test_synthetic_render_and_save(tmp_path: Path) -> None:
+    with ct.Engine() as engine:
+        assert engine.adapter_info["backend"]
+
+        graph = ct.Graph()
+        source = graph.synthetic_pattern(width=320, height=200)
+        exposed = graph.exposure(source, ev=0.5)
+        output = graph.output(exposed, color_space="srgb")
+
+        result = engine.render(output, long_edge=160)
+        path = tmp_path / "preview.png"
+        result.save(path)
+
+        assert (result.width, result.height) == (160, 100)
+        assert result.color_space == "srgb"
+        assert result.render_time_ms >= 0
+        assert path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+        assert b"iCCP" in path.read_bytes()
+
+
+def test_direct_output_branching_and_jpeg(tmp_path: Path) -> None:
+    with ct.Engine() as engine:
+        graph = ct.Graph()
+        source = graph.synthetic_pattern(width=240, height=160)
+
+        direct = graph.output(source, color_space="srgb")
+        dark = graph.output(graph.exposure(source, ev=-1.0), color_space="srgb")
+        bright = graph.output(graph.exposure(source, ev=1.0), color_space="display-p3")
+
+        direct_result = engine.render(direct)
+        dark_result = engine.render(dark, long_edge=120)
+        bright_result = engine.render(bright, long_edge=120)
+
+        assert (direct_result.width, direct_result.height) == (240, 160)
+        assert (dark_result.width, dark_result.height) == (120, 80)
+        assert bright_result.color_space == "display-p3"
+
+        dark_path = tmp_path / "dark.jpg"
+        bright_path = tmp_path / "bright.jpg"
+        dark_result.save(dark_path, quality=88)
+        bright_result.save(bright_path, quality=88)
+        assert dark_path.read_bytes().startswith(b"\xff\xd8\xff")
+        assert b"ICC_PROFILE" in bright_path.read_bytes()
+        assert bright_path.read_bytes() != dark_path.read_bytes()
+
+
+def test_invalid_graph_inputs_fail_at_the_boundary() -> None:
+    graph = ct.Graph()
+    source = graph.synthetic_pattern(width=32, height=24)
+
+    with pytest.raises(ValueError, match="unsupported output color space"):
+        graph.output(source, color_space="adobe-rgb")
+
+    other_graph = ct.Graph()
+    other_source = other_graph.synthetic_pattern(width=32, height=24)
+    with pytest.raises(ValueError, match="different graph"):
+        graph.exposure(other_source, ev=0.0)
+
+
+def test_closed_engine_cannot_render() -> None:
+    engine = ct.Engine()
+    graph = ct.Graph()
+    output = graph.output(graph.synthetic_pattern(width=32, height=24))
+    engine.close()
+
+    with pytest.raises(RuntimeError, match="closed"):
+        engine.render(output)

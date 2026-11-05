@@ -1,0 +1,698 @@
+use std::borrow::Cow;
+use std::path::Path;
+use std::sync::mpsc;
+use std::time::Instant;
+
+use bytemuck::{Pod, Zeroable};
+use image::ImageEncoder;
+use wgpu::util::DeviceExt;
+
+use crate::color::rec2020_to;
+use crate::graph::{ColorSpace, Graph, Node, NodeId};
+use crate::source::synthetic_pattern;
+use crate::{Error, Result};
+
+const COPY_ROW_ALIGNMENT: u32 = 256;
+
+#[derive(Clone, Debug)]
+pub struct AdapterInfo {
+    pub name: String,
+    pub backend: String,
+    pub device_type: String,
+    pub driver: String,
+}
+
+pub struct Engine {
+    renderer: GpuRenderer,
+}
+
+impl Engine {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            renderer: GpuRenderer::new()?,
+        })
+    }
+
+    pub fn adapter_info(&self) -> &AdapterInfo {
+        &self.renderer.adapter_info
+    }
+
+    pub fn render(&self, graph: &Graph, output: NodeId, long_edge: Option<u32>) -> Result<Frame> {
+        self.renderer.render(graph, output, long_edge)
+    }
+}
+
+pub struct Frame {
+    width: u32,
+    height: u32,
+    color_space: ColorSpace,
+    pixels: Vec<u8>,
+    render_time_ms: f64,
+}
+
+impl Frame {
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn color_space(&self) -> ColorSpace {
+        self.color_space
+    }
+
+    pub fn render_time_ms(&self) -> f64 {
+        self.render_time_ms
+    }
+
+    pub fn save(&self, path: impl AsRef<Path>, quality: u8) -> Result<()> {
+        let path = path.as_ref();
+        let extension = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(str::to_ascii_lowercase);
+
+        match extension.as_deref() {
+            Some("png") => {
+                let file = std::io::BufWriter::new(std::fs::File::create(path)?);
+                let mut encoder = image::codecs::png::PngEncoder::new(file);
+                encoder
+                    .set_icc_profile(self.icc_profile()?)
+                    .map_err(|error| Error::render(format!("PNG ICC profile failed: {error}")))?;
+                encoder.write_image(
+                    &self.pixels,
+                    self.width,
+                    self.height,
+                    image::ExtendedColorType::Rgba8,
+                )?;
+            }
+            Some("jpg" | "jpeg") => {
+                let mut rgb = Vec::with_capacity(self.width as usize * self.height as usize * 3);
+                for pixel in self.pixels.chunks_exact(4) {
+                    rgb.extend_from_slice(&pixel[..3]);
+                }
+
+                let file = std::fs::File::create(path)?;
+                let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
+                    std::io::BufWriter::new(file),
+                    quality.clamp(1, 100),
+                );
+                encoder
+                    .set_icc_profile(self.icc_profile()?)
+                    .map_err(|error| Error::render(format!("JPEG ICC profile failed: {error}")))?;
+                encoder.encode(
+                    &rgb,
+                    self.width,
+                    self.height,
+                    image::ExtendedColorType::Rgb8,
+                )?;
+            }
+            _ => {
+                return Err(Error::render(
+                    "unsupported output extension; use .png, .jpg, or .jpeg",
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn icc_profile(&self) -> Result<Vec<u8>> {
+        encode_icc_profile(self.color_space)
+    }
+}
+
+struct GpuRenderer {
+    _instance: wgpu::Instance,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    adapter_info: AdapterInfo,
+    exposure: Kernel,
+    output: Kernel,
+}
+
+impl GpuRenderer {
+    fn new() -> Result<Self> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            apply_limit_buckets: false,
+        }))
+        .map_err(|error| Error::render(format!("no suitable GPU adapter: {error}")))?;
+
+        let info = adapter.get_info();
+        let adapter_info = AdapterInfo {
+            name: info.name,
+            backend: format!("{:?}", info.backend),
+            device_type: format!("{:?}", info.device_type),
+            driver: if info.driver_info.is_empty() {
+                info.driver
+            } else {
+                info.driver_info
+            },
+        };
+
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("calotype device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            ..Default::default()
+        }))
+        .map_err(|error| Error::render(format!("failed to create GPU device: {error}")))?;
+
+        let exposure = Kernel::exposure(&device);
+        let output = Kernel::output(&device);
+
+        Ok(Self {
+            _instance: instance,
+            device,
+            queue,
+            adapter_info,
+            exposure,
+            output,
+        })
+    }
+
+    fn render(&self, graph: &Graph, output: NodeId, long_edge: Option<u32>) -> Result<Frame> {
+        let started = Instant::now();
+        let (input, color_space) = graph.output_node(output)?;
+        let (source_width, source_height) = graph.image_dimensions(input)?;
+        let (width, height) = target_dimensions(source_width, source_height, long_edge)?;
+
+        let input_image = self.evaluate_image(graph, input)?;
+        let output_texture = self.create_output_texture(width, height);
+        let output_view = output_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let matrix = rec2020_to(color_space);
+        let params = OutputParams {
+            target_width: width,
+            target_height: height,
+            _padding0: 0,
+            _padding1: 0,
+            matrix_0: [matrix[0][0], matrix[0][1], matrix[0][2], 0.0],
+            matrix_1: [matrix[1][0], matrix[1][1], matrix[1][2], 0.0],
+            matrix_2: [matrix[2][0], matrix[2][1], matrix[2][2], 0.0],
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("output parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let input_view = input_image
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("output bind group"),
+            layout: &self.output.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&input_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&output_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: param_buffer.as_entire_binding(),
+                },
+            ],
+        });
+
+        let padded_bytes_per_row = width
+            .checked_mul(4)
+            .map(|row| row.div_ceil(COPY_ROW_ALIGNMENT) * COPY_ROW_ALIGNMENT)
+            .ok_or_else(|| Error::render("output row size overflow"))?;
+        let buffer_size = padded_bytes_per_row as u64 * height as u64;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("output readback"),
+            size: buffer_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("output encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("output transform"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.output.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            let (x, y) = workgroups(width, height, 8, 8);
+            pass.dispatch_workgroups(x, y, 1);
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &output_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let submission = self.queue.submit(Some(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (sender, receiver) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            })
+            .map_err(|error| Error::render(format!("GPU readback poll failed: {error}")))?;
+        receiver
+            .recv()
+            .map_err(|error| Error::render(format!("GPU readback callback failed: {error}")))?
+            .map_err(|error| Error::render(format!("GPU buffer mapping failed: {error}")))?;
+
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|error| Error::render(format!("mapped range unavailable: {error}")))?;
+        let row_bytes = width as usize * 4;
+        let mut pixels = Vec::with_capacity(row_bytes * height as usize);
+        for row in 0..height as usize {
+            let start = row * padded_bytes_per_row as usize;
+            pixels.extend_from_slice(&mapped[start..start + row_bytes]);
+        }
+        drop(mapped);
+        readback.unmap();
+
+        Ok(Frame {
+            width,
+            height,
+            color_space,
+            pixels,
+            render_time_ms: started.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    fn evaluate_image(&self, graph: &Graph, node: NodeId) -> Result<GpuImage> {
+        match graph.node(node)? {
+            Node::Synthetic { width, height } => {
+                let pixels = synthetic_pattern(*width, *height);
+                self.upload_source(*width, *height, &pixels)
+            }
+            Node::Exposure { input, ev } => {
+                let source = self.evaluate_image(graph, *input)?;
+                self.apply_exposure(&source, *ev)
+            }
+            Node::Output { .. } => {
+                Err(Error::render("output node cannot be evaluated as an image"))
+            }
+        }
+    }
+
+    fn upload_source(&self, width: u32, height: u32, pixels: &[u16]) -> Result<GpuImage> {
+        let pixels: Vec<f32> = pixels
+            .iter()
+            .map(|value| *value as f32 / u16::MAX as f32)
+            .collect();
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("synthetic source"),
+            size: extent(width, height),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(&pixels),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 16),
+                rows_per_image: Some(height),
+            },
+            extent(width, height),
+        );
+        Ok(GpuImage {
+            texture,
+            width,
+            height,
+        })
+    }
+
+    fn apply_exposure(&self, source: &GpuImage, ev: f32) -> Result<GpuImage> {
+        let destination = self.create_float_texture(source.width, source.height, "exposure");
+        let params = ExposureParams {
+            ev,
+            _padding: [0.0; 3],
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("exposure parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let source_view = source
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("exposure bind group"),
+            layout: &self.exposure.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: param_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(
+            &self.exposure,
+            &bind_group,
+            source.width,
+            source.height,
+            "exposure",
+        );
+        Ok(destination)
+    }
+
+    fn dispatch(
+        &self,
+        kernel: &Kernel,
+        bind_group: &wgpu::BindGroup,
+        width: u32,
+        height: u32,
+        label: &str,
+    ) {
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(label),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&kernel.pipeline);
+            pass.set_bind_group(0, bind_group, &[]);
+            let (x, y) = workgroups(width, height, 8, 8);
+            pass.dispatch_workgroups(x, y, 1);
+        }
+        self.queue.submit(Some(encoder.finish()));
+    }
+
+    fn create_float_texture(&self, width: u32, height: u32, label: &str) -> GpuImage {
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: extent(width, height),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+            view_formats: &[],
+        });
+        GpuImage {
+            texture,
+            width,
+            height,
+        }
+    }
+
+    fn create_output_texture(&self, width: u32, height: u32) -> wgpu::Texture {
+        self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("encoded output"),
+            size: extent(width, height),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+    }
+}
+
+struct GpuImage {
+    texture: wgpu::Texture,
+    width: u32,
+    height: u32,
+}
+
+struct Kernel {
+    pipeline: wgpu::ComputePipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+}
+
+impl Kernel {
+    fn exposure(device: &wgpu::Device) -> Self {
+        let label = "exposure";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                storage_texture_entry(1, wgpu::TextureFormat::Rgba32Float),
+                uniform_entry(2),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            include_str!("shaders/exposure.wgsl"),
+            bind_group_layout,
+        )
+    }
+
+    fn output(device: &wgpu::Device) -> Self {
+        let label = "output";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                storage_texture_entry(1, wgpu::TextureFormat::Rgba8Unorm),
+                uniform_entry(2),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            include_str!("shaders/output.wgsl"),
+            bind_group_layout,
+        )
+    }
+
+    fn new(
+        device: &wgpu::Device,
+        label: &str,
+        source: &str,
+        bind_group_layout: wgpu::BindGroupLayout,
+    ) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(source)),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(label),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(label),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        Self {
+            pipeline,
+            bind_group_layout,
+        }
+    }
+}
+
+fn texture_entry(binding: u32, filterable: bool) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn storage_texture_entry(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format,
+            view_dimension: wgpu::TextureViewDimension::D2,
+        },
+        count: None,
+    }
+}
+
+fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ExposureParams {
+    ev: f32,
+    _padding: [f32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct OutputParams {
+    target_width: u32,
+    target_height: u32,
+    _padding0: u32,
+    _padding1: u32,
+    matrix_0: [f32; 4],
+    matrix_1: [f32; 4],
+    matrix_2: [f32; 4],
+}
+
+fn encode_icc_profile(color_space: ColorSpace) -> Result<Vec<u8>> {
+    let profile = match color_space {
+        ColorSpace::Srgb => moxcms::ColorProfile::new_srgb(),
+        ColorSpace::DisplayP3 => moxcms::ColorProfile::new_display_p3(),
+    };
+    let mut bytes = profile
+        .encode()
+        .map_err(|error| Error::render(format!("failed to encode ICC profile: {error}")))?;
+    let padding = (4 - bytes.len() % 4) % 4;
+    bytes.resize(bytes.len() + padding, 0);
+    let profile_size = (bytes.len() as u32).to_be_bytes();
+    bytes[..4].copy_from_slice(&profile_size);
+
+    // ICC requires the PCS illuminant to be the fixed D50 encoding.
+    bytes[68..80].copy_from_slice(&[
+        0x00, 0x00, 0xf6, 0xd6, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0xd3, 0x2d,
+    ]);
+    Ok(bytes)
+}
+
+fn target_dimensions(width: u32, height: u32, long_edge: Option<u32>) -> Result<(u32, u32)> {
+    let Some(limit) = long_edge else {
+        return Ok((width, height));
+    };
+    if limit == 0 {
+        return Err(Error::render("long_edge must be positive"));
+    }
+
+    let longest = width.max(height);
+    if longest <= limit {
+        return Ok((width, height));
+    }
+
+    if width >= height {
+        Ok((limit, scale_dimension(height, limit, width)))
+    } else {
+        Ok((scale_dimension(width, limit, height), limit))
+    }
+}
+
+fn scale_dimension(value: u32, numerator: u32, denominator: u32) -> u32 {
+    ((value as u64 * numerator as u64 + denominator as u64 / 2) / denominator as u64).max(1) as u32
+}
+
+fn workgroups(width: u32, height: u32, workgroup_x: u32, workgroup_y: u32) -> (u32, u32) {
+    (width.div_ceil(workgroup_x), height.div_ceil(workgroup_y))
+}
+
+fn extent(width: u32, height: u32) -> wgpu::Extent3d {
+    wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{encode_icc_profile, target_dimensions};
+    use crate::ColorSpace;
+
+    #[test]
+    fn preview_preserves_aspect_ratio() {
+        assert_eq!(
+            target_dimensions(1600, 1000, Some(800)).unwrap(),
+            (800, 500)
+        );
+        assert_eq!(
+            target_dimensions(1000, 1600, Some(800)).unwrap(),
+            (500, 800)
+        );
+        assert_eq!(target_dimensions(320, 200, Some(800)).unwrap(), (320, 200));
+    }
+
+    #[test]
+    fn exported_icc_profiles_are_aligned_and_parseable() {
+        for color_space in [ColorSpace::Srgb, ColorSpace::DisplayP3] {
+            let bytes = encode_icc_profile(color_space).unwrap();
+            assert_eq!(bytes.len() % 4, 0);
+            assert_eq!(
+                u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize,
+                bytes.len()
+            );
+            moxcms::ColorProfile::new_from_slice(&bytes).unwrap();
+        }
+    }
+}

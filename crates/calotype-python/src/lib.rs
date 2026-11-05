@@ -1,0 +1,216 @@
+//! Python bindings for calotype.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use calotype_core::{ColorSpace, Engine as CoreEngine, Frame, Graph as CoreGraph, NodeId};
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::PyAny;
+
+#[pyclass(module = "calotype._native")]
+struct Engine {
+    inner: Option<CoreEngine>,
+    adapter_info: BTreeMap<String, String>,
+}
+
+#[pymethods]
+impl Engine {
+    #[new]
+    fn new() -> PyResult<Self> {
+        let engine = CoreEngine::new().map_err(to_runtime_error)?;
+        let info = engine.adapter_info();
+        let adapter_info = BTreeMap::from([
+            ("name".to_string(), info.name.clone()),
+            ("backend".to_string(), info.backend.clone()),
+            ("device_type".to_string(), info.device_type.clone()),
+            ("driver".to_string(), info.driver.clone()),
+        ]);
+        Ok(Self {
+            inner: Some(engine),
+            adapter_info,
+        })
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __exit__(
+        &mut self,
+        _exception_type: &Bound<'_, PyAny>,
+        _exception: &Bound<'_, PyAny>,
+        _traceback: &Bound<'_, PyAny>,
+    ) -> bool {
+        self.close();
+        false
+    }
+
+    fn close(&mut self) {
+        self.inner = None;
+    }
+
+    #[getter]
+    fn adapter_info(&self) -> BTreeMap<String, String> {
+        self.adapter_info.clone()
+    }
+
+    #[pyo3(signature = (output, *, long_edge=None))]
+    fn render(
+        &self,
+        py: Python<'_>,
+        output: &Node,
+        long_edge: Option<u32>,
+    ) -> PyResult<RenderResult> {
+        let engine = self
+            .inner
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("engine is closed"))?;
+        let graph = output
+            .graph
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .clone();
+        let output_id = output.id;
+        let frame = py
+            .detach(|| engine.render(&graph, output_id, long_edge))
+            .map_err(to_runtime_error)?;
+        Ok(RenderResult { inner: frame })
+    }
+}
+
+#[pyclass(module = "calotype._native")]
+#[derive(Clone)]
+struct Graph {
+    inner: Arc<Mutex<CoreGraph>>,
+}
+
+#[pymethods]
+impl Graph {
+    #[new]
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(CoreGraph::new())),
+        }
+    }
+
+    #[pyo3(signature = (*, width=1600, height=1000))]
+    fn synthetic_pattern(&self, width: u32, height: u32) -> PyResult<Node> {
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .synthetic_pattern(width, height)
+            .map_err(to_value_error)?;
+        Ok(self.node(id))
+    }
+
+    #[pyo3(signature = (image, *, ev))]
+    fn exposure(&self, image: &Node, ev: f32) -> PyResult<Node> {
+        self.ensure_same_graph(image)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .exposure(image.id, ev)
+            .map_err(to_value_error)?;
+        Ok(self.node(id))
+    }
+
+    #[pyo3(signature = (image, *, color_space="srgb"))]
+    fn output(&self, image: &Node, color_space: &str) -> PyResult<Node> {
+        self.ensure_same_graph(image)?;
+        let color_space = ColorSpace::parse(color_space).map_err(to_value_error)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .output(image.id, color_space)
+            .map_err(to_value_error)?;
+        Ok(self.node(id))
+    }
+}
+
+impl Graph {
+    fn node(&self, id: NodeId) -> Node {
+        Node {
+            graph: Arc::clone(&self.inner),
+            id,
+        }
+    }
+
+    fn ensure_same_graph(&self, node: &Node) -> PyResult<()> {
+        if Arc::ptr_eq(&self.inner, &node.graph) {
+            Ok(())
+        } else {
+            Err(PyValueError::new_err(
+                "node belongs to a different graph instance",
+            ))
+        }
+    }
+}
+
+#[pyclass(module = "calotype._native")]
+struct Node {
+    graph: Arc<Mutex<CoreGraph>>,
+    id: NodeId,
+}
+
+#[pymethods]
+impl Node {
+    fn __repr__(&self) -> String {
+        format!("<calotype.Node id={}>", self.id)
+    }
+}
+
+#[pyclass(module = "calotype._native")]
+struct RenderResult {
+    inner: Frame,
+}
+
+#[pymethods]
+impl RenderResult {
+    #[getter]
+    fn width(&self) -> u32 {
+        self.inner.width()
+    }
+
+    #[getter]
+    fn height(&self) -> u32 {
+        self.inner.height()
+    }
+
+    #[getter]
+    fn color_space(&self) -> &'static str {
+        self.inner.color_space().name()
+    }
+
+    #[getter]
+    fn render_time_ms(&self) -> f64 {
+        self.inner.render_time_ms()
+    }
+
+    #[pyo3(signature = (path, *, quality=90))]
+    fn save(&self, path: PathBuf, quality: u8) -> PyResult<()> {
+        self.inner.save(path, quality).map_err(to_runtime_error)
+    }
+}
+
+#[pymodule]
+fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<Engine>()?;
+    module.add_class::<Graph>()?;
+    module.add_class::<Node>()?;
+    module.add_class::<RenderResult>()?;
+    module.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    Ok(())
+}
+
+fn to_runtime_error(error: calotype_core::Error) -> PyErr {
+    PyRuntimeError::new_err(error.to_string())
+}
+
+fn to_value_error(error: calotype_core::Error) -> PyErr {
+    PyValueError::new_err(error.to_string())
+}

@@ -19,7 +19,7 @@ target/
 *.dll
 
 # Local caches and outputs
-.photolab-cache/
+.calotype-cache/
 artifacts/
 benchmark-results/
 *.log
