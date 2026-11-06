@@ -215,7 +215,11 @@ Implemented numerical nodes currently include:
 | `graph.radial_mask(image, center_x=..., center_y=..., radius_x=..., radius_y=..., feather=...)` | Normalized center, short-edge-relative radii, feather `0..1` | Typed elliptical radial mask |
 | `graph.color_range_mask(image, hue=..., ...)` | OKLCh hue band, chroma interval, scene-linear EV interval, independent feathers | Typed color qualifier mask |
 | `graph.brush_mask(image, strokes=[...])` | Ordered `BrushStroke` values with normalized polyline points, short-edge-relative radius, hardness, flow, and erase | Typed freehand coverage mask |
+| `graph.gaussian_blur(image, sigma=...)` | Gaussian sigma in `0..0.02` shorter-edge units, identity `0` | Halo-safe separable RGB blur with unchanged alpha |
+| `graph.local_contrast(image, amount=..., sigma=...)` | Amount `-1..1`, sigma `0..0.02` shorter-edge units, identity amount `0` | One unsharp/local-contrast luminance-ratio node |
+| `graph.edge_aware_denoise(image, amount=..., sigma=...)` | Amount `0..1`, sigma `0..0.001` shorter-edge units, identity amount `0` | Bounded edge-aware bilateral denoise |
 | `graph.blur_mask(mask, sigma=...)` | Gaussian sigma in `0..0.02` shorter-edge units, identity `0` | Typed separable mask blur |
+| `graph.import_mask(image, mask)` | Matching raster-mask dimensions and an explicit `RasterMask` | Typed imported grayscale or alpha coverage |
 | `graph.invert_mask(mask)` | One mask | Scalar coverage inversion |
 | `graph.combine_masks(left, right, operation=...)` | Matching masks; `add`, `multiply`, or `subtract` | Clamped coverage composition |
 | `graph.blend(base, adjusted, mask)` | Two matching image branches and one matching mask | Normal blend from base to adjusted |
@@ -405,6 +409,47 @@ soft_selection = graph.combine_masks(soft_brush, upper_frame, operation="multipl
 `ceil(3 * sigma)` pixels and clamps sampling at image edges, so a constant mask
 remains constant through the boundary. Blurred masks can feed inversion,
 combination, and blending like any other typed mask.
+
+### 5.3 Spatial detail and imported masks
+
+```python
+detail = graph.gaussian_blur(source, sigma=0.008)
+detail = graph.local_contrast(detail, amount=0.25, sigma=0.006)
+detail = graph.edge_aware_denoise(detail, amount=0.3, sigma=0.0005)
+
+mask = ct.RasterMask.from_file("selection.png")
+selected = graph.import_mask(source, mask)
+localized = graph.blend(source, detail, selected)
+```
+
+`gaussian_blur` is the shared separable halo primitive. Its sigma is in
+shorter-edge units, `sigma=0` is an exact identity, and the radius is
+`ceil(3 * sigma * shorter_edge)`. RGB is filtered independently, alpha is
+copied from the center pixel, sampling clamps at the execution-image edge, and
+negative or greater-than-one RGB is not clipped.
+
+`local_contrast` is the single parameterized unsharp/detail node; there are no
+separate clarity or texture aliases. It computes a blurred Rec.2020 luminance
+and scales RGB by `(L + amount * (L - blur_L)) / L`. `amount=0` is identity,
+nonpositive luminance passes through, and the result is not implicitly clipped.
+
+`edge_aware_denoise` is a bounded bilateral filter using spatial distance and
+Rec.2020 luminance difference. Its fixed range sigma is `0.1`; non-finite
+samples are ignored, while non-finite centers pass through. All three nodes
+preserve straight alpha and declare their halos to the existing full-frame/tile
+scheduler.
+
+`RasterMask.from_file` and `RasterMask.from_bytes` accept grayscale or images
+with an alpha channel. When an alpha channel is present, alpha is the coverage;
+otherwise grayscale intensity is used. RGB-only input raises `MaskError`. EXIF
+orientation is applied once at ingestion. The mask is not
+color-managed and has no ICC transform. Its id is a content-addressed SHA-256
+identifier over the source bytes, decoder/format version, dimensions,
+orientation, and interpretation. `graph.import_mask` requires dimensions equal
+to the image node; an imported mask is a typed Mask node and can be combined,
+inverted, blurred, or used in `blend`. Encoded mask data is limited to 256 MiB,
+and decoder dimensions are checked against a 2 GiB estimated working-set limit
+before the full image allocation.
 
 ## 7. Rendering
 
@@ -633,21 +678,22 @@ restored = ct.Graph.load(
     "grade.calotype.json",
     sources=[photo],
     luts=[look],
+    masks=[selection],
 )
 main = restored.output_handle("main")
 result = engine.render(main, long_edge=2048)
 ```
 
-`ct.Graph.from_json(payload, sources=[photo], luts=[look])` performs the same
-operation from memory. Loading returns a normal mutable graph; new nodes and
-outputs may be appended without changing previously saved bytes.
+`ct.Graph.from_json(payload, sources=[photo], luts=[look], masks=[selection])`
+performs the same operation from memory. Loading returns a normal mutable graph;
+new nodes and outputs may be appended without changing previously saved bytes.
 
 Serialized graphs use stable node IDs, node type/version identifiers, explicit
 Image/Mask/Lut/Scalar/Output port kinds, named outputs, explicit parameter
-values, LUT descriptors, and built-in color-profile name/version metadata. The
-JSON is canonical and byte-stable. It never contains Python object pointers,
-callbacks, module paths, LUT payloads, temporary GPU identities, or source file
-paths.
+values, LUT and raster-mask descriptors, and built-in color-profile
+name/version metadata. The JSON is canonical and byte-stable. It never contains
+Python object pointers, callbacks, module paths, LUT or mask payloads,
+temporary GPU identities, or source file paths.
 
 RAW source nodes contain the SHA-256 content hash, decoder name/version, detected
 format, and structured camera-profile identity. `sources` is an explicit
@@ -695,9 +741,10 @@ sources and intermediates when their expanded tiles fit. Error messages include
 the requested dimensions and the queried adapter limit where applicable.
 
 Graph document parsing, schema validation, parameter reconstruction, and
-source/LUT binding failures raise `GraphError`. Invalid LUT files raised during
-`Lut.from_cube` use `LutError`. Invalid arguments to graph construction methods
-continue to raise `ValueError` directly.
+source/LUT/raster-mask binding failures raise `GraphError`. Invalid LUT files
+raised during `Lut.from_cube` use `LutError`; invalid raster mask files or RGB-
+only mask inputs use `MaskError`. Invalid arguments to graph construction
+methods continue to raise `ValueError` directly.
 
 Analysis option and patch validation failures raise `AnalysisError`, which also
 subclasses `ValueError`. Invalid analysis target types raise `TypeError`.

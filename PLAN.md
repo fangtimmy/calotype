@@ -1,6 +1,6 @@
 # Execution Plan
 
-Updated: 2026-11-06
+Updated: 2026-11-07
 Branch: `rewrite/rust-core`
 
 This file is the only authoritative implementation queue for calotype. The
@@ -60,7 +60,7 @@ Statuses are `Next`, `Pending`, `Complete`, or `Blocked`. Exactly one incomplete
 milestone may be `Next`; later milestones are promoted only after the current
 milestone is accepted.
 
-Active execution slice: `B10.1` (Wave 1, with `B10.2`).
+Active execution slice: `B10.3` (Wave 2, double-sized).
 
 ## Milestone A: general execution core
 
@@ -388,13 +388,13 @@ Why:
 
 Implementation waves:
 
-- `B10.1` (Wave 1): Freeze and implement the spatial-filter set. Start with
+- `B10.1` (Wave 1, Complete): Freeze and implement the spatial-filter set. Start with
   separable Gaussian blur as the halo foundation, then implement one
   parameterized local contrast/unsharp node rather than separate clarity and
   texture aliases. Implement noise reduction only with one documented
   edge-aware algorithm. Every filter declares a normalized radius, halo,
   border policy, and exact identity.
-- `B10.2` (Wave 1): Add imported raster masks as content-addressed typed Mask
+- `B10.2` (Wave 1, Complete): Add imported raster masks as content-addressed typed Mask
   resources with explicit bind-on-load behavior, grayscale/alpha
   interpretation, and orientation normalization. Benchmark the current
   1024-point brush before choosing bounded segment indexing or cached

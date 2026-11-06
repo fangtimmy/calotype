@@ -302,10 +302,38 @@ Iterate toward a general, cross-platform professional RAW grading engine:
   Rust core does not link the NumPy C API, avoiding the macOS import failure from
   the abandoned direct `numpy` crate integration.
 
+## Current Wave
+
+- B10 Wave 1 (`B10.1` + `B10.2`) is implemented and has passed the complete
+  portable gate. The wave commit is the handoff point to `B10.3`; no B10.3
+  implementation starts before that commit exists.
+- `spatial.gaussian_blur` v1, `spatial.local_contrast` v1, and
+  `spatial.edge_aware_denoise` v1 share the existing halo planner. They preserve
+  straight alpha, do not clamp negative or `>1` RGB, pass through non-finite
+  centers, and are full-frame/tiled equivalent.
+- Imported raster masks are content-addressed `resource.mask` nodes backed by
+  `ct.RasterMask`. Grayscale and alpha coverage are supported with EXIF
+  orientation normalization; RGB-only masks are rejected. Graph loading
+  requires explicit `masks=` bindings and rejects missing, duplicate,
+  incompatible, or dimension-mismatched resources. Encoded inputs are limited
+  to 256 MiB, and decoded working memory is bounded before full allocation.
+- The 1024-point freehand brush benchmark is committed as an ignored internal
+  test. On the current Intel UHD 630/Vulkan (Mesa 26.1.6) host, the unindexed
+  seven-run median was `406.618 ms`; the final bounded tile-segment indexing
+  measurement was `40.819 ms`, within the agreed `50 ms` interactive budget.
+  The benchmark reports adapter, backend, dimensions, graph shape, and cache
+  diagnostics.
+- The complete local portable gate passes 147 Rust tests with two ignored
+  benchmarks, Clippy with `-D warnings`, Ruff check/format, the release
+  extension rebuild, and 48 Python tests. GitHub Actions macOS 26/Metal,
+  Linux/Vulkan, conformance, and both enforced performance gates remain the
+  final remote acceptance for this wave.
+
 ## Next Batch
 
-The authoritative execution queue is [PLAN.md](PLAN.md). The next batch is
-`B10.1: spatial filters`, together with `B10.2`.
+The authoritative execution queue is [PLAN.md](PLAN.md). B10 Wave 1 is complete
+after commit and remote acceptance. The next wave is the double-sized
+`B10.3: crop, rotate, scale, and explicit mask-coordinate transforms`.
 
 ## Verification
 
@@ -323,6 +351,14 @@ uv run pytest -q
 
 Latest batch verification:
 
+- B10 Wave 1 local portable gate: 147 Rust tests passed with two ignored
+  benchmarks, Clippy with `-D warnings`, Ruff check/format, release extension
+  rebuild, and 48 Python tests passed.
+- B10 Wave 1 focused coverage includes spatial identity, impulse response,
+  high-contrast edge preservation, unclamped negative and `>1` constants,
+  straight-alpha preservation, halo boundaries, full-frame/tiled equality,
+  imported-mask EXIF normalization, binding errors, preview resampling, and
+  pre-allocation decoded-size rejection.
 - GitHub Actions run
   [`42266542975`](https://github.com/fangtimmy/calotype/actions/runs/42266542975)
   passes the complete Linux, macOS, and conformance workflow on commit

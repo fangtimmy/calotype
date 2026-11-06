@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem::size_of;
 use std::path::Path;
 use std::sync::{Mutex, mpsc};
@@ -12,8 +12,9 @@ use wgpu::util::DeviceExt;
 
 use crate::color::{linear_to_linear, rec2020_luminance_weights, rec2020_to};
 use crate::graph::{
-    BlackWhiteMixSettings, BlendMode, BrushMaskSettings, ColorSpace, DitherMode, GamutMapping,
-    Graph, HUE_BAND_COUNT, HaloSemantics, HueBandSettings, MAX_RGB_CURVE_POINTS,
+    BlackWhiteMixSettings, BlendMode, BrushMaskSettings, ColorSpace, DitherMode,
+    EdgeAwareDenoiseSettings, GamutMapping, GaussianBlurSettings, Graph, HUE_BAND_COUNT,
+    HaloSemantics, HueBandSettings, LocalContrastSettings, MAX_RGB_CURVE_POINTS,
     MAX_TONE_CURVE_POINTS, MaskBlurSettings, MaskCombineOp, MaskId, Node, NodeId,
     OklchAdjustSettings, OutputSettings, RgbCurveSettings, ToneZone,
 };
@@ -27,7 +28,7 @@ const WORKGROUP_X: u32 = 8;
 const WORKGROUP_Y: u32 = 8;
 const CACHE_SCHEMA_VERSION: u32 = 3;
 pub(crate) const COLOR_MATH_VERSION: &str = "calotype-color-math-v2";
-const SHADER_MANIFEST: &str = "calotype-shaders-v7+calotype-color-math-v2";
+const SHADER_MANIFEST: &str = "calotype-shaders-v8+calotype-color-math-v2";
 pub const DEFAULT_MEMORY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_ANALYSIS_BINS: u32 = 256;
 pub const DEFAULT_WAVEFORM_WIDTH: u32 = 256;
@@ -1015,6 +1016,9 @@ struct GpuRenderer {
     oklch_adjust: Kernel,
     hue_bands: Kernel,
     black_white_mix: Kernel,
+    gaussian_blur: Kernel,
+    local_contrast: Kernel,
+    edge_aware_denoise: Kernel,
     three_way_grade: Kernel,
     selective_color: Kernel,
     luminance_range_mask: Kernel,
@@ -1023,6 +1027,7 @@ struct GpuRenderer {
     color_range_mask: Kernel,
     brush_mask: Kernel,
     mask_blur: Kernel,
+    mask_resample: Kernel,
     mask_combine: Kernel,
     blend: Kernel,
     lut: Kernel,
@@ -1230,6 +1235,9 @@ impl GpuRenderer {
         let oklch_adjust = Kernel::oklch_adjust(&device);
         let hue_bands = Kernel::hue_bands(&device);
         let black_white_mix = Kernel::black_white_mix(&device);
+        let gaussian_blur = Kernel::gaussian_blur(&device);
+        let local_contrast = Kernel::local_contrast(&device);
+        let edge_aware_denoise = Kernel::edge_aware_denoise(&device);
         let three_way_grade = Kernel::three_way_grade(&device);
         let selective_color = Kernel::selective_color(&device);
         let luminance_range_mask = Kernel::luminance_range_mask(&device);
@@ -1238,6 +1246,7 @@ impl GpuRenderer {
         let color_range_mask = Kernel::color_range_mask(&device);
         let brush_mask = Kernel::brush_mask(&device);
         let mask_blur = Kernel::mask_blur(&device);
+        let mask_resample = Kernel::mask_resample(&device);
         let mask_combine = Kernel::mask_combine(&device);
         let blend = Kernel::blend(&device);
         let lut = Kernel::lut(&device);
@@ -1267,6 +1276,9 @@ impl GpuRenderer {
             oklch_adjust,
             hue_bands,
             black_white_mix,
+            gaussian_blur,
+            local_contrast,
+            edge_aware_denoise,
             three_way_grade,
             selective_color,
             luminance_range_mask,
@@ -1275,6 +1287,7 @@ impl GpuRenderer {
             color_range_mask,
             brush_mask,
             mask_blur,
+            mask_resample,
             mask_combine,
             blend,
             lut,
@@ -2183,6 +2196,53 @@ impl GpuRenderer {
                 let source = self.evaluate_image(context, *input, region)?;
                 self.apply_black_white_mix(&source, *settings)
             }
+            Node::GaussianBlur { input, settings } => {
+                if settings.is_identity() {
+                    let source = self.evaluate_image(context, *input, region)?;
+                    context.image_cache.insert((node, region), source.clone());
+                    return Ok(source);
+                }
+                let radius = settings.radius(context.execution);
+                let input_region = region.expand(radius, context.execution);
+                let source = self.evaluate_image(context, *input, input_region)?;
+                Ok(self.apply_gaussian_blur(&source, *settings, region, context.execution)?)
+            }
+            Node::LocalContrast { input, settings } => {
+                if settings.is_identity() {
+                    let source = self.evaluate_image(context, *input, region)?;
+                    context.image_cache.insert((node, region), source.clone());
+                    return Ok(source);
+                }
+                let radius = settings.radius(context.execution);
+                let input_region = region.expand(radius, context.execution);
+                let source = self.evaluate_image(context, *input, input_region)?;
+                let blurred = self.apply_gaussian_blur(
+                    &source,
+                    GaussianBlurSettings {
+                        sigma: settings.sigma,
+                    },
+                    region,
+                    context.execution,
+                )?;
+                Ok(self.apply_local_contrast(
+                    &source,
+                    &blurred,
+                    *settings,
+                    region,
+                    context.execution,
+                )?)
+            }
+            Node::EdgeAwareDenoise { input, settings } => {
+                if settings.is_identity() {
+                    let source = self.evaluate_image(context, *input, region)?;
+                    context.image_cache.insert((node, region), source.clone());
+                    return Ok(source);
+                }
+                let radius = settings.radius(context.execution);
+                let input_region = region.expand(radius, context.execution);
+                let source = self.evaluate_image(context, *input, input_region)?;
+                Ok(self.apply_edge_aware_denoise(&source, *settings, region, context.execution)?)
+            }
             Node::ThreeWayGrade { input, settings } => {
                 let source = self.evaluate_image(context, *input, region)?;
                 self.apply_three_way_grade(&source, *settings)
@@ -2246,6 +2306,7 @@ impl GpuRenderer {
             | Node::RadialMask { .. }
             | Node::ColorRangeMask { .. }
             | Node::BrushMask { .. }
+            | Node::RasterMask { .. }
             | Node::MaskBlur { .. }
             | Node::MaskInvert { .. }
             | Node::MaskCombine { .. } => {
@@ -2347,6 +2408,18 @@ impl GpuRenderer {
             }
             Node::BrushMask { settings, .. } => {
                 self.apply_brush_mask(region, context.execution, settings)
+            }
+            Node::RasterMask { mask } => {
+                let mask_dimensions = (mask.width(), mask.height());
+                if mask_dimensions == context.execution {
+                    self.upload_raster_mask_region(mask, region, context.execution)
+                } else {
+                    let source_region =
+                        source_region_for_target(mask_dimensions, context.execution, region);
+                    let source =
+                        self.upload_raster_mask_region(mask, source_region, mask_dimensions);
+                    self.apply_mask_resample(&source, region, context.execution)
+                }
             }
             Node::MaskBlur { input, settings } => {
                 let radius = settings.radius(context.execution);
@@ -3091,6 +3164,255 @@ impl GpuRenderer {
         Ok(destination)
     }
 
+    fn apply_gaussian_blur(
+        &self,
+        source: &GpuImage,
+        settings: GaussianBlurSettings,
+        output_region: PixelRegion,
+        canvas: (u32, u32),
+    ) -> Result<GpuImage> {
+        let sigma_pixels = settings.sigma * canvas.0.min(canvas.1) as f32;
+        let (radius, weights) = gaussian_mask_kernel(sigma_pixels);
+        if radius == 0 {
+            return Ok(source.clone());
+        }
+        let weight_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("gaussian blur kernel"),
+                contents: bytemuck::cast_slice(&weights),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let horizontal_y = output_region.y.saturating_sub(radius);
+        let horizontal_bottom = output_region.bottom().saturating_add(radius).min(canvas.1);
+        let horizontal_region = PixelRegion::new(
+            output_region.x,
+            horizontal_y,
+            output_region.width,
+            horizontal_bottom - horizontal_y,
+        );
+        let intermediate =
+            self.create_float_texture(horizontal_region, canvas, "gaussian blur horizontal");
+        self.apply_gaussian_blur_pass(
+            source,
+            &intermediate,
+            [1, 0],
+            radius,
+            &weight_buffer,
+            "gaussian blur horizontal",
+        );
+        let destination =
+            self.create_float_texture(output_region, canvas, "gaussian blur vertical");
+        self.apply_gaussian_blur_pass(
+            &intermediate,
+            &destination,
+            [0, 1],
+            radius,
+            &weight_buffer,
+            "gaussian blur vertical",
+        );
+        Ok(destination)
+    }
+
+    fn apply_gaussian_blur_pass(
+        &self,
+        source: &GpuImage,
+        destination: &GpuImage,
+        step: [i32; 2],
+        radius: u32,
+        weight_buffer: &wgpu::Buffer,
+        label: &str,
+    ) {
+        let source_view = source
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let params = GaussianBlurParams {
+            radius,
+            _padding: 0,
+            step,
+            source_origin: source.origin,
+            destination_origin: destination.origin,
+            destination_size: [destination.width, destination.height],
+            canvas_size: [destination.canvas.0, destination.canvas.1],
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("gaussian blur parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gaussian blur bind group"),
+            layout: &self.gaussian_blur.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: weight_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: param_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(label),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.gaussian_blur.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            let (x, y) = workgroups(
+                destination.width,
+                destination.height,
+                WORKGROUP_X,
+                WORKGROUP_Y,
+            );
+            pass.dispatch_workgroups(x, y, 1);
+        }
+        self.queue.submit(Some(encoder.finish()));
+    }
+
+    fn apply_local_contrast(
+        &self,
+        source: &GpuImage,
+        blurred: &GpuImage,
+        settings: LocalContrastSettings,
+        output_region: PixelRegion,
+        canvas: (u32, u32),
+    ) -> Result<GpuImage> {
+        let destination = self.create_float_texture(output_region, canvas, "local contrast");
+        let params = LocalContrastParams {
+            amount: settings.amount,
+            _padding: [0.0; 3],
+            source_origin: source.origin,
+            blurred_origin: blurred.origin,
+            destination_origin: destination.origin,
+            _padding_2: [0; 2],
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("local contrast parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let source_view = source
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let blurred_view = blurred
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("local contrast bind group"),
+            layout: &self.local_contrast.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&blurred_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: param_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(
+            &self.local_contrast,
+            &bind_group,
+            destination.width,
+            destination.height,
+            "local contrast",
+        );
+        Ok(destination)
+    }
+
+    fn apply_edge_aware_denoise(
+        &self,
+        source: &GpuImage,
+        settings: EdgeAwareDenoiseSettings,
+        output_region: PixelRegion,
+        canvas: (u32, u32),
+    ) -> Result<GpuImage> {
+        let destination = self.create_float_texture(output_region, canvas, "edge-aware denoise");
+        let sigma_pixels = settings.sigma * canvas.0.min(canvas.1) as f32;
+        let params = EdgeAwareDenoiseParams {
+            radius: settings.radius((canvas.0, canvas.1)),
+            amount: settings.amount,
+            spatial_sigma: sigma_pixels.max(1.0e-6),
+            range_sigma: 0.1,
+            source_origin: source.origin,
+            destination_origin: destination.origin,
+            destination_size: [destination.width, destination.height],
+            canvas_size: [canvas.0, canvas.1],
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("edge-aware denoise parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let source_view = source
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("edge-aware denoise bind group"),
+            layout: &self.edge_aware_denoise.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: param_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(
+            &self.edge_aware_denoise,
+            &bind_group,
+            destination.width,
+            destination.height,
+            "edge-aware denoise",
+        );
+        Ok(destination)
+    }
+
     fn apply_three_way_grade(
         &self,
         source: &GpuImage,
@@ -3398,12 +3720,26 @@ impl GpuRenderer {
             });
         }
 
+        let index = if gpu_points.len() >= 32 {
+            build_brush_index(&gpu_points, &gpu_strokes, min_dimension, canvas)
+        } else {
+            None
+        };
+        let (tile_offsets, tile_strokes, segments, use_index) = match index {
+            Some(index) => (index.tile_offsets, index.tile_strokes, index.segments, 1),
+            None => (vec![0, 0], Vec::new(), Vec::new(), 0),
+        };
+        let tile_size = BRUSH_TILE_SIZE;
+        let tiles_x = canvas.0.div_ceil(tile_size);
         let params = BrushMaskParams {
             stroke_count: gpu_strokes.len() as u32,
             min_dimension,
             origin: region.origin(),
             canvas_size: [canvas.0, canvas.1],
-            _padding: [0; 2],
+            tile_size,
+            tiles_x,
+            use_index,
+            _padding: 0,
         };
         let param_buffer = self
             .device
@@ -3436,6 +3772,42 @@ impl GpuRenderer {
                 },
                 usage: wgpu::BufferUsages::STORAGE,
             });
+        let empty_tile_offset = 0_u32;
+        let empty_tile_stroke = BrushTileStrokeData::zeroed();
+        let empty_segment = BrushSegmentData::zeroed();
+        let tile_offset_buffer =
+            self.device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("brush mask tile offsets"),
+                    contents: if tile_offsets.is_empty() {
+                        bytemuck::bytes_of(&empty_tile_offset)
+                    } else {
+                        bytemuck::cast_slice(&tile_offsets)
+                    },
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
+        let tile_stroke_buffer =
+            self.device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("brush mask tile strokes"),
+                    contents: if tile_strokes.is_empty() {
+                        bytemuck::bytes_of(&empty_tile_stroke)
+                    } else {
+                        bytemuck::cast_slice(&tile_strokes)
+                    },
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
+        let segment_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("brush mask segments"),
+                contents: if segments.is_empty() {
+                    bytemuck::bytes_of(&empty_segment)
+                } else {
+                    bytemuck::cast_slice(&segments)
+                },
+                usage: wgpu::BufferUsages::STORAGE,
+            });
         let destination_view = destination
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -3459,6 +3831,18 @@ impl GpuRenderer {
                     binding: 3,
                     resource: point_buffer.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: tile_offset_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: tile_stroke_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: segment_buffer.as_entire_binding(),
+                },
             ],
         });
         self.dispatch(
@@ -3467,6 +3851,114 @@ impl GpuRenderer {
             region.width,
             region.height,
             "brush mask",
+        );
+        destination
+    }
+
+    fn upload_raster_mask_region(
+        &self,
+        mask: &crate::RasterMask,
+        region: PixelRegion,
+        canvas: (u32, u32),
+    ) -> GpuMask {
+        #[cfg(test)]
+        self.record_allocation("raster mask", region.width, region.height);
+        let row_bytes = region.width * 4;
+        let padded_row_bytes = row_bytes.div_ceil(COPY_ROW_ALIGNMENT) * COPY_ROW_ALIGNMENT;
+        let source = bytemuck::cast_slice::<f32, u8>(mask.coverage());
+        let mut padded = vec![0_u8; padded_row_bytes as usize * region.height as usize];
+        for row in 0..region.height as usize {
+            let source_start =
+                ((region.y as usize + row) * mask.width() as usize + region.x as usize) * 4;
+            let target_start = row * padded_row_bytes as usize;
+            padded[target_start..target_start + row_bytes as usize]
+                .copy_from_slice(&source[source_start..source_start + row_bytes as usize]);
+        }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("raster mask"),
+            size: extent(region.width, region.height),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &padded,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row_bytes),
+                rows_per_image: Some(region.height),
+            },
+            extent(region.width, region.height),
+        );
+        GpuMask {
+            texture,
+            width: region.width,
+            height: region.height,
+            origin: region.origin(),
+            canvas,
+        }
+    }
+
+    fn apply_mask_resample(
+        &self,
+        source: &GpuMask,
+        output_region: PixelRegion,
+        target_canvas: (u32, u32),
+    ) -> GpuMask {
+        let destination =
+            self.create_mask_texture(output_region, target_canvas, "raster mask resample");
+        let params = MaskResampleParams {
+            source_origin: source.origin,
+            source_size: [source.canvas.0, source.canvas.1],
+            destination_origin: destination.origin,
+            destination_size: [destination.canvas.0, destination.canvas.1],
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("raster mask resample parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let source_view = source
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("raster mask resample bind group"),
+            layout: &self.mask_resample.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: param_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(
+            &self.mask_resample,
+            &bind_group,
+            destination.width,
+            destination.height,
+            "raster mask resample",
         );
         destination
     }
@@ -4931,6 +5423,9 @@ fn cumulative_halo(graph: &Graph, node: NodeId, execution: (u32, u32)) -> Result
         | Node::OklchAdjust { input, .. }
         | Node::HueBands { input, .. }
         | Node::BlackWhiteMix { input, .. }
+        | Node::GaussianBlur { input, .. }
+        | Node::LocalContrast { input, .. }
+        | Node::EdgeAwareDenoise { input, .. }
         | Node::ThreeWayGrade { input, .. }
         | Node::SelectiveColor { input, .. }
         | Node::Lut1d { input, .. }
@@ -4960,6 +5455,7 @@ fn cumulative_halo(graph: &Graph, node: NodeId, execution: (u32, u32)) -> Result
         Node::MaskBlur { input, .. } => {
             child_halo = cumulative_halo(graph, input.node_id(), execution)?;
         }
+        Node::RasterMask { .. } => {}
         Node::MaskInvert { input } => {
             child_halo = cumulative_halo(graph, input.node_id(), execution)?;
         }
@@ -4974,23 +5470,30 @@ fn cumulative_halo(graph: &Graph, node: NodeId, execution: (u32, u32)) -> Result
     Ok(own.saturating_add(child_halo))
 }
 
+#[derive(Default)]
+struct WorkingSetCounts {
+    image_nodes: u64,
+    mask_nodes: u64,
+    decoded_sources: Vec<(u32, u32)>,
+    raster_mask_dimensions: Vec<(u32, u32)>,
+    has_mask_blur: bool,
+    extra_image_textures: u64,
+}
+
 fn collect_working_set_counts(
     graph: &Graph,
     node: NodeId,
     visited: &mut HashSet<NodeId>,
-    image_nodes: &mut u64,
-    mask_nodes: &mut u64,
-    decoded_sources: &mut Vec<(u32, u32)>,
-    has_mask_blur: &mut bool,
+    counts: &mut WorkingSetCounts,
 ) -> Result<()> {
     if !visited.insert(node) {
         return Ok(());
     }
     match graph.node(node)? {
-        Node::Synthetic { .. } => *image_nodes += 1,
+        Node::Synthetic { .. } => counts.image_nodes += 1,
         Node::Decoded { image, .. } => {
-            *image_nodes += 1;
-            decoded_sources.push((image.width(), image.height()));
+            counts.image_nodes += 1;
+            counts.decoded_sources.push((image.width(), image.height()));
         }
         Node::Exposure { input, .. }
         | Node::WhiteBalance { input, .. }
@@ -5003,114 +5506,68 @@ fn collect_working_set_counts(
         | Node::OklchAdjust { input, .. }
         | Node::HueBands { input, .. }
         | Node::BlackWhiteMix { input, .. }
+        | Node::GaussianBlur { input, .. }
+        | Node::LocalContrast { input, .. }
+        | Node::EdgeAwareDenoise { input, .. }
         | Node::ThreeWayGrade { input, .. }
         | Node::SelectiveColor { input, .. }
         | Node::Lut1d { input, .. }
         | Node::Lut3d { input, .. }
         | Node::ColorConvert { input, .. }
         | Node::Opacity { input, .. } => {
-            *image_nodes += 1;
-            collect_working_set_counts(
-                graph,
-                *input,
-                visited,
-                image_nodes,
-                mask_nodes,
-                decoded_sources,
-                has_mask_blur,
-            )?;
+            counts.image_nodes += 1;
+            collect_working_set_counts(graph, *input, visited, counts)?;
+            let extra_textures = match graph.node(node)? {
+                Node::GaussianBlur { .. } => 1,
+                Node::LocalContrast { .. } => 2,
+                _ => 0,
+            };
+            if extra_textures != 0 {
+                counts.extra_image_textures =
+                    counts.extra_image_textures.saturating_add(extra_textures);
+            }
         }
         Node::Blend {
             base,
             adjusted,
             mask,
         } => {
-            *image_nodes += 1;
+            counts.image_nodes += 1;
             for input in [*base, *adjusted, mask.node_id()] {
-                collect_working_set_counts(
-                    graph,
-                    input,
-                    visited,
-                    image_nodes,
-                    mask_nodes,
-                    decoded_sources,
-                    has_mask_blur,
-                )?;
+                collect_working_set_counts(graph, input, visited, counts)?;
             }
         }
         Node::Composite { base, top, .. } => {
-            *image_nodes += 1;
-            collect_working_set_counts(
-                graph,
-                *base,
-                visited,
-                image_nodes,
-                mask_nodes,
-                decoded_sources,
-                has_mask_blur,
-            )?;
-            collect_working_set_counts(
-                graph,
-                *top,
-                visited,
-                image_nodes,
-                mask_nodes,
-                decoded_sources,
-                has_mask_blur,
-            )?;
+            counts.image_nodes += 1;
+            collect_working_set_counts(graph, *base, visited, counts)?;
+            collect_working_set_counts(graph, *top, visited, counts)?;
         }
         Node::LuminanceRangeMask { input, .. } | Node::ColorRangeMask { input, .. } => {
-            *mask_nodes += 1;
-            collect_working_set_counts(
-                graph,
-                *input,
-                visited,
-                image_nodes,
-                mask_nodes,
-                decoded_sources,
-                has_mask_blur,
-            )?;
+            counts.mask_nodes += 1;
+            collect_working_set_counts(graph, *input, visited, counts)?;
         }
         Node::LinearGradientMask { .. } | Node::RadialMask { .. } | Node::BrushMask { .. } => {
-            *mask_nodes += 1;
+            counts.mask_nodes += 1;
+        }
+        Node::RasterMask { mask } => {
+            counts.mask_nodes += 1;
+            counts
+                .raster_mask_dimensions
+                .push((mask.width(), mask.height()));
         }
         Node::MaskBlur { input, .. } => {
-            *mask_nodes += 1;
-            *has_mask_blur = true;
-            collect_working_set_counts(
-                graph,
-                input.node_id(),
-                visited,
-                image_nodes,
-                mask_nodes,
-                decoded_sources,
-                has_mask_blur,
-            )?;
+            counts.mask_nodes += 1;
+            counts.has_mask_blur = true;
+            collect_working_set_counts(graph, input.node_id(), visited, counts)?;
         }
         Node::MaskInvert { input } => {
-            *mask_nodes += 1;
-            collect_working_set_counts(
-                graph,
-                input.node_id(),
-                visited,
-                image_nodes,
-                mask_nodes,
-                decoded_sources,
-                has_mask_blur,
-            )?;
+            counts.mask_nodes += 1;
+            collect_working_set_counts(graph, input.node_id(), visited, counts)?;
         }
         Node::MaskCombine { left, right, .. } => {
-            *mask_nodes += 1;
+            counts.mask_nodes += 1;
             for input in [left.node_id(), right.node_id()] {
-                collect_working_set_counts(
-                    graph,
-                    input,
-                    visited,
-                    image_nodes,
-                    mask_nodes,
-                    decoded_sources,
-                    has_mask_blur,
-                )?;
+                collect_working_set_counts(graph, input, visited, counts)?;
             }
         }
         Node::Scalar { .. } | Node::LutResource { .. } | Node::Output { .. } => {}
@@ -5125,34 +5582,37 @@ fn estimate_full_frame_bytes(
     execution: (u32, u32),
     capabilities: &GpuCapabilities,
 ) -> Result<u64> {
-    let mut image_nodes = 0;
-    let mut mask_nodes = 0;
-    let mut decoded_sources = Vec::new();
-    let mut has_mask_blur = false;
-    collect_working_set_counts(
-        graph,
-        root,
-        &mut HashSet::new(),
-        &mut image_nodes,
-        &mut mask_nodes,
-        &mut decoded_sources,
-        &mut has_mask_blur,
-    )?;
-    let native_decoded_sources = decoded_sources
+    let mut counts = WorkingSetCounts::default();
+    collect_working_set_counts(graph, root, &mut HashSet::new(), &mut counts)?;
+    let native_decoded_sources = counts
+        .decoded_sources
         .iter()
         .filter(|dimensions| **dimensions == execution)
         .count() as u64;
-    image_nodes = image_nodes.saturating_sub(native_decoded_sources);
+    let image_nodes = counts.image_nodes.saturating_sub(native_decoded_sources);
     let area = u64::from(execution.0) * u64::from(execution.1);
     let mut bytes = image_nodes
         .saturating_mul(area)
         .saturating_mul(16)
-        .saturating_add(mask_nodes.saturating_mul(area).saturating_mul(4));
-    if has_mask_blur {
+        .saturating_add(counts.mask_nodes.saturating_mul(area).saturating_mul(4));
+    if counts.has_mask_blur {
         bytes = bytes.saturating_add(area.saturating_mul(4));
     }
+    bytes = bytes.saturating_add(
+        counts
+            .extra_image_textures
+            .saturating_mul(area)
+            .saturating_mul(16),
+    );
+    for dimensions in counts
+        .raster_mask_dimensions
+        .iter()
+        .filter(|dimensions| **dimensions != execution)
+    {
+        bytes = bytes.saturating_add(texture_bytes(dimensions.0, dimensions.1, 4)?);
+    }
     bytes = bytes.saturating_add(area.saturating_mul(4));
-    for (width, height) in decoded_sources {
+    for (width, height) in counts.decoded_sources {
         if capabilities.texture_fits(width, height) {
             bytes = bytes.saturating_add(texture_bytes(width, height, 16)?);
         } else {
@@ -5181,38 +5641,47 @@ fn estimate_tiled_bytes(
     tile_extent: (u32, u32),
     expanded_extent: (u32, u32),
 ) -> Result<u64> {
-    let mut image_nodes = 0;
-    let mut mask_nodes = 0;
-    let mut decoded_sources = Vec::new();
-    let mut has_mask_blur = false;
-    collect_working_set_counts(
-        graph,
-        root,
-        &mut HashSet::new(),
-        &mut image_nodes,
-        &mut mask_nodes,
-        &mut decoded_sources,
-        &mut has_mask_blur,
-    )?;
-    let native_decoded_sources = decoded_sources
+    let mut counts = WorkingSetCounts::default();
+    collect_working_set_counts(graph, root, &mut HashSet::new(), &mut counts)?;
+    let native_decoded_sources = counts
+        .decoded_sources
         .iter()
         .filter(|dimensions| **dimensions == execution)
         .count() as u64;
-    image_nodes = image_nodes.saturating_sub(native_decoded_sources);
+    let image_nodes = counts.image_nodes.saturating_sub(native_decoded_sources);
     let expanded_area = u64::from(expanded_extent.0) * u64::from(expanded_extent.1);
     let mut bytes = image_nodes
         .saturating_mul(expanded_area)
         .saturating_mul(16)
-        .saturating_add(mask_nodes.saturating_mul(expanded_area).saturating_mul(4));
-    if has_mask_blur {
+        .saturating_add(
+            counts
+                .mask_nodes
+                .saturating_mul(expanded_area)
+                .saturating_mul(4),
+        );
+    if counts.has_mask_blur {
         bytes = bytes.saturating_add(expanded_area.saturating_mul(4));
+    }
+    bytes = bytes.saturating_add(
+        counts
+            .extra_image_textures
+            .saturating_mul(expanded_area)
+            .saturating_mul(16),
+    );
+    for dimensions in counts
+        .raster_mask_dimensions
+        .iter()
+        .filter(|dimensions| **dimensions != execution)
+    {
+        let source_extent = maximum_source_window_extent(*dimensions, execution, expanded_extent);
+        bytes = bytes.saturating_add(texture_bytes(source_extent.0, source_extent.1, 4)?);
     }
     bytes = bytes.saturating_add(
         u64::from(tile_extent.0)
             .saturating_mul(u64::from(tile_extent.1))
             .saturating_mul(4),
     );
-    for source in decoded_sources {
+    for source in counts.decoded_sources {
         let source_extent = maximum_source_window_extent(source, execution, expanded_extent);
         bytes = bytes.saturating_add(texture_bytes(source_extent.0, source_extent.1, 16)?);
     }
@@ -5311,6 +5780,9 @@ fn collect_source_kinds(graph: &Graph, node: NodeId, sources: &mut SourceKinds) 
         | Node::OklchAdjust { input, .. }
         | Node::HueBands { input, .. }
         | Node::BlackWhiteMix { input, .. }
+        | Node::GaussianBlur { input, .. }
+        | Node::LocalContrast { input, .. }
+        | Node::EdgeAwareDenoise { input, .. }
         | Node::ThreeWayGrade { input, .. }
         | Node::SelectiveColor { input, .. }
         | Node::Lut1d { input, .. }
@@ -5330,6 +5802,7 @@ fn collect_source_kinds(graph: &Graph, node: NodeId, sources: &mut SourceKinds) 
         | Node::RadialMask { input, .. }
         | Node::ColorRangeMask { input, .. }
         | Node::BrushMask { input, .. } => collect_source_kinds(graph, *input, sources)?,
+        Node::RasterMask { .. } => {}
         Node::MaskBlur { input, .. } => {
             collect_source_kinds(graph, input.node_id(), sources)?;
         }
@@ -5652,6 +6125,74 @@ impl Kernel {
         )
     }
 
+    fn gaussian_blur(device: &wgpu::Device) -> Self {
+        let label = "gaussian blur";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                storage_texture_entry(1, wgpu::TextureFormat::Rgba32Float),
+                storage_buffer_entry(2),
+                uniform_entry(3),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            concat!(
+                include_str!("shaders/color_math.wgsl"),
+                "\n",
+                include_str!("shaders/gaussian_blur.wgsl")
+            ),
+            bind_group_layout,
+        )
+    }
+
+    fn local_contrast(device: &wgpu::Device) -> Self {
+        let label = "local contrast";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                texture_entry(1, false),
+                storage_texture_entry(2, wgpu::TextureFormat::Rgba32Float),
+                uniform_entry(3),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            concat!(
+                include_str!("shaders/color_math.wgsl"),
+                "\n",
+                include_str!("shaders/local_contrast.wgsl")
+            ),
+            bind_group_layout,
+        )
+    }
+
+    fn edge_aware_denoise(device: &wgpu::Device) -> Self {
+        let label = "edge-aware denoise";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                storage_texture_entry(1, wgpu::TextureFormat::Rgba32Float),
+                uniform_entry(2),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            concat!(
+                include_str!("shaders/color_math.wgsl"),
+                "\n",
+                include_str!("shaders/edge_aware_denoise.wgsl")
+            ),
+            bind_group_layout,
+        )
+    }
+
     fn three_way_grade(device: &wgpu::Device) -> Self {
         let label = "three-way grade";
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -5779,6 +6320,9 @@ impl Kernel {
                 uniform_entry(1),
                 storage_buffer_entry(2),
                 storage_buffer_entry(3),
+                storage_buffer_entry(4),
+                storage_buffer_entry(5),
+                storage_buffer_entry(6),
             ],
         });
         Self::new(
@@ -5804,6 +6348,24 @@ impl Kernel {
             device,
             label,
             include_str!("shaders/mask_blur.wgsl"),
+            bind_group_layout,
+        )
+    }
+
+    fn mask_resample(device: &wgpu::Device) -> Self {
+        let label = "raster mask resample";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                storage_texture_entry(1, wgpu::TextureFormat::R32Float),
+                uniform_entry(2),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            include_str!("shaders/mask_resample.wgsl"),
             bind_group_layout,
         )
     }
@@ -6149,6 +6711,42 @@ struct BlackWhiteMixParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct GaussianBlurParams {
+    radius: u32,
+    _padding: u32,
+    step: [i32; 2],
+    source_origin: [u32; 2],
+    destination_origin: [u32; 2],
+    destination_size: [u32; 2],
+    canvas_size: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LocalContrastParams {
+    amount: f32,
+    _padding: [f32; 3],
+    source_origin: [u32; 2],
+    blurred_origin: [u32; 2],
+    destination_origin: [u32; 2],
+    _padding_2: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct EdgeAwareDenoiseParams {
+    radius: u32,
+    amount: f32,
+    spatial_sigma: f32,
+    range_sigma: f32,
+    source_origin: [u32; 2],
+    destination_origin: [u32; 2],
+    destination_size: [u32; 2],
+    canvas_size: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct ThreeWayGradeParams {
     shadows_hue: f32,
     shadows_strength: f32,
@@ -6211,7 +6809,10 @@ struct BrushMaskParams {
     min_dimension: f32,
     origin: [u32; 2],
     canvas_size: [u32; 2],
-    _padding: [u32; 2],
+    tile_size: u32,
+    tiles_x: u32,
+    use_index: u32,
+    _padding: u32,
 }
 
 #[repr(C)]
@@ -6229,6 +6830,22 @@ struct BrushStrokeData {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct BrushTileStrokeData {
+    stroke_index: u32,
+    segment_offset: u32,
+    segment_count: u32,
+    _padding: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct BrushSegmentData {
+    start: [f32; 2],
+    end: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct MaskBlurParams {
     radius: u32,
     invert_mask: u32,
@@ -6237,6 +6854,15 @@ struct MaskBlurParams {
     destination_origin: [u32; 2],
     destination_size: [u32; 2],
     canvas_size: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MaskResampleParams {
+    source_origin: [u32; 2],
+    source_size: [u32; 2],
+    destination_origin: [u32; 2],
+    destination_size: [u32; 2],
 }
 
 #[repr(C)]
@@ -6488,6 +7114,98 @@ fn gaussian_mask_kernel(sigma_pixels: f32) -> (u32, Vec<f32>) {
     (radius, weights)
 }
 
+const BRUSH_TILE_SIZE: u32 = 16;
+const MAX_BRUSH_TILE_SEGMENT_RECORDS: usize = 1_000_000;
+
+struct BrushIndex {
+    tile_offsets: Vec<u32>,
+    tile_strokes: Vec<BrushTileStrokeData>,
+    segments: Vec<BrushSegmentData>,
+}
+
+fn build_brush_index(
+    points: &[[f32; 2]],
+    strokes: &[BrushStrokeData],
+    min_dimension: f32,
+    canvas: (u32, u32),
+) -> Option<BrushIndex> {
+    let tiles_x = canvas.0.div_ceil(BRUSH_TILE_SIZE);
+    let tiles_y = canvas.1.div_ceil(BRUSH_TILE_SIZE);
+    let tile_count = usize::try_from(u64::from(tiles_x) * u64::from(tiles_y)).ok()?;
+    let mut per_tile: Vec<BTreeMap<usize, Vec<BrushSegmentData>>> =
+        (0..tile_count).map(|_| BTreeMap::new()).collect();
+    let mut assigned_records = 0_usize;
+
+    for (stroke_index, stroke) in strokes.iter().enumerate() {
+        let point_offset = stroke.point_offset as usize;
+        let point_count = stroke.point_count as usize;
+        if point_count == 0 || point_offset.saturating_add(point_count) > points.len() {
+            return None;
+        }
+        let segment_count = if point_count == 1 { 1 } else { point_count - 1 };
+        for segment_index in 0..segment_count {
+            let start = points[point_offset + segment_index];
+            let end = if point_count == 1 {
+                start
+            } else {
+                points[point_offset + segment_index + 1]
+            };
+            let segment = BrushSegmentData { start, end };
+            let radius_pixels = stroke.radius * min_dimension;
+            let min_x = ((start[0].min(end[0]) * min_dimension) - radius_pixels).max(0.0);
+            let min_y = ((start[1].min(end[1]) * min_dimension) - radius_pixels).max(0.0);
+            let max_x = ((start[0].max(end[0]) * min_dimension) + radius_pixels)
+                .min((canvas.0.saturating_sub(1)) as f32);
+            let max_y = ((start[1].max(end[1]) * min_dimension) + radius_pixels)
+                .min((canvas.1.saturating_sub(1)) as f32);
+            if max_x < min_x || max_y < min_y {
+                continue;
+            }
+            let x0 = (min_x / BRUSH_TILE_SIZE as f32).floor() as u32;
+            let y0 = (min_y / BRUSH_TILE_SIZE as f32).floor() as u32;
+            let x1 = (max_x / BRUSH_TILE_SIZE as f32).floor() as u32;
+            let y1 = (max_y / BRUSH_TILE_SIZE as f32).floor() as u32;
+            for tile_y in y0..=y1.min(tiles_y.saturating_sub(1)) {
+                for tile_x in x0..=x1.min(tiles_x.saturating_sub(1)) {
+                    let tile = (tile_y * tiles_x + tile_x) as usize;
+                    assigned_records += 1;
+                    if assigned_records > MAX_BRUSH_TILE_SEGMENT_RECORDS {
+                        return None;
+                    }
+                    per_tile[tile]
+                        .entry(stroke_index)
+                        .or_default()
+                        .push(segment);
+                }
+            }
+        }
+    }
+
+    let mut tile_offsets = Vec::with_capacity(tile_count + 1);
+    tile_offsets.push(0);
+    let mut tile_strokes = Vec::new();
+    let mut segments = Vec::new();
+    for tile in per_tile {
+        for (stroke_index, mut tile_segments) in tile {
+            let segment_offset = segments.len() as u32;
+            let segment_count = tile_segments.len() as u32;
+            segments.append(&mut tile_segments);
+            tile_strokes.push(BrushTileStrokeData {
+                stroke_index: stroke_index as u32,
+                segment_offset,
+                segment_count,
+                _padding: 0,
+            });
+        }
+        tile_offsets.push(tile_strokes.len() as u32);
+    }
+    Some(BrushIndex {
+        tile_offsets,
+        tile_strokes,
+        segments,
+    })
+}
+
 fn extent(width: u32, height: u32) -> wgpu::Extent3d {
     wgpu::Extent3d {
         width,
@@ -6514,11 +7232,12 @@ mod tests {
     use crate::source::Image;
     use crate::{
         BlackWhiteMixSettings, BlackWhitePointSettings, BlendMode, BrushMaskSettings, BrushStroke,
-        ColorRangeMaskSettings, ColorSpace, ColorWheelSettings, DitherMode, Error, GamutMapping,
-        Graph, HUE_BAND_COUNT, HueBandSettings, LinearGradientMaskSettings,
+        ColorRangeMaskSettings, ColorSpace, ColorWheelSettings, DitherMode,
+        EdgeAwareDenoiseSettings, Error, GamutMapping, GaussianBlurSettings, Graph, HUE_BAND_COUNT,
+        HueBandSettings, LinearGradientMaskSettings, LocalContrastSettings,
         LuminanceRangeMaskSettings, Lut, MAX_RGB_CURVE_POINTS, MaskBlurSettings, MaskCombineOp,
-        OklchAdjustSettings, OutputSettings, RadialMaskSettings, RgbCurveSettings,
-        SelectiveColorSettings, ThreeWayGradeSettings, ToneZone,
+        MaskInterpretation, NodeId, OklchAdjustSettings, OutputSettings, RadialMaskSettings,
+        RasterMask, RgbCurveSettings, SelectiveColorSettings, ThreeWayGradeSettings, ToneZone,
     };
 
     #[test]
@@ -8375,6 +9094,95 @@ mod tests {
             assert!(
                 leaf_change_median_ms < LEAF_CHANGE_BUDGET_MS,
                 "common-grading-v1 leaf-change median {leaf_change_median_ms:.3} ms exceeded {LEAF_CHANGE_BUDGET_MS} ms"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "run explicitly for the 1024-point brush mask performance scenario"]
+    fn brush_mask_1024_point_benchmark() {
+        const RUNS: usize = 7;
+        const BRUSH_BUDGET_MS: f64 = 50.0;
+        const POINT_COUNT: usize = 1024;
+
+        let engine = Engine::new().unwrap();
+        let stroke = |phase: f32| {
+            let points = (0..POINT_COUNT)
+                .map(|index| {
+                    let t = index as f32 / (POINT_COUNT - 1) as f32;
+                    let y = 0.5 + 0.26 * (t * std::f32::consts::TAU * 3.0 + phase).sin();
+                    [0.03 + 0.94 * t, y]
+                })
+                .collect();
+            BrushStroke {
+                points,
+                radius: 0.035,
+                hardness: 0.65,
+                flow: 1.0,
+                erase: false,
+            }
+        };
+        let build = |phase: f32| {
+            let mut graph = Graph::new();
+            let source = graph.synthetic_pattern(2048, 1365).unwrap();
+            let brush = graph
+                .brush_mask(
+                    source,
+                    BrushMaskSettings {
+                        strokes: vec![stroke(phase)],
+                    },
+                )
+                .unwrap();
+            let adjusted = graph.exposure(source, 0.5).unwrap();
+            let blended = graph.blend(source, adjusted, brush).unwrap();
+            let output = graph.output(blended, ColorSpace::Srgb).unwrap();
+            (graph, output)
+        };
+
+        let (warmup_graph, warmup_output) = build(0.0);
+        let _warmup = engine.render(&warmup_graph, warmup_output, None).unwrap();
+        let mut samples = Vec::with_capacity(RUNS);
+        let mut diagnostics = None;
+        for index in 0..RUNS {
+            let (graph, output) = build(index as f32 * 0.01);
+            let frame = engine.render(&graph, output, None).unwrap();
+            samples.push(frame.render_time_ms());
+            diagnostics = Some(benchmark_cache_diagnostics(&frame));
+        }
+        let median_ms = median(&mut samples);
+        let adapter = engine.adapter_info();
+        let enforce_budget = adapter.name.contains("Apple M4 Pro")
+            || std::env::var_os("CALOTYPE_ENFORCE_BENCHMARK_BUDGET").is_some();
+        let report = serde_json::json!({
+            "scenario": "brush-mask-1024-v1",
+            "runs": RUNS,
+            "warmup_excluded": true,
+            "point_count": POINT_COUNT,
+            "stroke_count": 1,
+            "adapter": adapter.name,
+            "backend": adapter.backend,
+            "device_type": adapter.device_type,
+            "driver": adapter.driver,
+            "execution_dimensions": [2048, 1365],
+            "graph_shape": [
+                "source.synthetic",
+                "mask.brush",
+                "tone.exposure",
+                "composite.blend",
+                "output.display"
+            ],
+            "median_ms": median_ms,
+            "budget_ms": BRUSH_BUDGET_MS,
+            "within_budget": median_ms < BRUSH_BUDGET_MS,
+            "budget_enforced": enforce_budget,
+            "cache_diagnostics": diagnostics,
+        });
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+
+        if enforce_budget {
+            assert!(
+                median_ms < BRUSH_BUDGET_MS,
+                "brush-mask-1024-v1 median {median_ms:.3} ms exceeded {BRUSH_BUDGET_MS} ms"
             );
         }
     }
@@ -11997,5 +12805,327 @@ mod tests {
                 &actual[..3]
             );
         }
+    }
+
+    #[test]
+    fn spatial_filters_have_exact_identity_alpha_and_tiled_equality() {
+        let source_image = test_image(64, 48, |x, y| {
+            let value = ((x * 13 + y * 7) % 97) as f32 / 96.0;
+            [
+                value,
+                (1.0 - value) * 0.7,
+                value * 0.2,
+                (x as f32 + y as f32) / 112.0,
+            ]
+        });
+
+        for (label, build) in [
+            (
+                "gaussian identity",
+                Box::new(|graph: &mut Graph, source| {
+                    graph
+                        .gaussian_blur(source, GaussianBlurSettings { sigma: 0.0 })
+                        .unwrap()
+                }) as Box<dyn Fn(&mut Graph, NodeId) -> NodeId>,
+            ),
+            (
+                "local contrast identity",
+                Box::new(|graph: &mut Graph, source| {
+                    graph
+                        .local_contrast(
+                            source,
+                            LocalContrastSettings {
+                                amount: 0.0,
+                                sigma: 0.01,
+                            },
+                        )
+                        .unwrap()
+                }),
+            ),
+            (
+                "denoise identity",
+                Box::new(|graph: &mut Graph, source| {
+                    graph
+                        .edge_aware_denoise(
+                            source,
+                            EdgeAwareDenoiseSettings {
+                                amount: 0.0,
+                                sigma: 0.0005,
+                            },
+                        )
+                        .unwrap()
+                }),
+            ),
+        ] {
+            let mut graph = Graph::new();
+            let source = graph.decoded_for_test(source_image.clone());
+            let filtered = build(&mut graph, source);
+            let output = graph.output(filtered, ColorSpace::Srgb).unwrap();
+            let frame = Engine::new().unwrap().render(&graph, output, None).unwrap();
+            let reference = {
+                let mut reference_graph = Graph::new();
+                let reference_source = reference_graph.decoded_for_test(source_image.clone());
+                let reference_output = reference_graph
+                    .output(reference_source, ColorSpace::Srgb)
+                    .unwrap();
+                Engine::new()
+                    .unwrap()
+                    .render(&reference_graph, reference_output, None)
+                    .unwrap()
+            };
+            assert_eq!(frame.pixels, reference.pixels, "{label}");
+        }
+
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(source_image.clone());
+        let blurred = graph
+            .gaussian_blur(source, GaussianBlurSettings { sigma: 0.015 })
+            .unwrap();
+        let local = graph
+            .local_contrast(
+                blurred,
+                LocalContrastSettings {
+                    amount: 0.35,
+                    sigma: 0.008,
+                },
+            )
+            .unwrap();
+        let denoised = graph
+            .edge_aware_denoise(
+                local,
+                EdgeAwareDenoiseSettings {
+                    amount: 0.4,
+                    sigma: 0.0005,
+                },
+            )
+            .unwrap();
+        let output = graph.output(denoised, ColorSpace::Srgb).unwrap();
+        let full_engine = Engine::new().unwrap();
+        let tiled_engine = Engine::with_memory_budget(64 * 1024).unwrap();
+        let full = full_engine.render(&graph, output, None).unwrap();
+        let tiled = tiled_engine.render(&graph, output, None).unwrap();
+        assert_eq!(full.diagnostics().execution_mode, ExecutionMode::FullFrame);
+        assert_eq!(tiled.diagnostics().execution_mode, ExecutionMode::Tiled);
+        assert!(max_channel_difference(&full, &tiled) <= 1);
+        assert!(
+            full.pixels
+                .chunks_exact(4)
+                .zip(tiled.pixels.chunks_exact(4))
+                .all(|(left, right)| left[3] == right[3])
+        );
+    }
+
+    #[test]
+    fn spatial_filters_preserve_unclamped_constant_rgb_and_alpha() {
+        let source_image = test_image(48, 32, |_, _| [2.0, -0.2, 0.1, 0.37]);
+        let build_reference = || {
+            let mut graph = Graph::new();
+            let source = graph.decoded_for_test(source_image.clone());
+            let adjusted = graph.exposure(source, -2.0).unwrap();
+            let output = graph.output(adjusted, ColorSpace::Srgb).unwrap();
+            (graph, output)
+        };
+        let (reference_graph, reference_output) = build_reference();
+        let reference = Engine::new()
+            .unwrap()
+            .render(&reference_graph, reference_output, None)
+            .unwrap();
+
+        for (label, build) in [
+            (
+                "gaussian blur",
+                Box::new(|graph: &mut Graph, source| {
+                    graph
+                        .gaussian_blur(source, GaussianBlurSettings { sigma: 0.015 })
+                        .unwrap()
+                }) as Box<dyn Fn(&mut Graph, NodeId) -> NodeId>,
+            ),
+            (
+                "local contrast",
+                Box::new(|graph: &mut Graph, source| {
+                    graph
+                        .local_contrast(
+                            source,
+                            LocalContrastSettings {
+                                amount: 0.6,
+                                sigma: 0.008,
+                            },
+                        )
+                        .unwrap()
+                }),
+            ),
+            (
+                "edge-aware denoise",
+                Box::new(|graph: &mut Graph, source| {
+                    graph
+                        .edge_aware_denoise(
+                            source,
+                            EdgeAwareDenoiseSettings {
+                                amount: 1.0,
+                                sigma: 0.0005,
+                            },
+                        )
+                        .unwrap()
+                }),
+            ),
+        ] {
+            let mut graph = Graph::new();
+            let source = graph.decoded_for_test(source_image.clone());
+            let filtered = build(&mut graph, source);
+            let adjusted = graph.exposure(filtered, -2.0).unwrap();
+            let output = graph.output(adjusted, ColorSpace::Srgb).unwrap();
+            let frame = Engine::new().unwrap().render(&graph, output, None).unwrap();
+            assert!(max_channel_difference(&reference, &frame) <= 1, "{label}");
+            assert!(
+                reference
+                    .pixels
+                    .chunks_exact(4)
+                    .zip(frame.pixels.chunks_exact(4))
+                    .all(|(expected, actual)| expected[3] == actual[3]),
+                "{label} changed alpha"
+            );
+        }
+    }
+
+    #[test]
+    fn gaussian_blur_spreads_an_impulse_and_denoise_preserves_a_high_contrast_edge() {
+        let engine = Engine::new().unwrap();
+        let impulse_image = test_image(65, 65, |x, y| {
+            if x == 32 && y == 32 {
+                [0.5, 0.1, 0.02, 1.0]
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            }
+        });
+        let mut impulse_graph = Graph::new();
+        let impulse_source = impulse_graph.decoded_for_test(impulse_image);
+        let impulse = impulse_graph
+            .gaussian_blur(impulse_source, GaussianBlurSettings { sigma: 0.015 })
+            .unwrap();
+        let impulse_output = impulse_graph.output(impulse, ColorSpace::Srgb).unwrap();
+        let impulse = engine.render(&impulse_graph, impulse_output, None).unwrap();
+        assert!(channel_sum(pixel(&impulse, 32, 32)) > 0);
+        assert_eq!(pixel(&impulse, 31, 32), pixel(&impulse, 33, 32));
+        assert!(channel_sum(pixel(&impulse, 30, 32)) > 0);
+        assert_eq!(pixel(&impulse, 0, 0), [0, 0, 0, 255]);
+
+        let edge_image = test_image(32, 32, |x, _| {
+            let value = if x < 16 { 0.1 } else { 0.8 };
+            [value, value, value, 1.0]
+        });
+        let mut edge_graph = Graph::new();
+        let edge_source = edge_graph.decoded_for_test(edge_image.clone());
+        let denoised = edge_graph
+            .edge_aware_denoise(
+                edge_source,
+                EdgeAwareDenoiseSettings {
+                    amount: 1.0,
+                    sigma: 0.001,
+                },
+            )
+            .unwrap();
+        let denoised_output = edge_graph.output(denoised, ColorSpace::Srgb).unwrap();
+        let denoised = engine.render(&edge_graph, denoised_output, None).unwrap();
+
+        let mut reference_graph = Graph::new();
+        let reference_source = reference_graph.decoded_for_test(edge_image);
+        let reference_output = reference_graph
+            .output(reference_source, ColorSpace::Srgb)
+            .unwrap();
+        let reference = engine
+            .render(&reference_graph, reference_output, None)
+            .unwrap();
+        assert!(max_channel_difference(&reference, &denoised) <= 1);
+    }
+
+    #[test]
+    fn spatial_filters_reject_nonfinite_and_out_of_range_parameters() {
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(16, 12).unwrap();
+        assert!(
+            graph
+                .gaussian_blur(source, GaussianBlurSettings { sigma: f32::NAN },)
+                .is_err()
+        );
+        assert!(
+            graph
+                .gaussian_blur(source, GaussianBlurSettings { sigma: 0.021 },)
+                .is_err()
+        );
+        assert!(
+            graph
+                .local_contrast(
+                    source,
+                    LocalContrastSettings {
+                        amount: 1.1,
+                        sigma: 0.01,
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            graph
+                .edge_aware_denoise(
+                    source,
+                    EdgeAwareDenoiseSettings {
+                        amount: -0.1,
+                        sigma: 0.0005,
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            graph
+                .edge_aware_denoise(
+                    source,
+                    EdgeAwareDenoiseSettings {
+                        amount: 0.5,
+                        sigma: 0.0011,
+                    },
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn imported_raster_mask_serializes_binds_and_resamples_on_preview() {
+        let coverage = (0..64 * 48)
+            .map(|index| {
+                let x = index % 64;
+                if x < 32 { 0.0 } else { 1.0 }
+            })
+            .collect();
+        let mask = RasterMask::for_test(64, 48, MaskInterpretation::Grayscale, coverage);
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(64, 48).unwrap();
+        let imported = graph.import_mask(source, &mask).unwrap();
+        let adjusted = graph.exposure(source, 1.0).unwrap();
+        let blended = graph.blend(source, adjusted, imported).unwrap();
+        let output = graph.output(blended, ColorSpace::Srgb).unwrap();
+
+        let engine = Engine::new().unwrap();
+        let frame = engine.render(&graph, output, None).unwrap();
+        assert!(pixel(&frame, 8, 8)[..3].iter().all(|value| *value < 128));
+        assert!(pixel(&frame, 56, 8)[..3].iter().all(|value| *value >= 128));
+        let preview = engine.render(&graph, output, Some(32)).unwrap();
+        assert_eq!((preview.width(), preview.height()), (32, 24));
+        assert!(pixel(&preview, 4, 4)[..3].iter().all(|value| *value < 128));
+        assert!(
+            pixel(&preview, 28, 4)[..3]
+                .iter()
+                .all(|value| *value >= 128)
+        );
+        let tiled_engine = Engine::with_memory_budget(32 * 1024).unwrap();
+        let tiled = tiled_engine.render(&graph, output, None).unwrap();
+        assert_eq!(tiled.diagnostics().execution_mode, ExecutionMode::Tiled);
+        assert!(max_channel_difference(&frame, &tiled) <= 1);
+
+        let json = graph.canonical_bytes().unwrap();
+        let loaded =
+            Graph::from_json_with_masks(&json, &[], &[], std::slice::from_ref(&mask)).unwrap();
+        assert_eq!(loaded.canonical_bytes().unwrap(), json);
+        assert!(Graph::from_json(&json, &[], &[]).is_err());
+        let mismatched = graph.synthetic_pattern(32, 24).unwrap();
+        assert!(graph.import_mask(mismatched, &mask).is_err());
     }
 }

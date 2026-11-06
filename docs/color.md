@@ -368,6 +368,17 @@ at boundaries. `sigma=0` is an exact pass-through. Because the normalized
 Gaussian is linear, blurring an inverted mask is equivalent to inverting the
 blurred mask: `blur(1 - m) = 1 - blur(m)`.
 
+The image-space spatial filters keep scene-linear RGB unclamped. Gaussian blur
+filters each RGB channel and copies the central alpha, so straight-alpha data
+is not silently premultiplied. Local contrast uses the blurred Rec.2020
+luminance only as a detail signal and applies a luminance ratio to the original
+RGB; it therefore preserves neutrality and hue ratios while allowing negative
+values and highlights above one. Edge-aware denoise compares Rec.2020 luminance
+and preserves high-contrast edges instead of averaging across them. Non-finite
+centers pass through, and these filters do not modify alpha. Their halos are
+declared in shorter-edge-relative sigma units and evaluated by the shared
+render planner.
+
 `invert_mask` converts typed coverage `m` to `1 - m`. It remains a typed graph
 node, but its renderer lowering folds inversion into the consuming mask
 combination or blend instead of storing a separate inverted mask texture.

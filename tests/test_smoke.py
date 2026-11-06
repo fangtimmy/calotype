@@ -1889,3 +1889,72 @@ def test_graph_document_validation_rejects_unknown_data() -> None:
                 separators=(",", ":"),
             )
         )
+
+
+def test_spatial_filters_and_imported_raster_masks_round_trip(tmp_path: Path) -> None:
+    gray_png = _png(
+        4,
+        3,
+        [
+            bytes([0, 0, 255, 255]),
+            bytes([0, 0, 255, 255]),
+            bytes([0, 0, 255, 255]),
+        ],
+        color_type=0,
+    )
+    mask_path = tmp_path / "selection.png"
+    mask_path.write_bytes(gray_png)
+    mask = ct.RasterMask.from_file(mask_path)
+    assert ct.RasterMask.from_bytes(gray_png).id == mask.id
+    assert (mask.width, mask.height) == (4, 3)
+    assert mask.interpretation == "grayscale"
+    assert mask.format == "PNG"
+    assert mask.format_version == 1
+    assert mask.id.startswith("sha256:")
+
+    with ct.Engine() as engine:
+        graph = ct.Graph()
+        source = graph.synthetic_pattern(width=4, height=3)
+        direct = engine.render(graph.output(source))
+
+        identity = graph.gaussian_blur(source, sigma=0.0)
+        identity = graph.local_contrast(identity, amount=0.0, sigma=0.01)
+        identity = graph.edge_aware_denoise(identity, amount=0.0, sigma=0.0005)
+        identity_frame = engine.render(graph.output(identity))
+        assert np.array_equal(direct.to_numpy(), identity_frame.to_numpy())
+
+        adjusted = graph.exposure(source, ev=0.5)
+        imported = graph.import_mask(source, mask)
+        blended = graph.blend(source, adjusted, imported)
+        result = engine.render(graph.output(blended))
+        assert result.to_numpy().shape == (3, 4, 3)
+
+        document = graph.to_json()
+        loaded = ct.Graph.from_json(document, masks=[mask])
+        assert set(loaded.output_names) == set(graph.output_names)
+        with pytest.raises(ct.GraphError, match="missing raster mask binding"):
+            ct.Graph.from_json(document)
+
+    with pytest.raises(ct.MaskError, match="alpha"):
+        ct.RasterMask.from_bytes(_png(1, 1, [bytes([1, 2, 3])], color_type=2))
+    invalid_graph = ct.Graph()
+    invalid_source = invalid_graph.synthetic_pattern()
+    with pytest.raises(ValueError):
+        invalid_graph.gaussian_blur(invalid_source, sigma=0.1)
+
+
+def test_raster_mask_alpha_coverage_and_mismatch_errors() -> None:
+    alpha_png = _png(
+        2,
+        1,
+        [bytes([200, 10, 10, 0, 10, 200, 10, 255])],
+        color_type=6,
+    )
+    mask = ct.RasterMask.from_bytes(alpha_png)
+    assert mask.interpretation == "alpha"
+    with ct.Engine() as engine:
+        graph = ct.Graph()
+        source = graph.synthetic_pattern(width=4, height=3)
+        with pytest.raises(ValueError, match="dimensions"):
+            graph.import_mask(source, mask)
+        engine.render(graph.output(source))

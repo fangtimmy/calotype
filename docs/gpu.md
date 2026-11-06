@@ -268,6 +268,34 @@ texture. Nested blur and mask-combination branches accumulate their halos, and
 each intermediate image or mask texture is allocated only at the tile extent it
 needs.
 
+### 6.1 Spatial image filters and imported masks
+
+`spatial.gaussian_blur` uses the same horizontal/vertical pass structure for
+`Rgba32Float` image data. It reads an upstream tile expanded by the declared
+`ceil(3 * sigma_pixels)` halo, clamps sampling against the global execution
+bounds, preserves the central pixel alpha, and writes exactly the requested
+output region. The horizontal intermediate is included in working-set
+accounting.
+
+`spatial.local_contrast` reuses that Gaussian intermediate and a second
+pointwise pass. The second pass compares Rec.2020 luminance with the blurred
+luminance and scales the original RGB by a luminance ratio. It does not clamp
+negative values or highlights above one, and it never modifies alpha.
+
+`spatial.edge_aware_denoise` is a single bilateral compute pass over the
+declared halo. Spatial weights use shorter-edge-relative sigma; range weights
+use Rec.2020 luminance difference with fixed sigma `0.1`. Non-finite neighbours
+are ignored, non-finite centers pass through, and the final result mixes by the
+documented amount. No spatial node bypasses the shared `HaloSemantics::Pixels`
+scheduler or introduces a second tile planner.
+
+Imported raster masks are uploaded as `R32Float` tiles from a CPU-owned,
+content-addressed resource. Their source upload is limited to the tile's source
+window. When a preview is smaller than the mask's definition dimensions, an
+area-average mask resample produces execution-sized coverage; it uses explicit
+texture loads and no hardware filtering sampler. Graph JSON contains only the
+mask descriptor and never the payload.
+
 Resource aliasing and buffer/texture reuse are allowed only when lifetimes are
 proven disjoint.
 
@@ -403,6 +431,7 @@ promises for every device or graph.
 | --- | --- |
 | 2K-long-edge preview, common grading graph | under 100 ms |
 | Single-node parameter change with cached upstream nodes | under 50 ms |
+| 1024-point freehand brush at 2048x1365 | under 50 ms |
 | 24 MP export, excluding file encode | under 3 seconds |
 | Repeated preview with no graph change | effectively instantaneous |
 | Full-resolution CPU/GPU copy | eliminated from normal path |
@@ -415,6 +444,13 @@ Benchmarks record:
 - Cold and warm timings.
 - Peak GPU/CPU memory.
 - Readback and encode time.
+
+The freehand brush benchmark uses one 1024-point stroke on a 2048x1365
+execution image, excludes warmup, and reports the seven-run median with adapter,
+backend, graph shape, dimensions, and cache diagnostics. Segment bucket
+indexing is enabled only after this measured scenario; the unindexed path
+remains the correctness fallback if the bounded index would exceed one million
+tile-segment records.
 
 Performance work must preserve color behavior and cross-platform equivalence.
 

@@ -18,6 +18,8 @@ pub enum Error {
     UnsupportedProfile(String),
     #[error("LUT error: {0}")]
     Lut(String),
+    #[error("mask resource error: {0}")]
+    Mask(String),
     #[error("unsupported GPU capability: {0}")]
     Capability(String),
     #[error("image is too large for the current GPU: {0}")]
@@ -61,6 +63,10 @@ impl Error {
 
     pub(crate) fn lut(message: impl fmt::Display) -> Self {
         Self::Lut(message.to_string())
+    }
+
+    pub(crate) fn mask(message: impl fmt::Display) -> Self {
+        Self::Mask(message.to_string())
     }
 
     pub(crate) fn capability(message: impl fmt::Display) -> Self {

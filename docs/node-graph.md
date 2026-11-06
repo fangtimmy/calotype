@@ -343,6 +343,10 @@ The implemented node registry is:
 | `color.black_white_mix` | Image | Image |
 | `color.three_way_grade` | Image | Image |
 | `color.selective` | Image | Image |
+| `spatial.gaussian_blur` | Image | Image |
+| `spatial.local_contrast` | Image | Image |
+| `spatial.edge_aware_denoise` | Image | Image |
+| `resource.mask` | none | Mask |
 | `color.lut_1d` | Image, Lut | Image |
 | `color.lut_3d` | Image, Lut | Image |
 | `color.convert` | Image | Image |
@@ -372,6 +376,46 @@ The B09 parameter objects are
 and `{"weights": [f32; 3]}`.
 Units, ranges, identity, alpha, non-finite input, and out-of-range behavior are
 specified in [color.md](color.md).
+
+The B10.1 spatial-filter parameter objects are:
+
+```json
+{"sigma": 0.0}
+{"amount": 0.0, "sigma": 0.01}
+{"amount": 0.0, "sigma": 0.0005}
+```
+
+respectively for `spatial.gaussian_blur`, `spatial.local_contrast`, and
+`spatial.edge_aware_denoise`. Their frozen contracts are:
+
+- `sigma` is measured in shorter-edge units. It is `0..=0.02` for Gaussian
+  blur and local contrast, and `0..=0.001` for edge-aware denoise.
+- The Gaussian radius is `ceil(3 * sigma * shorter_edge)` pixels. Sampling
+  clamps to the execution-image edge. RGB is filtered independently; the
+  central input alpha is copied unchanged. `sigma=0` is bit-identical identity.
+- Local contrast first applies the same separable Gaussian to RGB, reads
+  Rec.2020 luminance, and computes `L' = L + amount * (L - blur_L)`.
+  `amount=0` is identity. For positive finite input luminance, RGB is scaled by
+  `L'/L`; zero or negative luminance and non-finite pixels pass through.
+  Neither negative RGB nor values above one are clipped.
+- Edge-aware denoise is a bounded bilateral filter. Its spatial radius is
+  `ceil(3 * sigma * shorter_edge)`, its range term compares Rec.2020 luminance
+  against the centre with a fixed sigma of `0.1`, and its output is
+  `mix(center, bilateral, amount)`. `amount=0` is identity. Non-finite samples
+  are ignored; a non-finite centre or an unusable filter sum passes through.
+- All three nodes preserve straight alpha, clamp only out-of-image sampling,
+  declare their halo through the shared scheduler, and are full-frame/tiled
+  equivalent. They never add a fixed pipeline stage.
+
+`resource.mask` is a content-addressed raster Mask resource. Its descriptor
+contains the semantic SHA-256 id, format version, decoded format, decoder
+identity, dimensions, EXIF orientation, and whether coverage came from
+grayscale or alpha. The payload is not stored in graph JSON. Loading requires
+an explicit `RasterMask` binding; missing, duplicate, incompatible, and
+dimension-mismatched bindings are errors. Grayscale samples and alpha coverage
+are normalized to `0..1`; RGB-only images are rejected rather than silently
+converted to luminance. Imported masks are orientation-normalized at ingestion
+and never receive an ICC/color transform.
 
 Source nodes persist a content and decoder identity, never a path or process
 identity:

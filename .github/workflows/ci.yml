@@ -38,6 +38,12 @@ jobs:
         run: >-
           uv run --no-sync cargo test -p calotype-core --release
           common_grading_v1_benchmark -- --ignored --nocapture
+      - name: Run 1024-point brush performance gate
+        env:
+          CALOTYPE_ENFORCE_BENCHMARK_BUDGET: "1"
+        run: >-
+          uv run --no-sync cargo test -p calotype-core --release
+          brush_mask_1024_point_benchmark -- --ignored --nocapture
       - uses: actions/upload-artifact@v4
         with:
           name: calotype-macos

@@ -11,6 +11,7 @@ mod error;
 mod graph;
 mod graph_schema;
 mod lut;
+mod raster_mask;
 mod raw;
 mod render;
 mod source;
@@ -19,14 +20,18 @@ pub use error::{Error, Result};
 pub use graph::{
     BUILTIN_COLOR_PROFILE, BUILTIN_COLOR_PROFILE_VERSION, BlackWhiteMixSettings,
     BlackWhitePointSettings, BlendMode, BrushMaskSettings, BrushStroke, ColorRangeMaskSettings,
-    ColorSpace, ColorWheelSettings, DEFAULT_BLACK_WHITE_MIX_WEIGHTS, DitherMode, GamutMapping,
-    Graph, HUE_BAND_COUNT, HueBandSettings, LinearGradientMaskSettings, LuminanceRangeMaskSettings,
-    MAX_RGB_CURVE_POINTS, MaskBlurSettings, MaskCombineOp, MaskId, NodeId, OklchAdjustSettings,
-    OutputSettings, RadialMaskSettings, RgbCurveSettings, SelectiveColorSettings,
-    ThreeWayGradeSettings, ToneZone,
+    ColorSpace, ColorWheelSettings, DEFAULT_BLACK_WHITE_MIX_WEIGHTS, DitherMode,
+    EdgeAwareDenoiseSettings, GamutMapping, GaussianBlurSettings, Graph, HUE_BAND_COUNT,
+    HueBandSettings, LinearGradientMaskSettings, LocalContrastSettings, LuminanceRangeMaskSettings,
+    MAX_EDGE_DENOISE_SIGMA, MAX_RGB_CURVE_POINTS, MAX_SPATIAL_SIGMA, MaskBlurSettings,
+    MaskCombineOp, MaskId, NodeId, OklchAdjustSettings, OutputSettings, RadialMaskSettings,
+    RgbCurveSettings, SelectiveColorSettings, ThreeWayGradeSettings, ToneZone,
 };
 pub use lut::{
     CUBE_FORMAT_VERSION, Lut, LutDimension, MAX_CUBE_FILE_BYTES, MAX_LUT_1D_SIZE, MAX_LUT_3D_SIZE,
+};
+pub use raster_mask::{
+    MAX_RASTER_MASK_FILE_BYTES, MaskInterpretation, RASTER_MASK_FORMAT_VERSION, RasterMask,
 };
 pub use raw::Photo;
 pub use render::{

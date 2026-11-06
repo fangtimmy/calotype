@@ -8,12 +8,14 @@ use sha2::{Digest, Sha256};
 use crate::graph::{
     BUILTIN_COLOR_PROFILE, BUILTIN_COLOR_PROFILE_VERSION, BlackWhiteMixSettings,
     BlackWhitePointSettings, BlendMode, BrushMaskSettings, BrushStroke, ColorRangeMaskSettings,
-    ColorSpace, ColorWheelSettings, DitherMode, GamutMapping, Graph, HUE_BAND_COUNT,
-    HueBandSettings, LinearGradientMaskSettings, LuminanceRangeMaskSettings, MaskBlurSettings,
-    MaskCombineOp, MaskId, Node, NodeId, OklchAdjustSettings, OutputSettings, RadialMaskSettings,
-    RgbCurveSettings, SelectiveColorSettings, ThreeWayGradeSettings, ToneZone,
+    ColorSpace, ColorWheelSettings, DitherMode, EdgeAwareDenoiseSettings, GamutMapping,
+    GaussianBlurSettings, Graph, HUE_BAND_COUNT, HueBandSettings, LinearGradientMaskSettings,
+    LocalContrastSettings, LuminanceRangeMaskSettings, MaskBlurSettings, MaskCombineOp, MaskId,
+    Node, NodeId, OklchAdjustSettings, OutputSettings, RadialMaskSettings, RgbCurveSettings,
+    SelectiveColorSettings, ThreeWayGradeSettings, ToneZone,
 };
 use crate::lut::{CUBE_FORMAT_VERSION, Lut};
+use crate::raster_mask::{MaskInterpretation, RASTER_MASK_FORMAT_VERSION, RasterMask};
 use crate::raw::{SourceIdentity, SourceProfile};
 use crate::source::Image;
 use crate::{Error, Photo, Result};
@@ -191,6 +193,7 @@ fn node_spec(node_type: &str) -> Result<NodeSpec> {
     let (inputs, output, version) = match node_type {
         "source.synthetic" | "source.photo" => (NO_INPUTS, PortKind::Image, 1),
         "resource.lut" => (NO_INPUTS, PortKind::Lut, 1),
+        "resource.mask" => (NO_INPUTS, PortKind::Mask, 1),
         "value.scalar" => (NO_INPUTS, PortKind::Scalar, 1),
         "tone.exposure"
         | "color.white_balance"
@@ -208,6 +211,9 @@ fn node_spec(node_type: &str) -> Result<NodeSpec> {
         | "color.black_white_mix"
         | "color.three_way_grade"
         | "color.selective" => (IMAGE_INPUT, PortKind::Image, 1),
+        "spatial.gaussian_blur" | "spatial.local_contrast" | "spatial.edge_aware_denoise" => {
+            (IMAGE_INPUT, PortKind::Image, 1)
+        }
         "color.convert" => (IMAGE_INPUT, PortKind::Image, 1),
         "color.lut_1d" | "color.lut_3d" => (LUT_IMAGE_INPUTS, PortKind::Image, 1),
         "composite.opacity" => (IMAGE_SCALAR_INPUTS, PortKind::Image, 1),
@@ -303,6 +309,52 @@ impl LutResourceParams {
 #[serde(deny_unknown_fields)]
 struct LutParams {
     id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RasterMaskParams {
+    id: String,
+    format_version: u32,
+    format: String,
+    decoder: String,
+    decoder_version: String,
+    width: u32,
+    height: u32,
+    orientation: u16,
+    interpretation: String,
+}
+
+impl From<&RasterMask> for RasterMaskParams {
+    fn from(mask: &RasterMask) -> Self {
+        let descriptor = mask.descriptor();
+        Self {
+            id: descriptor.id,
+            format_version: descriptor.format_version,
+            format: descriptor.format,
+            decoder: descriptor.decoder,
+            decoder_version: descriptor.decoder_version,
+            width: descriptor.width,
+            height: descriptor.height,
+            orientation: descriptor.orientation,
+            interpretation: descriptor.interpretation.name().to_string(),
+        }
+    }
+}
+
+impl RasterMaskParams {
+    fn matches(&self, mask: &RasterMask) -> bool {
+        let descriptor = mask.descriptor();
+        self.id == descriptor.id
+            && self.format_version == descriptor.format_version
+            && self.format == descriptor.format
+            && self.decoder == descriptor.decoder
+            && self.decoder_version == descriptor.decoder_version
+            && self.width == descriptor.width
+            && self.height == descriptor.height
+            && self.orientation == descriptor.orientation
+            && self.interpretation == descriptor.interpretation.name()
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -571,6 +623,26 @@ struct MaskBlurParams {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct GaussianBlurParams {
+    sigma: f32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalContrastParams {
+    amount: f32,
+    sigma: f32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EdgeAwareDenoiseParams {
+    amount: f32,
+    sigma: f32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MaskCombineParams {
     operation: String,
 }
@@ -674,6 +746,12 @@ fn encode_node(graph: &Graph, node: &Node, id: NodeId) -> Result<NodeDocument> {
             Vec::new(),
             PortKind::Lut,
             to_params(LutResourceParams::from(lut.as_ref()))?,
+        ),
+        Node::RasterMask { mask } => (
+            "resource.mask",
+            Vec::new(),
+            PortKind::Mask,
+            to_params(RasterMaskParams::from(mask.as_ref()))?,
         ),
         Node::Scalar { value } => (
             "value.scalar",
@@ -785,6 +863,32 @@ fn encode_node(graph: &Graph, node: &Node, id: NodeId) -> Result<NodeDocument> {
             PortKind::Image,
             to_params(BlackWhiteMixParams {
                 weights: settings.weights,
+            })?,
+        ),
+        Node::GaussianBlur { input, settings } => (
+            "spatial.gaussian_blur",
+            vec![input_document("image", PortKind::Image, *input)],
+            PortKind::Image,
+            to_params(GaussianBlurParams {
+                sigma: settings.sigma,
+            })?,
+        ),
+        Node::LocalContrast { input, settings } => (
+            "spatial.local_contrast",
+            vec![input_document("image", PortKind::Image, *input)],
+            PortKind::Image,
+            to_params(LocalContrastParams {
+                amount: settings.amount,
+                sigma: settings.sigma,
+            })?,
+        ),
+        Node::EdgeAwareDenoise { input, settings } => (
+            "spatial.edge_aware_denoise",
+            vec![input_document("image", PortKind::Image, *input)],
+            PortKind::Image,
+            to_params(EdgeAwareDenoiseParams {
+                amount: settings.amount,
+                sigma: settings.sigma,
             })?,
         ),
         Node::ThreeWayGrade { input, settings } => (
@@ -1039,7 +1143,12 @@ fn to_params(value: impl Serialize) -> Result<Value> {
         .map_err(|error| Error::graph(format!("failed to serialize node parameters: {error}")))
 }
 
-pub(crate) fn from_bytes(json: &[u8], sources: &[Photo], luts: &[Lut]) -> Result<Graph> {
+pub(crate) fn from_bytes(
+    json: &[u8],
+    sources: &[Photo],
+    luts: &[Lut],
+    masks: &[RasterMask],
+) -> Result<Graph> {
     let document: GraphDocument = serde_json::from_slice(json)
         .map_err(|error| Error::graph(format!("invalid graph JSON: {error}")))?;
     if document.schema != SCHEMA {
@@ -1131,6 +1240,21 @@ pub(crate) fn from_bytes(json: &[u8], sources: &[Photo], luts: &[Lut]) -> Result
                     });
                     graph.lut_nodes.insert(lut.id().to_string(), id);
                 }
+            }
+            "resource.mask" => {
+                let params: RasterMaskParams = parse_params(&node.params, &node.id)?;
+                if graph.raster_mask_nodes.contains_key(&params.id) {
+                    return Err(Error::graph(format!(
+                        "node {} duplicates raster mask resource {}",
+                        node.id, params.id
+                    )));
+                }
+                let mask = bind_raster_mask(&params, masks)?;
+                let id = graph.nodes.len() as NodeId;
+                graph.nodes.push(Node::RasterMask {
+                    mask: Arc::new(mask.clone()),
+                });
+                graph.raster_mask_nodes.insert(mask.id().to_string(), id);
             }
             "value.scalar" => {
                 let params: ScalarParams = parse_params(&node.params, &node.id)?;
@@ -1235,6 +1359,35 @@ pub(crate) fn from_bytes(json: &[u8], sources: &[Photo], luts: &[Lut]) -> Result
                     input_id(node, "image")?,
                     BlackWhiteMixSettings {
                         weights: params.weights,
+                    },
+                )?;
+            }
+            "spatial.gaussian_blur" => {
+                let params: GaussianBlurParams = parse_params(&node.params, &node.id)?;
+                graph.gaussian_blur(
+                    input_id(node, "image")?,
+                    GaussianBlurSettings {
+                        sigma: params.sigma,
+                    },
+                )?;
+            }
+            "spatial.local_contrast" => {
+                let params: LocalContrastParams = parse_params(&node.params, &node.id)?;
+                graph.local_contrast(
+                    input_id(node, "image")?,
+                    LocalContrastSettings {
+                        amount: params.amount,
+                        sigma: params.sigma,
+                    },
+                )?;
+            }
+            "spatial.edge_aware_denoise" => {
+                let params: EdgeAwareDenoiseParams = parse_params(&node.params, &node.id)?;
+                graph.edge_aware_denoise(
+                    input_id(node, "image")?,
+                    EdgeAwareDenoiseSettings {
+                        amount: params.amount,
+                        sigma: params.sigma,
                     },
                 )?;
             }
@@ -1621,6 +1774,43 @@ fn bind_lut(params: &LutResourceParams, luts: &[Lut]) -> Result<Lut> {
     }
 }
 
+fn bind_raster_mask(params: &RasterMaskParams, masks: &[RasterMask]) -> Result<RasterMask> {
+    if !is_sha256_identifier(&params.id) {
+        return Err(Error::graph(format!(
+            "raster mask resource id {:?} is not a lowercase sha256 identifier",
+            params.id
+        )));
+    }
+    if params.format_version != RASTER_MASK_FORMAT_VERSION {
+        return Err(Error::graph(format!(
+            "raster mask resource {} uses unsupported format version {}; expected {}",
+            params.id, params.format_version, RASTER_MASK_FORMAT_VERSION
+        )));
+    }
+    if MaskInterpretation::from_name(&params.interpretation).is_none() {
+        return Err(Error::graph(format!(
+            "raster mask resource {} has unsupported interpretation {:?}",
+            params.id, params.interpretation
+        )));
+    }
+    let matching: Vec<_> = masks.iter().filter(|mask| mask.id() == params.id).collect();
+    match matching.as_slice() {
+        [mask] if params.matches(mask) => Ok((*mask).clone()),
+        [] => Err(Error::graph(format!(
+            "missing raster mask binding for {}",
+            params.id
+        ))),
+        [_] => Err(Error::graph(format!(
+            "raster mask binding for {} has metadata incompatible with the graph document",
+            params.id
+        ))),
+        _ => Err(Error::graph(format!(
+            "ambiguous raster mask binding for {}",
+            params.id
+        ))),
+    }
+}
+
 fn node_hash_inner(
     graph: &Graph,
     id: NodeId,
@@ -1829,6 +2019,27 @@ mod tests {
                 },
             )
             .unwrap();
+        image = graph
+            .gaussian_blur(image, GaussianBlurSettings { sigma: 0.006 })
+            .unwrap();
+        image = graph
+            .local_contrast(
+                image,
+                LocalContrastSettings {
+                    amount: 0.2,
+                    sigma: 0.004,
+                },
+            )
+            .unwrap();
+        image = graph
+            .edge_aware_denoise(
+                image,
+                EdgeAwareDenoiseSettings {
+                    amount: 0.25,
+                    sigma: 0.0005,
+                },
+            )
+            .unwrap();
 
         let adjusted = graph.exposure(image, -0.4).unwrap();
         let luminance = graph
@@ -1998,7 +2209,7 @@ mod tests {
             .iter()
             .map(|node| node["type"].as_str().unwrap())
             .collect();
-        assert_eq!(types.len(), 28);
+        assert_eq!(types.len(), 31);
         assert!(types.contains("source.photo"));
         assert!(types.contains("color.white_balance"));
         assert!(types.contains("color.saturation"));
@@ -2010,6 +2221,9 @@ mod tests {
         assert!(types.contains("color.oklch_adjust"));
         assert!(types.contains("color.hue_bands"));
         assert!(types.contains("color.black_white_mix"));
+        assert!(types.contains("spatial.gaussian_blur"));
+        assert!(types.contains("spatial.local_contrast"));
+        assert!(types.contains("spatial.edge_aware_denoise"));
     }
 
     #[test]

@@ -8,13 +8,15 @@ use calotype_core::{
     AnalysisDiagnostics as CoreAnalysisDiagnostics, AnalysisOptions, AnalysisPatch,
     BlackWhiteMixSettings, BlackWhitePointSettings, BlendMode, BrushMaskSettings,
     BrushStroke as CoreBrushStroke, CUBE_FORMAT_VERSION, ColorRangeMaskSettings, ColorSpace,
-    ColorWheelSettings, DEFAULT_BLACK_WHITE_MIX_WEIGHTS, DitherMode, Engine as CoreEngine, Frame,
-    FrameStats, GamutMapping, GpuCapabilities, Graph as CoreGraph, HUE_BAND_COUNT, HueBandSettings,
-    ImageAnalysis as CoreImageAnalysis, LinearGradientMaskSettings, LuminanceRangeMaskSettings,
-    Lut as CoreLut, MaskAnalysis as CoreMaskAnalysis, MaskBlurSettings, MaskCombineOp, MaskId,
+    ColorWheelSettings, DEFAULT_BLACK_WHITE_MIX_WEIGHTS, DitherMode, EdgeAwareDenoiseSettings,
+    Engine as CoreEngine, Frame, FrameStats, GamutMapping, GaussianBlurSettings, GpuCapabilities,
+    Graph as CoreGraph, HUE_BAND_COUNT, HueBandSettings, ImageAnalysis as CoreImageAnalysis,
+    LinearGradientMaskSettings, LocalContrastSettings, LuminanceRangeMaskSettings, Lut as CoreLut,
+    MaskAnalysis as CoreMaskAnalysis, MaskBlurSettings, MaskCombineOp, MaskId, MaskInterpretation,
     NodeId, OklchAdjustSettings, OutputSettings, PatchStatistics as CorePatchStatistics,
-    Photo as CorePhoto, RadialMaskSettings, RenderDiagnostics as CoreRenderDiagnostics,
-    RgbCurveSettings, SelectiveColorSettings, ThreeWayGradeSettings, ToneZone,
+    Photo as CorePhoto, RadialMaskSettings, RasterMask as CoreRasterMask,
+    RenderDiagnostics as CoreRenderDiagnostics, RgbCurveSettings, SelectiveColorSettings,
+    ThreeWayGradeSettings, ToneZone,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -73,6 +75,12 @@ pyo3::create_exception!(
     LutError,
     PyValueError,
     "A LUT file or resource binding is invalid."
+);
+pyo3::create_exception!(
+    _native,
+    MaskError,
+    PyValueError,
+    "A raster mask file or resource is invalid."
 );
 
 #[pyclass(module = "calotype._native")]
@@ -480,6 +488,83 @@ impl Lut {
 
 #[pyclass(module = "calotype._native")]
 #[derive(Clone)]
+struct RasterMask {
+    inner: CoreRasterMask,
+}
+
+#[pymethods]
+impl RasterMask {
+    #[staticmethod]
+    fn from_file(py: Python<'_>, path: PathBuf) -> PyResult<Self> {
+        let inner = py
+            .detach(|| CoreRasterMask::from_file(path))
+            .map_err(to_mask_error)?;
+        Ok(Self { inner })
+    }
+
+    #[staticmethod]
+    fn from_bytes(py: Python<'_>, data: Vec<u8>) -> PyResult<Self> {
+        let inner = py
+            .detach(|| CoreRasterMask::from_bytes(&data))
+            .map_err(to_mask_error)?;
+        Ok(Self { inner })
+    }
+
+    #[getter]
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+
+    #[getter]
+    fn format_version(&self) -> u32 {
+        calotype_core::RASTER_MASK_FORMAT_VERSION
+    }
+
+    #[getter]
+    fn format(&self) -> &str {
+        self.inner.format()
+    }
+
+    #[getter]
+    fn width(&self) -> u32 {
+        self.inner.width()
+    }
+
+    #[getter]
+    fn height(&self) -> u32 {
+        self.inner.height()
+    }
+
+    #[getter]
+    fn orientation(&self) -> u16 {
+        self.inner.orientation()
+    }
+
+    #[getter]
+    fn interpretation(&self) -> &'static str {
+        match self.inner.interpretation() {
+            MaskInterpretation::Grayscale => "grayscale",
+            MaskInterpretation::Alpha => "alpha",
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "<calotype.RasterMask format={} size={}x{} interpretation={} id={}>",
+            self.inner.format(),
+            self.inner.width(),
+            self.inner.height(),
+            match self.inner.interpretation() {
+                MaskInterpretation::Grayscale => "grayscale",
+                MaskInterpretation::Alpha => "alpha",
+            },
+            self.inner.id()
+        )
+    }
+}
+
+#[pyclass(module = "calotype._native")]
+#[derive(Clone)]
 struct Graph {
     inner: Arc<Mutex<CoreGraph>>,
 }
@@ -494,18 +579,22 @@ impl Graph {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (document, *, sources=None, luts=None))]
+    #[pyo3(signature = (document, *, sources=None, luts=None, masks=None))]
     fn from_json(
         py: Python<'_>,
         document: &str,
         sources: Option<Vec<Py<Photo>>>,
         luts: Option<Vec<Py<Lut>>>,
+        masks: Option<Vec<Py<RasterMask>>>,
     ) -> PyResult<Self> {
         let bindings = source_bindings(py, sources)?;
         let lut_bindings = lut_bindings(py, luts);
+        let mask_bindings = raster_mask_bindings(py, masks);
         let document = document.as_bytes().to_vec();
         let graph = py
-            .detach(move || CoreGraph::from_json(&document, &bindings, &lut_bindings))
+            .detach(move || {
+                CoreGraph::from_json_with_masks(&document, &bindings, &lut_bindings, &mask_bindings)
+            })
             .map_err(to_graph_error)?;
         Ok(Self {
             inner: Arc::new(Mutex::new(graph)),
@@ -513,17 +602,21 @@ impl Graph {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (path, *, sources=None, luts=None))]
+    #[pyo3(signature = (path, *, sources=None, luts=None, masks=None))]
     fn load(
         py: Python<'_>,
         path: PathBuf,
         sources: Option<Vec<Py<Photo>>>,
         luts: Option<Vec<Py<Lut>>>,
+        masks: Option<Vec<Py<RasterMask>>>,
     ) -> PyResult<Self> {
         let bindings = source_bindings(py, sources)?;
         let lut_bindings = lut_bindings(py, luts);
+        let mask_bindings = raster_mask_bindings(py, masks);
         let graph = py
-            .detach(move || CoreGraph::load(path, &bindings, &lut_bindings))
+            .detach(move || {
+                CoreGraph::load_with_masks(path, &bindings, &lut_bindings, &mask_bindings)
+            })
             .map_err(to_graph_error)?;
         Ok(Self {
             inner: Arc::new(Mutex::new(graph)),
@@ -735,6 +828,42 @@ impl Graph {
             .lock()
             .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
             .black_white_mix(image.id, BlackWhiteMixSettings { weights })
+            .map_err(to_value_error)?;
+        Ok(self.node(id))
+    }
+
+    #[pyo3(signature = (image, *, sigma=0.0))]
+    fn gaussian_blur(&self, image: &Node, sigma: f32) -> PyResult<Node> {
+        self.ensure_same_graph(image)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .gaussian_blur(image.id, GaussianBlurSettings { sigma })
+            .map_err(to_value_error)?;
+        Ok(self.node(id))
+    }
+
+    #[pyo3(signature = (image, *, amount=0.0, sigma=0.01))]
+    fn local_contrast(&self, image: &Node, amount: f32, sigma: f32) -> PyResult<Node> {
+        self.ensure_same_graph(image)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .local_contrast(image.id, LocalContrastSettings { amount, sigma })
+            .map_err(to_value_error)?;
+        Ok(self.node(id))
+    }
+
+    #[pyo3(signature = (image, *, amount=0.0, sigma=0.0005))]
+    fn edge_aware_denoise(&self, image: &Node, amount: f32, sigma: f32) -> PyResult<Node> {
+        self.ensure_same_graph(image)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .edge_aware_denoise(image.id, EdgeAwareDenoiseSettings { amount, sigma })
             .map_err(to_value_error)?;
         Ok(self.node(id))
     }
@@ -986,6 +1115,17 @@ impl Graph {
             .lock()
             .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
             .brush_mask(image.id, settings)
+            .map_err(to_value_error)?;
+        Ok(self.mask(id))
+    }
+
+    fn import_mask(&self, image: &Node, mask: &RasterMask) -> PyResult<Mask> {
+        self.ensure_same_graph(image)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .import_mask(image.id, &mask.inner)
             .map_err(to_value_error)?;
         Ok(self.mask(id))
     }
@@ -1984,6 +2124,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Node>()?;
     module.add_class::<PatchStatistics>()?;
     module.add_class::<Photo>()?;
+    module.add_class::<RasterMask>()?;
     module.add_class::<RenderDiagnostics>()?;
     module.add_class::<RenderResult>()?;
     module.add_class::<Statistics>()?;
@@ -2008,6 +2149,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("GraphError", module.py().get_type::<GraphError>())?;
     module.add("AnalysisError", module.py().get_type::<AnalysisError>())?;
     module.add("LutError", module.py().get_type::<LutError>())?;
+    module.add("MaskError", module.py().get_type::<MaskError>())?;
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }
@@ -2025,6 +2167,7 @@ fn to_runtime_error(error: calotype_core::Error) -> PyErr {
             UnsupportedProfileError::new_err(error.to_string())
         }
         calotype_core::Error::Lut(_) => LutError::new_err(error.to_string()),
+        calotype_core::Error::Mask(_) => MaskError::new_err(error.to_string()),
         _ => PyRuntimeError::new_err(error.to_string()),
     }
 }
@@ -2039,6 +2182,10 @@ fn to_graph_error(error: calotype_core::Error) -> PyErr {
 
 fn to_lut_error(error: calotype_core::Error) -> PyErr {
     LutError::new_err(error.to_string())
+}
+
+fn to_mask_error(error: calotype_core::Error) -> PyErr {
+    MaskError::new_err(error.to_string())
 }
 
 fn to_analysis_error(error: calotype_core::Error) -> PyErr {
@@ -2066,5 +2213,13 @@ fn lut_bindings(py: Python<'_>, luts: Option<Vec<Py<Lut>>>) -> Vec<CoreLut> {
     luts.unwrap_or_default()
         .iter()
         .map(|lut| lut.borrow(py).inner.clone())
+        .collect()
+}
+
+fn raster_mask_bindings(py: Python<'_>, masks: Option<Vec<Py<RasterMask>>>) -> Vec<CoreRasterMask> {
+    masks
+        .unwrap_or_default()
+        .iter()
+        .map(|mask| mask.borrow(py).inner.clone())
         .collect()
 }

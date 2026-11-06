@@ -49,6 +49,11 @@ Cover:
 - Brush stroke geometry, feathering, overlap, and erase order.
 - Mask blur identity, impulse response, constant-field preservation, and edge
   behavior.
+- Gaussian image blur, local contrast, and edge-aware denoise identity, alpha,
+  halo, boundary, non-finite, negative, and above-one behavior.
+- Imported raster-mask grayscale/alpha interpretation, EXIF orientation,
+  content hashes, explicit load bindings, dimension mismatch, and preview
+  resampling.
 - Non-overlapping mask tile coverage and source-region halo expansion.
 - Full-frame versus tiled execution for per-pixel chains, decoded previews,
   branched masks, multiple outputs, mask blur constant fields, impulses, image
@@ -488,6 +493,17 @@ Run it in release mode:
 
 ```bash
 cargo test -p calotype-core --release common_grading_v1_benchmark -- --ignored --nocapture
+```
+
+The `brush-mask-1024-v1` scenario uses one 1024-point stroke at 2048x1365,
+discards one warmup, and takes a seven-run median. It records adapter, backend,
+dimensions, graph shape, and cache diagnostics and requires the median to be
+under `50 ms` on the enforced profiling profile. The unindexed brush path is
+the correctness fallback; bounded tile-segment indexing is used for large
+strokes.
+
+```bash
+cargo test -p calotype-core --release brush_mask_1024_point_benchmark -- --ignored --nocapture
 ```
 
 The performance gate profile is `github-macos-26-metal` on GitHub's macOS 26

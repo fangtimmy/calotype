@@ -15,6 +15,8 @@ pub const DEFAULT_BLACK_WHITE_MIX_WEIGHTS: [f32; 3] = [0.2627, 0.677998, 0.05930
 pub const MAX_BRUSH_STROKES: usize = 256;
 pub const MAX_BRUSH_POINTS: usize = 4096;
 pub const MAX_MASK_BLUR_SIGMA: f32 = 0.02;
+pub const MAX_SPATIAL_SIGMA: f32 = 0.02;
+pub const MAX_EDGE_DENOISE_SIGMA: f32 = 0.001;
 pub const BUILTIN_COLOR_PROFILE: &str = "calotype-builtin-matrix-shaper";
 pub const BUILTIN_COLOR_PROFILE_VERSION: u32 = 1;
 
@@ -230,6 +232,80 @@ impl MaskBlurSettings {
         } else {
             (3.0 * sigma_pixels).ceil().max(1.0) as u32
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GaussianBlurSettings {
+    pub sigma: f32,
+}
+
+impl GaussianBlurSettings {
+    pub fn identity() -> Self {
+        Self { sigma: 0.0 }
+    }
+
+    pub fn is_identity(self) -> bool {
+        self.sigma == 0.0
+    }
+
+    pub(crate) fn radius(self, execution: (u32, u32)) -> u32 {
+        spatial_radius(self.sigma, execution)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LocalContrastSettings {
+    pub amount: f32,
+    pub sigma: f32,
+}
+
+impl LocalContrastSettings {
+    pub fn identity() -> Self {
+        Self {
+            amount: 0.0,
+            sigma: 0.01,
+        }
+    }
+
+    pub fn is_identity(self) -> bool {
+        self.amount == 0.0
+    }
+
+    pub(crate) fn radius(self, execution: (u32, u32)) -> u32 {
+        spatial_radius(self.sigma, execution)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeAwareDenoiseSettings {
+    pub amount: f32,
+    pub sigma: f32,
+}
+
+impl EdgeAwareDenoiseSettings {
+    pub fn identity() -> Self {
+        Self {
+            amount: 0.0,
+            sigma: 0.0005,
+        }
+    }
+
+    pub fn is_identity(self) -> bool {
+        self.amount == 0.0
+    }
+
+    pub(crate) fn radius(self, execution: (u32, u32)) -> u32 {
+        spatial_radius(self.sigma, execution)
+    }
+}
+
+fn spatial_radius(sigma: f32, execution: (u32, u32)) -> u32 {
+    let sigma_pixels = sigma * execution.0.min(execution.1) as f32;
+    if sigma_pixels == 0.0 {
+        0
+    } else {
+        (3.0 * sigma_pixels).ceil().max(1.0) as u32
     }
 }
 
@@ -507,6 +583,18 @@ pub(crate) enum Node {
         input: NodeId,
         settings: BlackWhiteMixSettings,
     },
+    GaussianBlur {
+        input: NodeId,
+        settings: GaussianBlurSettings,
+    },
+    LocalContrast {
+        input: NodeId,
+        settings: LocalContrastSettings,
+    },
+    EdgeAwareDenoise {
+        input: NodeId,
+        settings: EdgeAwareDenoiseSettings,
+    },
     ThreeWayGrade {
         input: NodeId,
         settings: ThreeWayGradeSettings,
@@ -569,6 +657,9 @@ pub(crate) enum Node {
         input: NodeId,
         settings: BrushMaskSettings,
     },
+    RasterMask {
+        mask: Arc<crate::RasterMask>,
+    },
     MaskBlur {
         input: MaskId,
         settings: MaskBlurSettings,
@@ -616,6 +707,9 @@ impl Node {
                 | Self::OklchAdjust { .. }
                 | Self::HueBands { .. }
                 | Self::BlackWhiteMix { .. }
+                | Self::GaussianBlur { .. }
+                | Self::LocalContrast { .. }
+                | Self::EdgeAwareDenoise { .. }
                 | Self::ThreeWayGrade { .. }
                 | Self::Blend { .. }
                 | Self::SelectiveColor { .. }
@@ -637,6 +731,15 @@ impl Node {
     pub(crate) fn halo_semantics(&self, execution: (u32, u32)) -> HaloSemantics {
         match self {
             Self::MaskBlur { settings, .. } => HaloSemantics::Pixels(settings.radius(execution)),
+            Self::GaussianBlur { settings, .. } => {
+                HaloSemantics::Pixels(settings.radius(execution))
+            }
+            Self::LocalContrast { settings, .. } => {
+                HaloSemantics::Pixels(settings.radius(execution))
+            }
+            Self::EdgeAwareDenoise { settings, .. } => {
+                HaloSemantics::Pixels(settings.radius(execution))
+            }
             _ => HaloSemantics::None,
         }
     }
@@ -647,6 +750,7 @@ pub struct Graph {
     pub(crate) nodes: Vec<Node>,
     pub(crate) outputs: BTreeMap<String, NodeId>,
     pub(crate) lut_nodes: BTreeMap<String, NodeId>,
+    pub(crate) raster_mask_nodes: BTreeMap<String, NodeId>,
 }
 
 impl Graph {
@@ -797,6 +901,36 @@ impl Graph {
         }))
     }
 
+    pub fn gaussian_blur(
+        &mut self,
+        input: NodeId,
+        settings: GaussianBlurSettings,
+    ) -> Result<NodeId> {
+        self.require_working_image(input)?;
+        validate_gaussian_blur(settings)?;
+        Ok(self.push(Node::GaussianBlur { input, settings }))
+    }
+
+    pub fn local_contrast(
+        &mut self,
+        input: NodeId,
+        settings: LocalContrastSettings,
+    ) -> Result<NodeId> {
+        self.require_working_image(input)?;
+        validate_local_contrast(settings)?;
+        Ok(self.push(Node::LocalContrast { input, settings }))
+    }
+
+    pub fn edge_aware_denoise(
+        &mut self,
+        input: NodeId,
+        settings: EdgeAwareDenoiseSettings,
+    ) -> Result<NodeId> {
+        self.require_working_image(input)?;
+        validate_edge_aware_denoise(settings)?;
+        Ok(self.push(Node::EdgeAwareDenoise { input, settings }))
+    }
+
     pub fn three_way_grade(
         &mut self,
         input: NodeId,
@@ -859,6 +993,27 @@ impl Graph {
         self.require_image(input)?;
         validate_brush_mask(&settings)?;
         Ok(MaskId(self.push(Node::BrushMask { input, settings })))
+    }
+
+    pub fn import_mask(&mut self, image: NodeId, mask: &crate::RasterMask) -> Result<MaskId> {
+        let dimensions = self.image_dimensions(image)?;
+        if dimensions != (mask.width(), mask.height()) {
+            return Err(Error::graph(format!(
+                "imported mask dimensions {}x{} do not match image dimensions {}x{}",
+                mask.width(),
+                mask.height(),
+                dimensions.0,
+                dimensions.1
+            )));
+        }
+        if let Some(id) = self.raster_mask_nodes.get(mask.id()) {
+            return Ok(MaskId(*id));
+        }
+        let id = self.push(Node::RasterMask {
+            mask: Arc::new(mask.clone()),
+        });
+        self.raster_mask_nodes.insert(mask.id().to_string(), id);
+        Ok(MaskId(id))
     }
 
     pub fn blur_mask(&mut self, input: MaskId, settings: MaskBlurSettings) -> Result<MaskId> {
@@ -1134,7 +1289,16 @@ impl Graph {
     }
 
     pub fn from_json(json: &[u8], sources: &[Photo], luts: &[Lut]) -> Result<Self> {
-        crate::graph_schema::from_bytes(json, sources, luts)
+        crate::graph_schema::from_bytes(json, sources, luts, &[])
+    }
+
+    pub fn from_json_with_masks(
+        json: &[u8],
+        sources: &[Photo],
+        luts: &[Lut],
+        masks: &[crate::RasterMask],
+    ) -> Result<Self> {
+        crate::graph_schema::from_bytes(json, sources, luts, masks)
     }
 
     pub fn load(
@@ -1144,6 +1308,16 @@ impl Graph {
     ) -> Result<Self> {
         let json = std::fs::read(path)?;
         Self::from_json(&json, sources, luts)
+    }
+
+    pub fn load_with_masks(
+        path: impl AsRef<std::path::Path>,
+        sources: &[Photo],
+        luts: &[Lut],
+        masks: &[crate::RasterMask],
+    ) -> Result<Self> {
+        let json = std::fs::read(path)?;
+        Self::from_json_with_masks(&json, sources, luts, masks)
     }
 
     pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
@@ -1179,6 +1353,9 @@ impl Graph {
             | Node::OklchAdjust { input, .. }
             | Node::HueBands { input, .. }
             | Node::BlackWhiteMix { input, .. }
+            | Node::GaussianBlur { input, .. }
+            | Node::LocalContrast { input, .. }
+            | Node::EdgeAwareDenoise { input, .. }
             | Node::ThreeWayGrade { input, .. }
             | Node::Blend { base: input, .. }
             | Node::SelectiveColor { input, .. }
@@ -1195,6 +1372,7 @@ impl Graph {
             | Node::RadialMask { .. }
             | Node::ColorRangeMask { .. }
             | Node::BrushMask { .. }
+            | Node::RasterMask { .. }
             | Node::MaskBlur { .. }
             | Node::MaskInvert { .. }
             | Node::MaskCombine { .. } => Err(Error::graph(format!(
@@ -1213,6 +1391,7 @@ impl Graph {
             | Node::RadialMask { input, .. }
             | Node::ColorRangeMask { input, .. }
             | Node::BrushMask { input, .. } => self.image_dimensions(*input),
+            Node::RasterMask { mask } => Ok((mask.width(), mask.height())),
             Node::MaskBlur { input, .. } => self.mask_dimensions(*input),
             Node::MaskInvert { input } => self.mask_dimensions(*input),
             Node::MaskCombine { left, .. } => self.mask_dimensions(*left),
@@ -1257,6 +1436,9 @@ impl Graph {
             | Node::OklchAdjust { .. }
             | Node::HueBands { .. }
             | Node::BlackWhiteMix { .. }
+            | Node::GaussianBlur { .. }
+            | Node::LocalContrast { .. }
+            | Node::EdgeAwareDenoise { .. }
             | Node::ThreeWayGrade { .. }
             | Node::SelectiveColor { .. } => Ok(ColorSpace::Rec2020Linear),
             Node::Blend { base, .. } | Node::Opacity { input: base, .. } => {
@@ -1292,6 +1474,7 @@ impl Graph {
             | Node::RadialMask { .. }
             | Node::ColorRangeMask { .. }
             | Node::BrushMask { .. }
+            | Node::RasterMask { .. }
             | Node::MaskBlur { .. }
             | Node::MaskInvert { .. }
             | Node::MaskCombine { .. } => Err(Error::graph(format!(
@@ -1535,6 +1718,43 @@ fn validate_mask_blur(settings: MaskBlurSettings) -> Result<()> {
     if !settings.sigma.is_finite() || !(0.0..=MAX_MASK_BLUR_SIGMA).contains(&settings.sigma) {
         return Err(Error::graph(format!(
             "mask blur sigma must be finite and between 0 and {MAX_MASK_BLUR_SIGMA} short-edge units"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_gaussian_blur(settings: GaussianBlurSettings) -> Result<()> {
+    if !settings.sigma.is_finite() || !(0.0..=MAX_SPATIAL_SIGMA).contains(&settings.sigma) {
+        return Err(Error::graph(format!(
+            "gaussian blur sigma must be finite and between 0 and {MAX_SPATIAL_SIGMA} short-edge units"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_local_contrast(settings: LocalContrastSettings) -> Result<()> {
+    if !settings.amount.is_finite() || !(-1.0..=1.0).contains(&settings.amount) {
+        return Err(Error::graph(
+            "local contrast amount must be finite and between -1 and 1",
+        ));
+    }
+    if !settings.sigma.is_finite() || !(0.0..=MAX_SPATIAL_SIGMA).contains(&settings.sigma) {
+        return Err(Error::graph(format!(
+            "local contrast sigma must be finite and between 0 and {MAX_SPATIAL_SIGMA} short-edge units"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_edge_aware_denoise(settings: EdgeAwareDenoiseSettings) -> Result<()> {
+    if !settings.amount.is_finite() || !(0.0..=1.0).contains(&settings.amount) {
+        return Err(Error::graph(
+            "edge-aware denoise amount must be finite and between 0 and 1",
+        ));
+    }
+    if !settings.sigma.is_finite() || !(0.0..=MAX_EDGE_DENOISE_SIGMA).contains(&settings.sigma) {
+        return Err(Error::graph(format!(
+            "edge-aware denoise sigma must be finite and between 0 and {MAX_EDGE_DENOISE_SIGMA} short-edge units"
         )));
     }
     Ok(())
