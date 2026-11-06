@@ -11,13 +11,15 @@ document may maintain a competing "next steps" list.
 
 ## Operating rules
 
-- Work on exactly one batch at a time.
-- The first incomplete, unblocked batch is the active batch.
-- A batch is complete only after its exit criteria pass, its public docs and
-  Python stubs are updated, `WORKSTATE.md` is refreshed, and this file is marked
-  complete in the same commit.
-- Every batch is an independently revertible commit. Do not mix unfinished work
-  from the next batch into it.
+- Treat B01-B12 as milestones. Numbered slices such as `B09.2` are the
+  implementation batches and always execute in order.
+- Work on exactly one slice at a time. The first incomplete, unblocked slice is
+  active; the milestone status remains `Next` until its final slice closes it.
+- A slice is complete only after its exit criteria pass, its affected public
+  docs and Python stubs are updated, and `WORKSTATE.md` is refreshed. A milestone
+  is marked complete only in the commit that closes its final slice.
+- Every slice is an independently revertible commit. Do not mix unfinished work
+  from the next slice into it.
 - Public behavior is specified before or with its implementation. Tests use
   synthetic fixtures first; private RAW files are supplementary acceptance
   evidence, never product definitions.
@@ -25,6 +27,10 @@ document may maintain a competing "next steps" list.
   design directly while the SDK remains pre-1.0.
 - Do not add a platform-specific renderer, camera condition, or hidden fallback
   to make one batch pass.
+- Every new graph node must freeze its type/version, units, parameter bounds,
+  color space, identity behavior, alpha behavior, non-finite-input policy, and
+  out-of-range behavior before implementation. New pointwise nodes must not
+  clamp intermediate values or silently change alpha.
 
 ## Delivery status
 
@@ -43,10 +49,13 @@ document may maintain a competing "next steps" list.
 | B11 | Conformance and performance suite | B02, B07, B10 | Pending |
 | B12 | Release readiness | B11 | Pending |
 | O01 | Optional adapters and helper packages | B12 | Deferred |
+| O02 | Verified lens-correction packs | B12 | Deferred |
 
 Statuses are `Next`, `Pending`, `Complete`, or `Blocked`. Exactly one incomplete
-batch may be `Next`; later batches are promoted only after the current batch is
-accepted.
+milestone may be `Next`; later milestones are promoted only after the current
+milestone is accepted.
+
+Active execution slice: `B09.1`.
 
 ## Milestone A: general execution core
 
@@ -296,47 +305,116 @@ Exit criteria:
 
 ### B09: Tone and color grading breadth
 
-Scope:
+Why:
 
-- Add shadows, highlights, whites, and blacks controls as independent nodes.
-- Add editable RGB and luminance curves with explicit interpolation semantics.
-- Add HSL/color-mixer controls and black-and-white channel mixing.
-- Add hue/saturation/value and OKLCh color controls that complement the existing
-  selective-color node.
-- Add reusable graph-building helpers only when they emit ordinary visible
-  nodes.
+- The current graph has useful technical primitives, but it still lacks the
+  familiar tone and color controls required for general photographic grading.
+- Adding overlapping aliases or helpers before their semantics are proven would
+  freeze accidental complexity into the graph schema.
+
+Frozen node set for B09:
+
+- `tone.shadows`, `tone.highlights`, `tone.whites`, and `tone.blacks`, each with
+  an amount in `-1..=1` and an exact identity at `0`. They share one GPU kernel
+  but remain independent, freely orderable graph nodes.
+- `tone.rgb_curve`, with independent red, green, and blue anchor sets. Each
+  channel accepts 2-32 finite anchors with `0 <= x <= 1` and strictly increasing
+  x. The curve operates on linear Rec.2020 channel values, uses piecewise-linear
+  interpolation, and extends the first/last segments outside `0..1`, so
+  highlights and negative values are not silently clipped. Curve outputs are
+  not clamped.
+- `color.hue_bands`, an eight-band OKLCh hue mixer with hue rotation, chroma
+  scale, and lightness offset per band.
+- `color.oklch_adjust`, a global OKLab/OKLCh adjustment with hue rotation,
+  chroma scale, and lightness offset.
+- `color.black_white_mix`, with normalized nonnegative Rec.2020 channel weights,
+  a Rec.2020-luminance default, and alpha preserved.
+- The existing `tone.log_curve` remains the luminance/EV curve. B09 does not add
+  a second luminance curve or duplicate HSV/HSL and OKLCh control families.
+  Vibrance and reusable graph-building helpers are explicitly outside B09.
+
+Implementation slices:
+
+- `B09.1`: Freeze node identifiers, parameter schemas, units, bounds, identity
+  values, extrapolation, alpha, non-finite, and out-of-range behavior in the
+  design docs. Extract a shared pure-function WGSL color-math snippet for RGB
+  and OKLab conversion, include its version in the shader manifest, and add the
+  executable `common-grading-v1` benchmark scenario described below.
+- `B09.2`: Implement the four tone-zone nodes over one shared kernel. Define
+  smooth log-luminance zone weights, preserve chromaticity by scaling RGB, leave
+  alpha unchanged, and do not clip whites or blacks.
+- `B09.3`: Implement `tone.rgb_curve` with bounded per-channel anchor counts and
+  an independent CPU reference evaluator used only by tests and documentation.
+- `B09.4`: Implement the shared OKLab path, `color.oklch_adjust`, and
+  `color.hue_bands`. Freeze all eight band centers and wrap/feather behavior.
+- `B09.5`: Implement `color.black_white_mix`. A zero-weight vector is invalid;
+  output RGB channels are identical and alpha is preserved.
+- `B09.6`: Integrate arbitrary-order and branch-reuse coverage, extend the
+  conformance fixture to `grading-mask-chain-v3`, run the exact performance
+  scenarios, update public docs/examples/stubs, run the final macOS gate and one
+  Linux acceptance, then mark B09 complete.
 
 Exit criteria:
 
-- Each node has identity, parameter-range, analytic, and graph tests.
-- Nodes compose in arbitrary order and any branch may be reused by multiple
-  outputs.
-- The common grading graph remains under the named 2K performance target with a
-  warm cache.
+- Every frozen node has identity, parameter-range, analytic, serialization, node
+  version, cache-invalidation, alpha, neutral-pixel, negative-value, `>1`
+  highlight, and full-frame/tiled equivalence tests.
+- Nodes compose in arbitrary order and any image branch may feed multiple
+  outputs without hidden sequencing.
+- `common-grading-v1` renders at a 2048-pixel long edge with pipeline warmup
+  excluded. Seven-run medians report a cache-miss graph render under `100 ms`
+  and a single-leaf-change render with upstream cache hits under `50 ms` on the
+  named performance profile.
+- The v3 conformance fixture covers the new nodes, branches, transparent alpha,
+  negative values, and highlights above one, and remains within the documented
+  macOS/Linux tolerance.
 - No helper hides an undeletable fixed pipeline.
 
 ### B10: Spatial detail, masks, and geometry
 
-Scope:
+Why:
 
-- Add image blur, clarity, texture, sharpen, and noise-reduction nodes with
-  explicit halo and resolution policies.
-- Add imported raster masks and keep them on the typed Mask port.
-- Add crop, rotate, scale, and orientation-aware geometry nodes.
-- Add interpolation policy and explicit metadata for geometry changes.
-- Improve brush evaluation with bounded segment indexing or cached rasterization
-  so long strokes do not scale linearly with every point at every output pixel.
-- Add lens-correction support only where source metadata provides verified
-  parameters; a camera name alone must not trigger correction.
+- Spatial operations introduce real halos, sampling policies, and coordinate
+  transforms. Combining them with imported masks and geometry in one commit
+  would make failures difficult to isolate.
+
+Implementation slices:
+
+- `B10.1`: Freeze and implement the spatial-filter set. Start with separable
+  Gaussian blur as the halo foundation, then implement one parameterized local
+  contrast/unsharp node rather than separate clarity and texture aliases.
+  Implement noise reduction only with one documented edge-aware algorithm.
+  Every filter declares a normalized radius, halo, border policy, and exact
+  identity.
+- `B10.2`: Add imported raster masks as content-addressed typed Mask resources
+  with explicit bind-on-load behavior, grayscale/alpha interpretation, and
+  orientation normalization. Benchmark the current 1024-point brush before
+  choosing bounded segment indexing or cached rasterization; optimize only if
+  the agreed interactive budget is missed.
+- `B10.3`: Write the geometry contract first, including output dimensions,
+  origin, crop coordinates, rotation bounds, resampling, border behavior, and
+  preview/export scaling. Then implement crop, rotate, and scale on definition
+  geometry while preserving the separate execution geometry used by tiling.
+  Masks bind to an explicit image coordinate frame; a mask used across geometry
+  must pass through an explicit transform node rather than being resampled
+  implicitly.
 
 Exit criteria:
 
-- Spatial nodes are tile-safe and share one preview/export semantic.
-- Crop and geometry compose correctly with all existing mask coordinate systems.
-- A 1024-point brush remains within the agreed interactive budget and does not
-  regress short strokes.
-- Image and mask imports have deterministic content hashes and cache behavior.
-- Synthetic high-frequency, edge, halo, and geometry fixtures pass.
+- Every spatial node is tile-safe, declares its halo, and shares one
+  preview/export semantic. Impulse, high-frequency, edge-preservation,
+  boundary, and full-frame/tiled tests pass.
+- Imported masks have deterministic content hashes, cache identity,
+  serialization bindings, and explicit mismatch errors.
+- A 1024-point brush meets the agreed interactive budget without regressing
+  short strokes.
+- Crop, rotate, scale, and explicit mask transforms compose without coordinate
+  drift. EXIF orientation remains an ingestion normalization and is not applied
+  twice by graph geometry.
+- Synthetic high-frequency, edge, halo, alpha, and geometry fixtures pass.
+
+Verified lens correction moves to `O02`; it is not part of B10 until a decoder
+provides a real distortion model and calibration metadata.
 
 ## Milestone C: verification and release
 
@@ -344,8 +422,9 @@ Exit criteria:
 
 Scope:
 
-- Add a CPU reference implementation for the color and graph subset needed to
-  define semantics.
+- Add independent per-node CPU reference evaluators and a small number of fixed
+  composition oracles. Do not build a second general-purpose CPU DAG renderer
+  that duplicates scheduling, masks, caching, or color management.
 - Add golden cross-platform conformance cases and documented tolerances.
 - Add versioned benchmark scenarios covering decode, 2K preview, cache hit,
   parameter change, tiled export, readback, and encode.
@@ -370,7 +449,10 @@ Scope:
 - Finalize typed Python exception hierarchy and API documentation.
 - Build the supported macOS and Linux wheel matrix.
 - Select a project license and complete third-party notices.
-- Complete the rawler LGPL-2.1 distribution and relinking compliance review.
+- Start the rawler LGPL-2.1 distribution and relinking compliance review when
+  B09 closes, and complete it before the first release candidate. Do not defer a
+  potentially decoder-replacing finding until after the API and wheel matrix are
+  frozen.
 - Add installation, supported-format, color-policy, and troubleshooting docs.
 - Freeze the first SDK version and validate clean-environment examples.
 
@@ -385,17 +467,19 @@ Exit criteria:
 
 ## Optional work
 
-O01 starts only after B12. It must call the Python SDK and must not change the
-engine, graph semantics, or public package architecture:
+O01 and O02 start only after B12. They must call the Python SDK and must not
+change the engine, graph semantics, or public package architecture:
 
 - MCP server over the stable SDK.
 - Higher-level AI-oriented Python helpers.
 - Batch orchestration examples.
 - Optional format or profile packs.
+- Lens correction only when a decoder supplies an explicit distortion model and
+  verified calibration metadata. Camera or lens names alone are never enough.
 
-## Batch verification
+## Slice and milestone verification
 
-Run the portable gate for every batch:
+Run the portable gate once for every slice:
 
 ```bash
 cargo fmt --all -- --check
@@ -407,14 +491,24 @@ uv run maturin develop --release
 uv run pytest -q
 ```
 
-Then run the batch-specific tests and benchmarks. Every accepted batch must also:
+Also run the slice-specific focused tests while implementing. Do not have a
+separate review agent rerun the same full suite; review the diff directly and
+use the single full gate as the acceptance run.
+
+Each accepted slice must:
+
+- Update its affected public API docs, type stubs, examples, and
+  `WORKSTATE.md`.
+- Leave the worktree clean after committing.
+
+The final slice of a milestone must additionally:
 
 - Render one real RAW file and verify orientation, color metadata, and ICC.
-- Compare a changed path against a pre-batch artifact using paired timing and
-  image-difference metrics.
-- Update public API docs, type stubs, examples, `WORKSTATE.md`, and the status
-  table above.
-- Leave the worktree clean after committing.
+- Run one Linux container acceptance for the current tree.
+- Run the milestone's named performance scenarios with paired timing and
+  image-difference metrics where a reference path changed.
+- Update cross-platform conformance fixtures and the milestone status table in
+  the same commit.
 
 ## Definition of project complete
 

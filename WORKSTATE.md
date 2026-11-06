@@ -263,7 +263,7 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 ## Next Batch
 
 The authoritative execution queue is [PLAN.md](PLAN.md). The next batch is
-`B09: Tone and color grading breadth`.
+`B09.1: Freeze grading contracts, shared color math, and benchmark harness`.
 
 ## Verification
 
