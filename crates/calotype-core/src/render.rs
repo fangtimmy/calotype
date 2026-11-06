@@ -11,13 +11,14 @@ use sha2::{Digest, Sha256};
 use wgpu::util::DeviceExt;
 
 use crate::color::{
-    lms_to_rec2020_matrix, oklab_to_lms_matrix, rec2020_luminance_weights, rec2020_to,
-    rec2020_to_lms_matrix,
+    linear_to_linear, lms_to_rec2020_matrix, oklab_to_lms_matrix, rec2020_luminance_weights,
+    rec2020_to, rec2020_to_lms_matrix,
 };
 use crate::graph::{
-    BrushMaskSettings, ColorSpace, Graph, HaloSemantics, MAX_TONE_CURVE_POINTS, MaskBlurSettings,
-    MaskCombineOp, MaskId, Node, NodeId,
+    BlendMode, BrushMaskSettings, ColorSpace, DitherMode, GamutMapping, Graph, HaloSemantics,
+    MAX_TONE_CURVE_POINTS, MaskBlurSettings, MaskCombineOp, MaskId, Node, NodeId, OutputSettings,
 };
+use crate::lut::{Lut, LutDimension};
 use crate::source::synthetic_pattern_region;
 use crate::{Error, Result};
 
@@ -25,8 +26,8 @@ const COPY_ROW_ALIGNMENT: u32 = 256;
 const DEFAULT_TILE_SIZE: u32 = 1024;
 const WORKGROUP_X: u32 = 8;
 const WORKGROUP_Y: u32 = 8;
-const CACHE_SCHEMA_VERSION: u32 = 2;
-const SHADER_MANIFEST: &str = "calotype-shaders-v2";
+const CACHE_SCHEMA_VERSION: u32 = 3;
+const SHADER_MANIFEST: &str = "calotype-shaders-v3";
 pub const DEFAULT_MEMORY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_ANALYSIS_BINS: u32 = 256;
 pub const DEFAULT_WAVEFORM_WIDTH: u32 = 256;
@@ -301,8 +302,9 @@ impl RenderPlan {
 struct ImageAnalysisPlan {
     root: NodeId,
     target_kind: &'static str,
-    color_space: Option<ColorSpace>,
+    color_space: ColorSpace,
     encoded: bool,
+    output_settings: Option<OutputSettings>,
     definition: (u32, u32),
     execution: (u32, u32),
     resampling_policy: ResamplingPolicy,
@@ -317,9 +319,13 @@ impl ImageAnalysisPlan {
         capabilities: &GpuCapabilities,
         memory_budget_bytes: u64,
     ) -> Result<Self> {
-        let (root, target_kind, color_space, encoded) = match graph.node(node)? {
-            Node::Output { input, color_space } => (*input, "output", Some(*color_space), true),
-            node_value if node_value.is_image() => (node, "image", None, false),
+        let (root, target_kind, color_space, output_settings) = match graph.node(node)? {
+            Node::Output { input, settings } => {
+                (*input, "output", settings.color_space, Some(*settings))
+            }
+            node_value if node_value.is_image() => {
+                (node, "image", graph.image_color_space(node)?, None)
+            }
             _ => {
                 return Err(Error::analysis(format!(
                     "node {node} is not an image or output node"
@@ -330,6 +336,7 @@ impl ImageAnalysisPlan {
         let execution = analysis_target_dimensions(definition, long_edge)?;
         validate_render_dimensions(definition, execution)?;
         let resampling_policy = source_resampling_policy(graph, root, definition, execution)?;
+        let encoded = color_space.is_encoded();
         let schedule = choose_schedule(
             graph,
             root,
@@ -343,6 +350,7 @@ impl ImageAnalysisPlan {
             target_kind,
             color_space,
             encoded,
+            output_settings,
             definition,
             execution,
             resampling_policy,
@@ -357,9 +365,10 @@ impl ImageAnalysisPlan {
             execution_width: self.execution.0,
             execution_height: self.execution.1,
             resampling_policy: self.resampling_policy,
-            analysis_space: match self.color_space {
-                Some(color_space) => format!("{}-encoded", color_space.name()),
-                None => "rec2020-linear".to_string(),
+            analysis_space: if self.color_space.is_encoded() {
+                format!("{}-encoded", self.color_space.name())
+            } else {
+                self.color_space.name().to_string()
             },
         }
     }
@@ -566,10 +575,11 @@ fn percentile_values(histogram: &[u64], pixel_count: u64, bins: u32) -> [f64; 3]
     })
 }
 
-fn encoded_luminance_weights(color_space: ColorSpace) -> [f32; 3] {
+fn luminance_weights(color_space: ColorSpace) -> [f32; 3] {
     match color_space {
-        ColorSpace::Srgb => [0.212_673, 0.715_152, 0.072_175],
-        ColorSpace::DisplayP3 => [0.228_975, 0.691_739, 0.079_287],
+        ColorSpace::Rec2020Linear => [0.262_7, 0.677_998, 0.059_302],
+        ColorSpace::Srgb | ColorSpace::SrgbLinear => [0.212_673, 0.715_152, 0.072_175],
+        ColorSpace::DisplayP3 | ColorSpace::DisplayP3Linear => [0.228_975, 0.691_739, 0.079_287],
     }
 }
 
@@ -1010,12 +1020,17 @@ struct GpuRenderer {
     mask_blur: Kernel,
     mask_combine: Kernel,
     blend: Kernel,
+    lut: Kernel,
+    color_convert: Kernel,
+    opacity: Kernel,
+    composite: Kernel,
     masked_exposure: Kernel,
     output: Kernel,
     scope: Kernel,
     patch_stats: Kernel,
     mask_analysis: Kernel,
     cache: Mutex<RenderCache>,
+    gpu_luts: Mutex<HashMap<String, GpuLut>>,
     #[cfg(test)]
     allocations: Mutex<Vec<TextureAllocation>>,
     #[cfg(test)]
@@ -1035,6 +1050,14 @@ struct TextureAllocation {
 struct ReadbackAllocation {
     label: String,
     bytes: u64,
+}
+
+struct GpuLut {
+    buffer: wgpu::Buffer,
+    dimension: LutDimension,
+    size: u32,
+    domain_min: [f32; 3],
+    domain_max: [f32; 3],
 }
 
 impl GpuCapabilities {
@@ -1207,6 +1230,10 @@ impl GpuRenderer {
         let mask_blur = Kernel::mask_blur(&device);
         let mask_combine = Kernel::mask_combine(&device);
         let blend = Kernel::blend(&device);
+        let lut = Kernel::lut(&device);
+        let color_convert = Kernel::color_convert(&device);
+        let opacity = Kernel::opacity(&device);
+        let composite = Kernel::composite(&device);
         let masked_exposure = Kernel::masked_exposure(&device);
         let output = Kernel::output(&device);
         let scope = Kernel::scope(&device);
@@ -1235,12 +1262,17 @@ impl GpuRenderer {
             mask_blur,
             mask_combine,
             blend,
+            lut,
+            color_convert,
+            opacity,
+            composite,
             masked_exposure,
             output,
             scope,
             patch_stats,
             mask_analysis,
             cache: Mutex::new(RenderCache::new(memory_budget_bytes)),
+            gpu_luts: Mutex::new(HashMap::new()),
             #[cfg(test)]
             allocations: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -1256,7 +1288,7 @@ impl GpuRenderer {
         cache_enabled: bool,
     ) -> Result<Frame> {
         let started = Instant::now();
-        let (input, color_space) = graph.output_node(output)?;
+        let (input, output_settings) = graph.output_settings(output)?;
         let memory_budget_bytes = self
             .cache
             .lock()
@@ -1308,7 +1340,12 @@ impl GpuRenderer {
                             region.height
                         )));
                     }
-                    let image = self.encode_output(&input_image, color_space, "encoded output")?;
+                    let image = self.encode_output(
+                        &input_image,
+                        output_settings,
+                        region,
+                        "encoded output",
+                    )?;
                     let key = context.cache_key(output, CacheKind::Encoded, region)?;
                     context.store(
                         &key,
@@ -1342,7 +1379,7 @@ impl GpuRenderer {
         Ok(Frame {
             width,
             height,
-            color_space,
+            color_space: output_settings.color_space,
             pixels,
             render_time_ms: started.elapsed().as_secs_f64() * 1000.0,
             diagnostics,
@@ -1462,11 +1499,7 @@ impl GpuRenderer {
         let (width, height) = plan.execution;
         validate_analysis_pixel_count(plan.execution)?;
         self.validate_analysis_buffers(options)?;
-        let luma_weights = if plan.encoded {
-            encoded_luminance_weights(plan.color_space.expect("encoded plans carry a color space"))
-        } else {
-            crate::color::REC2020_LUMA
-        };
+        let luma_weights = luminance_weights(plan.color_space);
         let chroma_scale = [
             1.0 / (2.0 * (1.0 - luma_weights[2])),
             1.0 / (2.0 * (1.0 - luma_weights[0])),
@@ -1500,12 +1533,8 @@ impl GpuRenderer {
             }
 
             // The storage conversion is the output quantization contract.
-            let analysis_image = if plan.encoded {
-                self.encode_output(
-                    &image,
-                    plan.color_space.expect("encoded plans carry a color space"),
-                    "analysis output encoding",
-                )?
+            let analysis_image = if let Some(settings) = plan.output_settings {
+                self.encode_output(&image, settings, region, "analysis output encoding")?
             } else {
                 image
             };
@@ -1542,7 +1571,7 @@ impl GpuRenderer {
         let non_finite = counters[layout.non_finite];
         if non_finite != 0 {
             return Err(Error::analysis(format!(
-                "image-node analysis encountered {non_finite} non-finite scene-linear samples; use an Output node to inspect deterministic clamped output storage"
+                "image-node analysis encountered {non_finite} non-finite samples; use an Output node to inspect deterministic clamped output storage"
             )));
         }
         let patches = patch_totals
@@ -2127,6 +2156,36 @@ impl GpuRenderer {
                 let source = self.evaluate_image(context, *input, region)?;
                 self.apply_selective_color(&source, *settings)
             }
+            Node::Lut1d { input, lut } | Node::Lut3d { input, lut } => {
+                let source = self.evaluate_image(context, *input, region)?;
+                let lut = graph.lut_resource(*lut)?;
+                self.apply_lut(&source, lut)
+            }
+            Node::ColorConvert {
+                input,
+                source: source_space,
+                destination,
+            } => {
+                let source = self.evaluate_image(context, *input, region)?;
+                self.apply_color_conversion(&source, *source_space, *destination)
+            }
+            Node::Opacity { input, opacity } => {
+                let source = self.evaluate_image(context, *input, region)?;
+                self.apply_opacity(&source, graph.scalar_value(*opacity)?)
+            }
+            Node::Composite {
+                base,
+                top,
+                mode,
+                opacity,
+            } => {
+                let base = self.evaluate_image(context, *base, region)?;
+                let top = self.evaluate_image(context, *top, region)?;
+                self.apply_composite(&base, &top, *mode, graph.scalar_value(*opacity)?)
+            }
+            Node::Scalar { .. } | Node::LutResource { .. } => Err(Error::render(
+                "resource node cannot be evaluated as an image",
+            )),
             Node::LuminanceRangeMask { .. }
             | Node::LinearGradientMask { .. }
             | Node::RadialMask { .. }
@@ -3376,6 +3435,277 @@ impl GpuRenderer {
         Ok(destination)
     }
 
+    fn apply_lut(&self, source: &GpuImage, lut: &Lut) -> Result<GpuImage> {
+        let destination = self.create_float_like(source, "LUT");
+        let mut gpu_luts = self
+            .gpu_luts
+            .lock()
+            .map_err(|_| Error::render("GPU LUT cache lock is poisoned"))?;
+        if !gpu_luts.contains_key(lut.id()) {
+            let data = lut.gpu_data();
+            let byte_len = u64::try_from(std::mem::size_of_val(data.as_slice()))
+                .map_err(|_| Error::render("LUT byte size overflow"))?;
+            if byte_len > self.capabilities.max_storage_buffer_binding_size {
+                return Err(Error::capability(format!(
+                    "LUT {} needs {byte_len} bytes but the adapter storage-buffer limit is {}",
+                    lut.id(),
+                    self.capabilities.max_storage_buffer_binding_size
+                )));
+            }
+            let buffer = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("LUT storage"),
+                    contents: bytemuck::cast_slice(&data),
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
+            gpu_luts.insert(
+                lut.id().to_string(),
+                GpuLut {
+                    buffer,
+                    dimension: lut.dimension(),
+                    size: lut.size(),
+                    domain_min: lut.domain_min(),
+                    domain_max: lut.domain_max(),
+                },
+            );
+        }
+        let gpu_lut = gpu_luts
+            .get(lut.id())
+            .ok_or_else(|| Error::render("LUT was not inserted into the GPU cache"))?;
+        let params = LutParams {
+            dimension: u32::from(gpu_lut.dimension == LutDimension::ThreeD),
+            size: gpu_lut.size,
+            _padding: [0; 2],
+            domain_min: [
+                gpu_lut.domain_min[0],
+                gpu_lut.domain_min[1],
+                gpu_lut.domain_min[2],
+                0.0,
+            ],
+            domain_max: [
+                gpu_lut.domain_max[0],
+                gpu_lut.domain_max[1],
+                gpu_lut.domain_max[2],
+                0.0,
+            ],
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("LUT parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let source_view = source
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("LUT bind group"),
+            layout: &self.lut.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: gpu_lut.buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: param_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(&self.lut, &bind_group, source.width, source.height, "LUT");
+        Ok(destination)
+    }
+
+    fn apply_color_conversion(
+        &self,
+        source: &GpuImage,
+        source_space: ColorSpace,
+        destination_space: ColorSpace,
+    ) -> Result<GpuImage> {
+        let destination = self.create_float_like(source, "color conversion");
+        let matrix = linear_to_linear(source_space, destination_space);
+        let params = ColorConvertParams {
+            matrix: matrix_rows(matrix),
+            decode: u32::from(source_space.is_encoded()),
+            encode: u32::from(destination_space.is_encoded()),
+            _padding: [0; 2],
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("color conversion parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let source_view = source
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("color conversion bind group"),
+            layout: &self.color_convert.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: param_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(
+            &self.color_convert,
+            &bind_group,
+            source.width,
+            source.height,
+            "color conversion",
+        );
+        Ok(destination)
+    }
+
+    fn apply_opacity(&self, source: &GpuImage, opacity: f32) -> Result<GpuImage> {
+        let destination = self.create_float_like(source, "opacity");
+        let params = OpacityParams {
+            opacity,
+            _padding: [0.0; 3],
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("opacity parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let source_view = source
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("opacity bind group"),
+            layout: &self.opacity.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: param_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(
+            &self.opacity,
+            &bind_group,
+            source.width,
+            source.height,
+            "opacity",
+        );
+        Ok(destination)
+    }
+
+    fn apply_composite(
+        &self,
+        base: &GpuImage,
+        top: &GpuImage,
+        mode: BlendMode,
+        opacity: f32,
+    ) -> Result<GpuImage> {
+        let destination = self.create_float_like(base, "composite");
+        let params = CompositeParams {
+            mode: mode.shader_id(),
+            _padding: [0; 3],
+        };
+        let opacity = OpacityParams {
+            opacity,
+            _padding: [0.0; 3],
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("composite parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let opacity_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("composite opacity parameters"),
+                contents: bytemuck::bytes_of(&opacity),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let base_view = base
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let top_view = top
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("composite bind group"),
+            layout: &self.composite.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&base_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&top_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: param_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: opacity_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(
+            &self.composite,
+            &bind_group,
+            base.width,
+            base.height,
+            "composite",
+        );
+        Ok(destination)
+    }
+
     fn apply_masked_exposure(
         &self,
         source: &GpuImage,
@@ -3580,18 +3910,28 @@ impl GpuRenderer {
     fn encode_output(
         &self,
         source: &GpuImage,
-        color_space: ColorSpace,
+        settings: OutputSettings,
+        region: PixelRegion,
         label: &str,
     ) -> Result<GpuImage> {
         let destination = self.create_output_texture(source.region(), source.canvas, label);
         let destination_view = destination
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let matrix = rec2020_to(color_space);
+        let matrix = rec2020_to(settings.color_space);
         let params = OutputParams {
             matrix_0: [matrix[0][0], matrix[0][1], matrix[0][2], 0.0],
             matrix_1: [matrix[1][0], matrix[1][1], matrix[1][2], 0.0],
             matrix_2: [matrix[2][0], matrix[2][1], matrix[2][2], 0.0],
+            origin: [region.x, region.y],
+            gamut_mapping: match settings.gamut_mapping {
+                GamutMapping::Clip => 0,
+                GamutMapping::Compress => 1,
+            },
+            dither: match settings.dither {
+                DitherMode::None => 0,
+                DitherMode::Ordered8x8 => 1,
+            },
         };
         let param_buffer = self
             .device
@@ -4265,7 +4605,11 @@ fn cumulative_halo(graph: &Graph, node: NodeId, execution: (u32, u32)) -> Result
     };
     let mut child_halo = 0;
     match graph.node(node)? {
-        Node::Synthetic { .. } | Node::Decoded { .. } | Node::Output { .. } => {}
+        Node::Synthetic { .. }
+        | Node::Decoded { .. }
+        | Node::Scalar { .. }
+        | Node::LutResource { .. }
+        | Node::Output { .. } => {}
         Node::Exposure { input, .. }
         | Node::WhiteBalance { input, .. }
         | Node::Saturation { input, .. }
@@ -4274,6 +4618,10 @@ fn cumulative_halo(graph: &Graph, node: NodeId, execution: (u32, u32)) -> Result
         | Node::BlackWhitePoint { input, .. }
         | Node::ThreeWayGrade { input, .. }
         | Node::SelectiveColor { input, .. }
+        | Node::Lut1d { input, .. }
+        | Node::Lut3d { input, .. }
+        | Node::ColorConvert { input, .. }
+        | Node::Opacity { input, .. }
         | Node::LuminanceRangeMask { input, .. }
         | Node::LinearGradientMask { input, .. }
         | Node::RadialMask { input, .. }
@@ -4289,6 +4637,10 @@ fn cumulative_halo(graph: &Graph, node: NodeId, execution: (u32, u32)) -> Result
             child_halo = cumulative_halo(graph, *base, execution)?
                 .max(cumulative_halo(graph, *adjusted, execution)?)
                 .max(cumulative_halo(graph, mask.node_id(), execution)?);
+        }
+        Node::Composite { base, top, .. } => {
+            child_halo = cumulative_halo(graph, *base, execution)?
+                .max(cumulative_halo(graph, *top, execution)?);
         }
         Node::MaskBlur { input, .. } => {
             child_halo = cumulative_halo(graph, input.node_id(), execution)?;
@@ -4332,7 +4684,11 @@ fn collect_working_set_counts(
         | Node::LogToneCurve { input, .. }
         | Node::BlackWhitePoint { input, .. }
         | Node::ThreeWayGrade { input, .. }
-        | Node::SelectiveColor { input, .. } => {
+        | Node::SelectiveColor { input, .. }
+        | Node::Lut1d { input, .. }
+        | Node::Lut3d { input, .. }
+        | Node::ColorConvert { input, .. }
+        | Node::Opacity { input, .. } => {
             *image_nodes += 1;
             collect_working_set_counts(
                 graph,
@@ -4361,6 +4717,27 @@ fn collect_working_set_counts(
                     has_mask_blur,
                 )?;
             }
+        }
+        Node::Composite { base, top, .. } => {
+            *image_nodes += 1;
+            collect_working_set_counts(
+                graph,
+                *base,
+                visited,
+                image_nodes,
+                mask_nodes,
+                decoded_sources,
+                has_mask_blur,
+            )?;
+            collect_working_set_counts(
+                graph,
+                *top,
+                visited,
+                image_nodes,
+                mask_nodes,
+                decoded_sources,
+                has_mask_blur,
+            )?;
         }
         Node::LuminanceRangeMask { input, .. } | Node::ColorRangeMask { input, .. } => {
             *mask_nodes += 1;
@@ -4416,7 +4793,7 @@ fn collect_working_set_counts(
                 )?;
             }
         }
-        Node::Output { .. } => {}
+        Node::Scalar { .. } | Node::LutResource { .. } | Node::Output { .. } => {}
     }
     Ok(())
 }
@@ -4610,10 +4987,18 @@ fn collect_source_kinds(graph: &Graph, node: NodeId, sources: &mut SourceKinds) 
         | Node::LogToneCurve { input, .. }
         | Node::BlackWhitePoint { input, .. }
         | Node::ThreeWayGrade { input, .. }
-        | Node::SelectiveColor { input, .. } => collect_source_kinds(graph, *input, sources)?,
+        | Node::SelectiveColor { input, .. }
+        | Node::Lut1d { input, .. }
+        | Node::Lut3d { input, .. }
+        | Node::ColorConvert { input, .. }
+        | Node::Opacity { input, .. } => collect_source_kinds(graph, *input, sources)?,
         Node::Blend { base, adjusted, .. } => {
             collect_source_kinds(graph, *base, sources)?;
             collect_source_kinds(graph, *adjusted, sources)?;
+        }
+        Node::Composite { base, top, .. } => {
+            collect_source_kinds(graph, *base, sources)?;
+            collect_source_kinds(graph, *top, sources)?;
         }
         Node::LuminanceRangeMask { input, .. }
         | Node::LinearGradientMask { input, .. }
@@ -4628,7 +5013,7 @@ fn collect_source_kinds(graph: &Graph, node: NodeId, sources: &mut SourceKinds) 
             collect_source_kinds(graph, left.node_id(), sources)?;
             collect_source_kinds(graph, right.node_id(), sources)?;
         }
-        Node::Output { .. } => {}
+        Node::Scalar { .. } | Node::LutResource { .. } | Node::Output { .. } => {}
     }
     Ok(())
 }
@@ -5015,6 +5400,81 @@ impl Kernel {
         )
     }
 
+    fn lut(device: &wgpu::Device) -> Self {
+        let label = "LUT";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                storage_texture_entry(1, wgpu::TextureFormat::Rgba32Float),
+                storage_buffer_entry(2),
+                uniform_entry(3),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            include_str!("shaders/lut.wgsl"),
+            bind_group_layout,
+        )
+    }
+
+    fn color_convert(device: &wgpu::Device) -> Self {
+        let label = "color conversion";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                storage_texture_entry(1, wgpu::TextureFormat::Rgba32Float),
+                uniform_entry(2),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            include_str!("shaders/color_convert.wgsl"),
+            bind_group_layout,
+        )
+    }
+
+    fn opacity(device: &wgpu::Device) -> Self {
+        let label = "opacity";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                storage_texture_entry(1, wgpu::TextureFormat::Rgba32Float),
+                uniform_entry(2),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            include_str!("shaders/opacity.wgsl"),
+            bind_group_layout,
+        )
+    }
+
+    fn composite(device: &wgpu::Device) -> Self {
+        let label = "composite";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                texture_entry(1, false),
+                storage_texture_entry(2, wgpu::TextureFormat::Rgba32Float),
+                uniform_entry(3),
+                uniform_entry(4),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            include_str!("shaders/composite.wgsl"),
+            bind_group_layout,
+        )
+    }
+
     fn masked_exposure(device: &wgpu::Device) -> Self {
         let label = "masked exposure";
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -5290,6 +5750,39 @@ struct BlendParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct LutParams {
+    dimension: u32,
+    size: u32,
+    _padding: [u32; 2],
+    domain_min: [f32; 4],
+    domain_max: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ColorConvertParams {
+    matrix: [[f32; 4]; 3],
+    decode: u32,
+    encode: u32,
+    _padding: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct OpacityParams {
+    opacity: f32,
+    _padding: [f32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct CompositeParams {
+    mode: u32,
+    _padding: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct MaskedExposureParams {
     ev: f32,
     invert_mask: u32,
@@ -5317,6 +5810,9 @@ struct OutputParams {
     matrix_0: [f32; 4],
     matrix_1: [f32; 4],
     matrix_2: [f32; 4],
+    origin: [u32; 2],
+    gamut_mapping: u32,
+    dither: u32,
 }
 
 #[repr(C)]
@@ -5357,6 +5853,11 @@ fn encode_icc_profile(color_space: ColorSpace) -> Result<Vec<u8>> {
     let profile = match color_space {
         ColorSpace::Srgb => moxcms::ColorProfile::new_srgb(),
         ColorSpace::DisplayP3 => moxcms::ColorProfile::new_display_p3(),
+        ColorSpace::Rec2020Linear | ColorSpace::SrgbLinear | ColorSpace::DisplayP3Linear => {
+            return Err(Error::render(
+                "ICC profiles are only available for encoded output color spaces",
+            ));
+        }
     };
     let mut bytes = profile
         .encode()
@@ -5507,10 +6008,11 @@ mod tests {
     use crate::color::rec2020_to;
     use crate::source::Image;
     use crate::{
-        BlackWhitePointSettings, BrushMaskSettings, BrushStroke, ColorRangeMaskSettings,
-        ColorSpace, ColorWheelSettings, Error, Graph, LinearGradientMaskSettings,
-        LuminanceRangeMaskSettings, MaskBlurSettings, MaskCombineOp, RadialMaskSettings,
-        SelectiveColorSettings, ThreeWayGradeSettings,
+        BlackWhitePointSettings, BlendMode, BrushMaskSettings, BrushStroke, ColorRangeMaskSettings,
+        ColorSpace, ColorWheelSettings, DitherMode, Error, GamutMapping, Graph,
+        LinearGradientMaskSettings, LuminanceRangeMaskSettings, Lut, MaskBlurSettings,
+        MaskCombineOp, OutputSettings, RadialMaskSettings, SelectiveColorSettings,
+        ThreeWayGradeSettings,
     };
 
     #[test]
@@ -9279,5 +9781,368 @@ mod tests {
                 .combine_masks(first, second, MaskCombineOp::Multiply)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn one_and_three_dimensional_luts_match_cpu_reference() {
+        let engine = Engine::new().unwrap();
+        let one_d = Lut::from_cube_bytes(
+            b"LUT_1D_SIZE 2\n0.1 0.2 0.3\n0.9 0.6 0.5\n",
+            ColorSpace::Rec2020Linear,
+        )
+        .unwrap();
+        let three_d = Lut::from_cube_bytes(
+            b"LUT_3D_SIZE 2\n\
+              0.0 0.1 0.2\n\
+              0.2 0.1 0.2\n\
+              0.0 0.3 0.2\n\
+              0.2 0.3 0.2\n\
+              0.0 0.1 0.4\n\
+              0.2 0.1 0.4\n\
+              0.0 0.3 0.4\n\
+              0.2 0.3 0.4\n",
+            ColorSpace::Rec2020Linear,
+        )
+        .unwrap();
+
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(solid_image(1, 1, [0.25, 0.5, 0.75]));
+        let one_d = graph.lut1d(source, &one_d).unwrap();
+        let three_d = graph.lut3d(source, &three_d).unwrap();
+        let one_d_output = graph.output(one_d, ColorSpace::Srgb).unwrap();
+        let three_d_output = graph.output(three_d, ColorSpace::Srgb).unwrap();
+
+        let one_d_frame = engine.render(&graph, one_d_output, None).unwrap();
+        let three_d_frame = engine.render(&graph, three_d_output, None).unwrap();
+
+        assert_close_rgb(
+            pixel(&one_d_frame, 0, 0),
+            expected_rec2020_output([0.3, 0.4, 0.45], ColorSpace::Srgb),
+            1,
+        );
+        assert_close_rgb(
+            pixel(&three_d_frame, 0, 0),
+            expected_rec2020_output([0.05, 0.2, 0.35], ColorSpace::Srgb),
+            1,
+        );
+    }
+
+    #[test]
+    fn lut_identity_preserves_rgb_alpha_and_preview_scale() {
+        let engine = Engine::new().unwrap();
+        let source_image = test_image(64, 48, |x, y| {
+            [
+                x as f32 / 63.0 * 0.8,
+                y as f32 / 47.0 * 0.7,
+                ((x + y) % 17) as f32 / 20.0,
+                0.4,
+            ]
+        });
+        let lut = Lut::identity_3d(9, ColorSpace::Rec2020Linear).unwrap();
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(source_image);
+        let mapped = graph.lut3d(source, &lut).unwrap();
+        let plain_output = graph.output(source, ColorSpace::Srgb).unwrap();
+        let mapped_output = graph.output(mapped, ColorSpace::Srgb).unwrap();
+
+        for long_edge in [None, Some(24)] {
+            let plain = engine.render(&graph, plain_output, long_edge).unwrap();
+            let mapped = engine.render(&graph, mapped_output, long_edge).unwrap();
+            assert_eq!(mapped.pixels, plain.pixels);
+            assert!(
+                mapped
+                    .pixels
+                    .chunks_exact(4)
+                    .all(|pixel| pixel[3].abs_diff(102) <= 1)
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_color_conversion_round_trips_through_encoded_srgb() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(solid_image(2, 2, [0.18, 0.31, 0.57]));
+        let encoded = graph.convert_color_space(source, ColorSpace::Srgb).unwrap();
+        let decoded = graph
+            .convert_color_space(encoded, ColorSpace::Rec2020Linear)
+            .unwrap();
+        let direct_output = graph.output(source, ColorSpace::Srgb).unwrap();
+        let roundtrip_output = graph.output(decoded, ColorSpace::Srgb).unwrap();
+
+        let direct = engine.render(&graph, direct_output, None).unwrap();
+        let roundtrip = engine.render(&graph, roundtrip_output, None).unwrap();
+        assert!(max_channel_difference(&direct, &roundtrip) <= 1);
+    }
+
+    #[test]
+    fn explicit_color_conversion_matches_the_encoded_reference() {
+        let engine = Engine::new().unwrap();
+        let source_rgb = [0.18, 0.31, 0.57];
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(solid_image(2, 2, source_rgb));
+        let encoded = graph.convert_color_space(source, ColorSpace::Srgb).unwrap();
+        let mut options = small_analysis_options();
+        options.patches.push(AnalysisPatch {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        });
+
+        let analysis = engine
+            .analyze_image(&graph, encoded, &options, None)
+            .unwrap();
+        let matrix = rec2020_to(ColorSpace::Srgb);
+        for (channel, row) in matrix.iter().enumerate() {
+            let linear = row
+                .iter()
+                .zip(source_rgb)
+                .map(|(coefficient, value)| coefficient * value)
+                .sum::<f32>();
+            let expected = crate::color::srgb_encode(linear);
+            assert!(
+                (analysis.patches[0].rgb_mean[channel] - f64::from(expected)).abs() < 1.0e-6,
+                "channel {channel}: actual {}, expected {expected}",
+                analysis.patches[0].rgb_mean[channel]
+            );
+        }
+    }
+
+    #[test]
+    fn opacity_and_composite_preserve_straight_alpha_semantics() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let base = graph.decoded_for_test(test_image(1, 1, |_, _| [0.2, 0.1, 0.05, 0.8]));
+        let top = graph.decoded_for_test(test_image(1, 1, |_, _| [0.4, 0.5, 0.6, 0.5]));
+        let opacity = graph.opacity(top, 0.5).unwrap();
+        let composite = graph
+            .composite(base, top, BlendMode::Multiply, 0.5)
+            .unwrap();
+        let opacity_output = graph.output(opacity, ColorSpace::Srgb).unwrap();
+        let composite_output = graph.output(composite, ColorSpace::Srgb).unwrap();
+
+        let opacity = engine.render(&graph, opacity_output, None).unwrap();
+        let composite = engine.render(&graph, composite_output, None).unwrap();
+        assert_close_rgb(
+            pixel(&opacity, 0, 0),
+            expected_rec2020_output([0.4, 0.5, 0.6], ColorSpace::Srgb),
+            1,
+        );
+        assert_eq!(pixel(&opacity, 0, 0)[3], 64);
+
+        let source_alpha = 0.5 * 0.5;
+        let base_alpha = 0.8;
+        let output_alpha = source_alpha + base_alpha * (1.0 - source_alpha);
+        let source_rgb = [0.4, 0.5, 0.6];
+        let base_rgb = [0.2, 0.1, 0.05];
+        let blended: [f32; 3] = std::array::from_fn(|index| base_rgb[index] * source_rgb[index]);
+        let output_rgb: [f32; 3] = std::array::from_fn(|index| {
+            ((1.0 - source_alpha) * base_alpha * base_rgb[index]
+                + source_alpha
+                    * ((1.0 - base_alpha) * source_rgb[index] + base_alpha * blended[index]))
+                / output_alpha
+        });
+        assert_close_rgb(
+            pixel(&composite, 0, 0),
+            expected_rec2020_output(output_rgb, ColorSpace::Srgb),
+            2,
+        );
+        assert_eq!(
+            pixel(&composite, 0, 0)[3],
+            (output_alpha * 255.0).round() as u8
+        );
+    }
+
+    #[test]
+    fn lut_and_composite_tiling_match_full_frame() {
+        let full_engine = Engine::new().unwrap();
+        let tiled_engine = Engine::with_memory_budget(512 * 1024).unwrap();
+        let lut = Lut::identity_3d(5, ColorSpace::Rec2020Linear).unwrap();
+        let mut graph = Graph::new();
+        let base = graph.decoded_for_test(test_image(320, 200, |x, y| {
+            [
+                x as f32 / 319.0,
+                y as f32 / 199.0,
+                ((x / 7 + y / 5) % 2) as f32,
+                0.7,
+            ]
+        }));
+        let top = graph.decoded_for_test(test_image(320, 200, |x, y| {
+            [
+                y as f32 / 199.0,
+                x as f32 / 319.0,
+                ((x + y) % 13) as f32 / 16.0,
+                0.35,
+            ]
+        }));
+        let mapped = graph.lut3d(top, &lut).unwrap();
+        let composed = graph
+            .composite(base, mapped, BlendMode::Screen, 0.65)
+            .unwrap();
+        let output = graph.output(composed, ColorSpace::DisplayP3).unwrap();
+
+        let full = full_engine.render(&graph, output, None).unwrap();
+        let tiled = tiled_engine.render(&graph, output, None).unwrap();
+        assert_eq!(tiled.diagnostics().execution_mode, ExecutionMode::Tiled);
+        assert_eq!(tiled.pixels, full.pixels);
+    }
+
+    #[test]
+    fn gamut_mapping_and_ordered_dither_are_deterministic_and_tile_safe() {
+        let engine = Engine::new().unwrap();
+        let tiled_engine = Engine::with_memory_budget(512 * 1024).unwrap();
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(test_image(128, 64, |x, y| {
+            [
+                x as f32 / 127.0 * 0.75,
+                y as f32 / 63.0 * 0.5,
+                ((x + 3 * y) % 29) as f32 / 31.0,
+                1.0,
+            ]
+        }));
+        let output = |graph: &mut Graph, mapping, dither| {
+            graph
+                .output_with_settings(
+                    source,
+                    OutputSettings {
+                        color_space: ColorSpace::Srgb,
+                        gamut_mapping: mapping,
+                        dither,
+                    },
+                )
+                .unwrap()
+        };
+        let clip = output(&mut graph, GamutMapping::Clip, DitherMode::None);
+        let compress = output(&mut graph, GamutMapping::Compress, DitherMode::None);
+        let dithered = output(&mut graph, GamutMapping::Compress, DitherMode::Ordered8x8);
+
+        let clip_frame = engine.render(&graph, clip, None).unwrap();
+        let compress_frame = engine.render(&graph, compress, None).unwrap();
+        let dithered_first = engine.render(&graph, dithered, None).unwrap();
+        let dithered_second = engine.render(&graph, dithered, None).unwrap();
+        let dithered_tiled = tiled_engine.render(&graph, dithered, None).unwrap();
+
+        assert_ne!(clip_frame.pixels, compress_frame.pixels);
+        assert_ne!(dithered_first.pixels, compress_frame.pixels);
+        assert_eq!(dithered_first.pixels, dithered_second.pixels);
+        assert_eq!(dithered_first.pixels, dithered_tiled.pixels);
+    }
+
+    #[test]
+    fn output_analysis_uses_the_exact_gamut_mapping_and_dither_policy() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(test_image(16, 8, |x, y| {
+            [0.5 + x as f32 * 1.0e-4, 0.25 + y as f32 * 1.0e-4, 0.75, 1.0]
+        }));
+        let output = graph
+            .output_with_settings(
+                source,
+                OutputSettings {
+                    color_space: ColorSpace::Srgb,
+                    gamut_mapping: GamutMapping::Compress,
+                    dither: DitherMode::Ordered8x8,
+                },
+            )
+            .unwrap();
+        let mut options = small_analysis_options();
+        options.patches.push(AnalysisPatch {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        });
+
+        let frame = engine.render(&graph, output, None).unwrap();
+        let analysis = engine
+            .analyze_image(&graph, output, &options, None)
+            .unwrap();
+        for (channel, mean) in analysis.patches[0].rgb_mean.iter().enumerate() {
+            let expected = frame
+                .pixels
+                .chunks_exact(4)
+                .map(|pixel| f64::from(pixel[channel]))
+                .sum::<f64>()
+                / f64::from(frame.width * frame.height * 255);
+            assert!(
+                (mean - expected).abs() < 1.0e-6,
+                "channel {channel}: analysis {mean}, frame {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn gamut_compress_scales_out_of_gamut_highlights_instead_of_clipping_channels() {
+        let engine = Engine::new().unwrap();
+        let source_rgb = [0.5, 0.0, 1.0];
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(solid_image(1, 1, source_rgb));
+        let clip = graph
+            .output_with_settings(
+                source,
+                OutputSettings {
+                    color_space: ColorSpace::Srgb,
+                    gamut_mapping: GamutMapping::Clip,
+                    dither: DitherMode::None,
+                },
+            )
+            .unwrap();
+        let compress = graph
+            .output_with_settings(
+                source,
+                OutputSettings {
+                    color_space: ColorSpace::Srgb,
+                    gamut_mapping: GamutMapping::Compress,
+                    dither: DitherMode::None,
+                },
+            )
+            .unwrap();
+
+        let clip_frame = engine.render(&graph, clip, None).unwrap();
+        let compress_frame = engine.render(&graph, compress, None).unwrap();
+        assert_close_rgb(
+            pixel(&clip_frame, 0, 0),
+            expected_rec2020_output(source_rgb, ColorSpace::Srgb),
+            1,
+        );
+        assert_close_rgb(
+            pixel(&compress_frame, 0, 0),
+            expected_compressed_output(source_rgb, ColorSpace::Srgb),
+            1,
+        );
+        assert!(channel_sum(pixel(&compress_frame, 0, 0)) < channel_sum(pixel(&clip_frame, 0, 0)));
+    }
+
+    fn expected_rec2020_output(mut rgb: [f32; 3], color_space: ColorSpace) -> [u8; 3] {
+        if color_space == ColorSpace::Srgb && rgb.iter().any(|value| *value < 0.0) {
+            rgb = rgb.map(|value| value.max(0.0));
+        }
+        let matrix = rec2020_to(color_space);
+        std::array::from_fn(|row| {
+            srgb_encode(matrix[row][0] * rgb[0] + matrix[row][1] * rgb[1] + matrix[row][2] * rgb[2])
+        })
+    }
+
+    fn expected_compressed_output(rgb: [f32; 3], color_space: ColorSpace) -> [u8; 3] {
+        let matrix = rec2020_to(color_space);
+        let mut linear: [f32; 3] = std::array::from_fn(|row| {
+            (matrix[row][0] * rgb[0] + matrix[row][1] * rgb[1] + matrix[row][2] * rgb[2]).max(0.0)
+        });
+        let peak = linear[0].max(linear[1]).max(linear[2]);
+        if peak > 1.0 {
+            linear = linear.map(|value| value / peak);
+        }
+        std::array::from_fn(|channel| srgb_encode(linear[channel]))
+    }
+
+    fn assert_close_rgb(actual: [u8; 4], expected: [u8; 3], tolerance: u8) {
+        for channel in 0..3 {
+            assert!(
+                actual[channel].abs_diff(expected[channel]) <= tolerance,
+                "channel {channel}: actual {:?}, expected {expected:?}",
+                &actual[..3]
+            );
+        }
     }
 }

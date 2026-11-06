@@ -106,7 +106,14 @@ Cover:
 - Built-in sRGB and Display P3 profile input and output.
 - Explicit failure for unsupported ICC profiles.
 - LUT interpolation.
+- Bounded `.cube` parsing, domains, exact table counts, and red-fastest 3D order.
+- Identity 1D/3D LUT behavior and alpha preservation.
+- Straight-alpha opacity and every blend mode.
+- Full-frame versus tiled LUT, color-conversion, and compositing equivalence.
+- LUT and profile version sensitivity in serialization, node hashes, and cache
+  identity.
 - Out-of-gamut and clipping behavior.
+- Deterministic output dither and tile-safe global coordinates.
 - Output dither and bit-depth policy.
 - No intermediate clipping before output.
 
@@ -160,6 +167,8 @@ Cover:
 - Adapter texture, storage-format, filtering, and workgroup capability queries.
 - Typed image-too-large rejection when even a 1x1 tile cannot fit.
 - Full-frame and tiled equivalence.
+- GPU 1D linear and 3D trilinear LUT reference values.
+- LUT/color-conversion/composite full-frame versus tiled byte equality.
 - Filter overlap at tile boundaries.
 - Color transform tolerance.
 - Mask/composite tolerance.

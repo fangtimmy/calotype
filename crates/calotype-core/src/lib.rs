@@ -5,16 +5,21 @@ mod encoded;
 mod error;
 mod graph;
 mod graph_schema;
+mod lut;
 mod raw;
 mod render;
 mod source;
 
 pub use error::{Error, Result};
 pub use graph::{
-    BlackWhitePointSettings, BrushMaskSettings, BrushStroke, ColorRangeMaskSettings, ColorSpace,
-    ColorWheelSettings, Graph, LinearGradientMaskSettings, LuminanceRangeMaskSettings,
-    MaskBlurSettings, MaskCombineOp, MaskId, NodeId, RadialMaskSettings, SelectiveColorSettings,
-    ThreeWayGradeSettings,
+    BUILTIN_COLOR_PROFILE, BUILTIN_COLOR_PROFILE_VERSION, BlackWhitePointSettings, BlendMode,
+    BrushMaskSettings, BrushStroke, ColorRangeMaskSettings, ColorSpace, ColorWheelSettings,
+    DitherMode, GamutMapping, Graph, LinearGradientMaskSettings, LuminanceRangeMaskSettings,
+    MaskBlurSettings, MaskCombineOp, MaskId, NodeId, OutputSettings, RadialMaskSettings,
+    SelectiveColorSettings, ThreeWayGradeSettings,
+};
+pub use lut::{
+    CUBE_FORMAT_VERSION, Lut, LutDimension, MAX_CUBE_FILE_BYTES, MAX_LUT_1D_SIZE, MAX_LUT_3D_SIZE,
 };
 pub use raw::Photo;
 pub use render::{

@@ -27,7 +27,7 @@ analysis = engine.analyze(
 
 | Target | Result | Declared analysis space |
 | --- | --- | --- |
-| Image node | `ImageAnalysis` | `rec2020-linear` |
+| Image node | `ImageAnalysis` | The node's declared space (`rec2020-linear`, another supported linear space, or an encoded space) |
 | sRGB output node | `ImageAnalysis` | `srgb-encoded` |
 | Display P3 output node | `ImageAnalysis` | `display-p3-encoded` |
 | Mask node | `MaskAnalysis` | `mask-coverage` |
@@ -38,12 +38,12 @@ output branch.
 
 ## 2. No full-frame Python transfer
 
-The requested graph point is evaluated on the GPU into scene-linear
-`RGBA32Float`. Image-node scope and patch reductions run in WGSL over that
-texture. Output-node analysis runs the same `output.wgsl` pass as export into
-one `Rgba8Unorm` analysis texture, then reduces the normalized stored levels in
-WGSL. Only bounded counter buffers and patch summaries are read back to Rust,
-which then exposes bounded NumPy arrays.
+The requested graph point is evaluated on the GPU into typed `RGBA32Float`.
+Image-node scope and patch reductions run in WGSL over that texture. Output-node
+analysis runs the same `output.wgsl` pass as export into one `Rgba8Unorm`
+analysis texture, then reduces the normalized stored levels in WGSL. Only
+bounded counter buffers and patch summaries are read back to Rust, which then
+exposes bounded NumPy arrays.
 
 The encoded analysis texture is never copied or read back as a full frame.
 `Engine.render` uses a separate texture and readback buffer for its `Frame`;
@@ -59,13 +59,16 @@ rejects images with more pixels than a `uint32` counter can represent.
 
 ### 3.1 Image nodes
 
-Image analysis is performed in unclamped scene-linear Rec.2020.
+Image analysis is performed in the image node's declared space and is not
+clipped. Working-space nodes normally evaluate as scene-linear Rec.2020, while
+an explicit `color.convert` may produce another supported linear or encoded
+space.
 
 Histogram binning clamps a channel to `[0, 1]`. Patch minimum, maximum, and mean
 values are not clamped, so HDR highlights and negative values remain visible in
 patch data.
 
-Luminance is:
+Luminance uses the selected RGB primaries. For Rec.2020 it is:
 
 ```text
 Y = 0.262700 R + 0.677998 G + 0.059302 B
@@ -74,8 +77,8 @@ Y = 0.262700 R + 0.677998 G + 0.059302 B
 Image analysis rejects an execution image when any RGB channel is NaN or
 infinite. It raises `AnalysisError` instead of returning partially corrupted
 histograms or patch extrema. This also applies to requested patches. Finite HDR
-and negative scene-linear values remain valid patch data; histogram and
-clipping rules below define how they are binned and counted.
+and negative typed image values remain valid patch data; histogram and clipping
+rules below define how they are binned and counted.
 
 ### 3.2 Output nodes
 
@@ -150,9 +153,9 @@ Clipping counts and percentages are per channel:
 - Low clipping: `value <= 0.0`.
 - High clipping: `value >= 1.0`.
 
-For Image nodes, these tests use unclamped scene-linear channels. For Output
-nodes, they use encoded channels. Percentages divide channel clipping counts by
-the image pixel count.
+For Image nodes, these tests use the node's unclamped declared channels. For
+Output nodes, they use encoded channels. Percentages divide channel clipping
+counts by the image pixel count.
 
 ## 5. Percentiles
 

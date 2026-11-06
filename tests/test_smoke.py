@@ -311,6 +311,18 @@ def test_analysis_inspects_upstream_nodes_and_outputs_with_bounded_arrays() -> N
             image_analysis.patches[0].rgb_mean,
         )
 
+        converted = graph.convert_color_space(adjusted, "srgb")
+        converted_analysis = engine.analyze(
+            converted,
+            bins=8,
+            waveform_width=8,
+            waveform_levels=8,
+            vectorscope_size=8,
+            patches=[patch],
+        )
+        assert converted_analysis.target_kind == "image"
+        assert converted_analysis.diagnostics.analysis_space == "srgb-encoded"
+
 
 def test_analysis_uses_preview_execution_size_and_does_not_require_an_output() -> None:
     with ct.Engine() as engine:
@@ -1347,6 +1359,269 @@ def test_graph_json_round_trip_is_stable_and_renders_identically(tmp_path: Path)
     assert np.array_equal(actual, expected)
 
 
+def test_lut_color_conversion_compositing_and_output_policy(tmp_path: Path) -> None:
+    cube_path = tmp_path / "identity.cube"
+    cube_path.write_text(
+        'TITLE "identity"\nLUT_1D_SIZE 3\n0 0 0\n0.5 0.5 0.5\n1 1 1\n',
+        encoding="utf-8",
+    )
+    lut1d = ct.Lut.from_cube(cube_path, color_space="srgb")
+    lut3d = ct.Lut.identity_3d(5, color_space="rec2020-linear")
+    assert lut1d.format_version == 1
+    assert lut1d.color_space == "srgb"
+    assert (lut1d.dimension, lut1d.size) == ("1d", 3)
+    assert lut1d.id.startswith("sha256:")
+    assert lut3d.dimension == "3d"
+
+    graph = ct.Graph()
+    source = graph.synthetic_pattern(width=96, height=64)
+    mapped3d = graph.lut3d(source, lut3d)
+    encoded = graph.convert_color_space(mapped3d, "srgb")
+    mapped1d = graph.lut1d(encoded, lut1d)
+    working = graph.convert_color_space(mapped1d, "rec2020-linear")
+    top = graph.opacity(working, 0.5)
+    composed = graph.composite(source, top, mode="screen", opacity=0.7)
+    output = graph.output(
+        composed,
+        color_space="display-p3",
+        gamut_mapping="compress",
+        dither="ordered-8x8",
+    )
+
+    with ct.Engine(memory_budget_mb=8) as engine:
+        result = engine.render(output, long_edge=48)
+        assert result.color_space == "display-p3"
+        pixels = result.to_numpy()
+        assert pixels.shape == (32, 48, 3)
+
+        document = graph.to_json()
+        assert '"type":"resource.lut"' in document
+        assert '"profile_version":1' in document
+        assert '"gamut_mapping":"compress"' in document
+        assert '"dither":"ordered-8x8"' in document
+        loaded = ct.Graph.from_json(document, luts=[lut1d, lut3d])
+        assert loaded.to_json() == document
+        assert np.array_equal(
+            engine.render(loaded.output_handle("main"), long_edge=48).to_numpy(),
+            pixels,
+        )
+        with pytest.raises(ct.GraphError, match="missing LUT binding"):
+            ct.Graph.from_json(document)
+
+    bad_cube = tmp_path / "bad.cube"
+    bad_cube.write_text("LUT_1D_SIZE 2\n0 0 0\n", encoding="utf-8")
+    with pytest.raises(ct.LutError, match="declares 2 entries"):
+        ct.Lut.from_cube(bad_cube, color_space="srgb")
+
+
+def _trilinear_reference(
+    table: list[list[list[tuple[float, float, float]]]],
+    rgb: tuple[float, float, float],
+) -> tuple[float, float, float]:
+    size = len(table)
+    position = [value * (size - 1) for value in rgb]
+    lower = [min(math.floor(value), size - 2) for value in position]
+    fraction = [position[index] - lower[index] for index in range(3)]
+    result = [0.0, 0.0, 0.0]
+    for blue in (0, 1):
+        for green in (0, 1):
+            for red in (0, 1):
+                weight = (
+                    (fraction[0] if red else 1.0 - fraction[0])
+                    * (fraction[1] if green else 1.0 - fraction[1])
+                    * (fraction[2] if blue else 1.0 - fraction[2])
+                )
+                entry = table[lower[2] + blue][lower[1] + green][lower[0] + red]
+                for channel in range(3):
+                    result[channel] += weight * entry[channel]
+    return result[0], result[1], result[2]
+
+
+def _patch_gray_values(width: int, patch: tuple[float, float, float, float]) -> list[float]:
+    min_x = math.floor(patch[0] * width)
+    max_x = math.ceil((patch[0] + patch[2]) * width)
+    return [
+        math.floor(((pixel + 0.5) / width) * 65535.0 + 0.5) / 65535.0
+        for pixel in range(min_x, max_x)
+    ]
+
+
+def test_lut_interpolation_matches_cpu_reference(tmp_path: Path) -> None:
+    curve_path = tmp_path / "curve.cube"
+    curve_path.write_text(
+        "LUT_1D_SIZE 3\n0 0 0\n0.25 0.25 0.25\n1 1 1\n",
+        encoding="utf-8",
+    )
+    curve = ct.Lut.from_cube(curve_path)
+
+    size = 3
+    three_d_path = tmp_path / "square.cube"
+    lines = [f"LUT_3D_SIZE {size}"]
+    table = []
+    for blue in range(size):
+        plane = []
+        for green in range(size):
+            row = []
+            for red in range(size):
+                value = tuple((axis / (size - 1)) ** 2 for axis in (red, green, blue))
+                row.append(value)
+                lines.append(" ".join(str(channel) for channel in value))
+            plane.append(row)
+        table.append(plane)
+    three_d_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    three_d = ct.Lut.from_cube(three_d_path)
+
+    graph = ct.Graph()
+    source = graph.synthetic_pattern(width=1024, height=5)
+    one_d_image = graph.lut1d(source, curve)
+    three_d_image = graph.lut3d(source, three_d)
+
+    patch = (0.25, 0.0, 0.25, 0.2)
+    values = _patch_gray_values(1024, patch)
+
+    def curve_reference(value: float) -> float:
+        if value <= 0.5:
+            return value * 0.5
+        return 0.25 + (value - 0.5) * 1.5
+
+    expected_one_d = np.mean([curve_reference(value) for value in values])
+    expected_three_d = np.mean(
+        [_trilinear_reference(table, (value, value, value))[0] for value in values]
+    )
+
+    with ct.Engine() as engine:
+        one_d_analysis = engine.analyze(
+            one_d_image,
+            bins=8,
+            waveform_width=8,
+            waveform_levels=8,
+            vectorscope_size=8,
+            patches=[patch],
+        )
+        three_d_analysis = engine.analyze(
+            three_d_image,
+            bins=8,
+            waveform_width=8,
+            waveform_levels=8,
+            vectorscope_size=8,
+            patches=[patch],
+        )
+
+    np.testing.assert_allclose(
+        one_d_analysis.patches[0].rgb_mean,
+        np.full(3, expected_one_d),
+        rtol=0.0,
+        atol=5e-5,
+    )
+    np.testing.assert_allclose(
+        three_d_analysis.patches[0].rgb_mean,
+        np.full(3, expected_three_d),
+        rtol=0.0,
+        atol=5e-5,
+    )
+
+    identity = ct.Lut.identity_1d(7)
+    identity_image = graph.lut1d(source, identity)
+    with ct.Engine() as engine:
+        identity_analysis = engine.analyze(
+            identity_image,
+            bins=8,
+            waveform_width=8,
+            waveform_levels=8,
+            vectorscope_size=8,
+            patches=[patch],
+        )
+    np.testing.assert_allclose(
+        identity_analysis.patches[0].rgb_mean,
+        np.mean(values),
+        rtol=0.0,
+        atol=2e-5,
+    )
+
+    mismatched = ct.Lut.identity_1d(3, color_space="srgb")
+    with pytest.raises(ValueError, match="LUT color space"):
+        graph.lut1d(source, mismatched)
+
+
+def test_lut_identity_changes_cache_and_serialized_binding(tmp_path: Path) -> None:
+    graph_a = ct.Graph()
+    source_a = graph_a.synthetic_pattern(width=64, height=48)
+    lut_a = graph_a.lut1d(source_a, ct.Lut.identity_1d(3))
+    output_a = graph_a.output(lut_a)
+
+    graph_b = ct.Graph()
+    source_b = graph_b.synthetic_pattern(width=64, height=48)
+    curve_path = tmp_path / "cache.cube"
+    curve_path.write_text(
+        "LUT_1D_SIZE 2\n0 0 0\n0.5 0.5 0.5\n",
+        encoding="utf-8",
+    )
+    curve = ct.Lut.from_cube(curve_path)
+    lut_b = graph_b.lut1d(source_b, curve)
+    output_b = graph_b.output(lut_b)
+
+    with ct.Engine(memory_budget_mb=16) as engine:
+        render_a = engine.render(output_a)
+        render_b = engine.render(output_b)
+    assert not np.array_equal(render_a.to_numpy(), render_b.to_numpy())
+    assert graph_a.to_json() != graph_b.to_json()
+    assert '"profile_version":1' in graph_a.to_json()
+
+    loaded = ct.Graph.from_json(graph_a.to_json(), luts=[ct.Lut.identity_1d(3)])
+    assert loaded.to_json() == graph_a.to_json()
+    with pytest.raises(ct.GraphError, match="missing LUT binding"):
+        ct.Graph.from_json(graph_a.to_json())
+
+
+def test_compositing_alpha_policies_are_tile_safe_and_deterministic() -> None:
+    graph = ct.Graph()
+    source = graph.synthetic_pattern(width=512, height=256)
+    saturated = graph.saturation(source, amount=1.8)
+    transparent = graph.opacity(saturated, 0.0)
+    transparent_composite = graph.composite(source, transparent, mode="normal")
+    opaque_composite = graph.composite(source, saturated, mode="normal", opacity=1.0)
+
+    outputs = [
+        graph.output(source),
+        graph.output(transparent_composite),
+        graph.output(saturated),
+        graph.output(opaque_composite),
+        graph.output(saturated, gamut_mapping="clip", dither="none"),
+        graph.output(saturated, gamut_mapping="compress", dither="none"),
+        graph.output(saturated, gamut_mapping="compress", dither="ordered-8x8"),
+    ]
+
+    with ct.Engine() as full_engine, ct.Engine(memory_budget_mb=1) as tiled_engine:
+        full = [full_engine.render(output) for output in outputs]
+        tiled = [tiled_engine.render(output) for output in outputs]
+
+    assert all(result.diagnostics.execution_mode == "full-frame" for result in full)
+    assert all(result.diagnostics.execution_mode == "tiled" for result in tiled)
+    for full_result, tiled_result in zip(full, tiled):
+        assert np.array_equal(full_result.to_numpy(), tiled_result.to_numpy())
+
+    assert np.array_equal(full[0].to_numpy(), full[1].to_numpy())
+    assert np.array_equal(full[2].to_numpy(), full[3].to_numpy())
+    assert not np.array_equal(full[4].to_numpy(), full[5].to_numpy())
+    assert not np.array_equal(full[5].to_numpy(), full[6].to_numpy())
+
+    modes = ["normal", "multiply", "screen", "overlay", "darken", "lighten", "add", "difference"]
+    with ct.Engine() as engine:
+        for mode in modes:
+            first = engine.render(
+                graph.output(graph.composite(source, saturated, mode=mode, opacity=0.6))
+            ).to_numpy()
+            second = engine.render(
+                graph.output(graph.composite(source, saturated, mode=mode, opacity=0.6))
+            ).to_numpy()
+            assert np.array_equal(first, second)
+
+    with pytest.raises(ValueError, match="blend mode"):
+        graph.composite(source, saturated, mode="unknown")
+    with pytest.raises(ValueError, match="opacity"):
+        graph.composite(source, saturated, opacity=1.1)
+
+
 def test_default_output_names_are_predictable_and_unique() -> None:
     graph = ct.Graph()
     source = graph.synthetic_pattern(width=16, height=12)
@@ -1386,7 +1661,7 @@ def test_graph_document_validation_rejects_unknown_data() -> None:
             "unsupported version",
         ),
         (
-            lambda value: value["nodes"][1]["inputs"][0].__setitem__("kind", "lut"),
+            lambda value: value["nodes"][1]["inputs"][0].__setitem__("kind", "audio"),
             "unknown variant",
         ),
         (

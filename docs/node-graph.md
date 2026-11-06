@@ -281,12 +281,18 @@ Shape:
     {
       "id": "n2",
       "type": "output.display",
-      "version": 1,
+      "version": 2,
       "inputs": [
         {"name": "image", "kind": "image", "node": "n1", "port": "image"}
       ],
       "outputs": [{"name": "output", "kind": "output"}],
-      "params": {"color_space": "srgb"}
+      "params": {
+        "color_space": "srgb",
+        "dither": "none",
+        "gamut_mapping": "clip",
+        "profile": "calotype-builtin-matrix-shaper",
+        "profile_version": 1
+      }
     }
   ],
   "outputs": [{"name": "main", "node": "n2", "port": "output"}]
@@ -304,10 +310,9 @@ Node and port rules:
   types to change versions. A loader accepts only the registered version for
   that exact type and reports an explicit error for any other combination.
 - Every input and output carries an explicit `kind`. The implemented kinds are
-  `image`, `mask`, and `output`. A future schema may add `lut` and `scalar`
-  without reinterpreting existing documents.
-- Inputs name the destination role (`image`, `base`, `adjusted`, `mask`,
-  `left`, or `right`) and the source node port.
+  `image`, `mask`, `lut`, `scalar`, and `output`.
+- Inputs name the destination role (`image`, `base`, `adjusted`, `top`,
+  `opacity`, `lut`, `mask`, `left`, or `right`) and the source node port.
 - Top-level outputs are named and reference an `output` port. When
   `graph.output(...)` has no explicit name, the engine chooses the first unused
   name from `main`, `output-2`, `output-3`, and so on.
@@ -320,6 +325,8 @@ The implemented node registry is:
 | --- | --- | --- |
 | `source.synthetic` | none | Image |
 | `source.photo` | none | Image |
+| `value.scalar` | none | Scalar |
+| `resource.lut` | none | Lut |
 | `tone.exposure` | Image | Image |
 | `color.white_balance` | Image | Image |
 | `color.saturation` | Image | Image |
@@ -328,6 +335,9 @@ The implemented node registry is:
 | `tone.black_white_point` | Image | Image |
 | `color.three_way_grade` | Image | Image |
 | `color.selective` | Image | Image |
+| `color.lut_1d` | Image, Lut | Image |
+| `color.lut_3d` | Image, Lut | Image |
+| `color.convert` | Image | Image |
 | `mask.luminance_range` | Image | Mask |
 | `mask.linear_gradient` | Image | Mask |
 | `mask.radial` | Image | Mask |
@@ -337,10 +347,15 @@ The implemented node registry is:
 | `mask.invert` | Mask | Mask |
 | `mask.combine` | Mask, Mask | Mask |
 | `composite.blend` | Image, Image, Mask | Image |
+| `composite.opacity` | Image, Scalar | Image |
+| `composite.blend_mode` | Image, Image, Scalar | Image |
 | `output.display` | Image | Output |
 
-All current registry entries are version 1. Their versions are independent:
-upgrading one row to version 2 does not change or invalidate any other row.
+All current registry entries are version 1 except `output.display`, whose
+version 2 adds output gamut/dither policy and built-in profile metadata. Their
+versions are independent: upgrading one row does not change or invalidate any
+other row. A document using the previous `output.display` version is rejected
+rather than migrated implicitly.
 
 Source nodes persist a content and decoder identity, never a path or process
 identity:
@@ -364,6 +379,17 @@ Loading requires an explicitly supplied `Photo` whose complete source identity
 matches. A missing hash, duplicate matching identity, or incompatible
 decoder/profile identity is an error. The loader never guesses based on paths,
 file names, or Image IDs.
+
+LUT resources follow the same rule. Their `resource.lut` node stores a
+`sha256:` content ID plus format version `1`, declared color space, dimension,
+size, and domain. `Graph.from_json`/`load` require exactly one matching `Lut`
+binding; the table payload is never embedded in graph JSON. `color.lut_1d` and
+`color.lut_3d` reference the content ID and require an image branch already in
+that declared color space. Explicit `color.convert` nodes perform primaries and
+transfer conversion, including encoded sRGB and Display P3. Color-conversion,
+compositing, opacity, and output nodes serialize built-in profile name/version
+metadata so a profile implementation change participates in node and cache
+hashes.
 
 Unknown schemas, schema versions, node types, node versions, fields, parameter
 fields, or port kinds fail explicitly. The Python binding raises `GraphError`,

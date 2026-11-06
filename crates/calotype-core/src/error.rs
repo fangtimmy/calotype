@@ -16,6 +16,8 @@ pub enum Error {
     UnsupportedFormat(String),
     #[error("unsupported input color profile: {0}")]
     UnsupportedProfile(String),
+    #[error("LUT error: {0}")]
+    Lut(String),
     #[error("unsupported GPU capability: {0}")]
     Capability(String),
     #[error("image is too large for the current GPU: {0}")]
@@ -55,6 +57,10 @@ impl Error {
 
     pub(crate) fn unsupported_profile(message: impl fmt::Display) -> Self {
         Self::UnsupportedProfile(message.to_string())
+    }
+
+    pub(crate) fn lut(message: impl fmt::Display) -> Self {
+        Self::Lut(message.to_string())
     }
 
     pub(crate) fn capability(message: impl fmt::Display) -> Self {

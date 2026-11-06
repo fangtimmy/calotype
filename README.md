@@ -9,10 +9,14 @@ plus scene-linear black/white point, log-luminance tone curve, and OKLCh
 selective-color plus three-way color-grade nodes currently available. Typed
 luminance, geometric, OKLCh color-range, and freehand brush masks, mask inversion
 and combination, typed mask blur, and masked blending support local adjustments.
+Registered 1D/3D `.cube` LUTs, explicit color-space conversions, straight-alpha
+opacity and blend-mode compositing, gamut compression, and deterministic output
+dither extend the same free-form DAG.
 Graphs serialize as deterministic, versioned JSON and rebind RAW or encoded
-sources by content hash when loaded. Any Image or Output node can be inspected directly
-with bounded GPU histograms, waveform and vectorscope reductions, clipping and
-percentiles, normalized patch statistics, and typed mask coverage summaries.
+sources and LUT resources by content identity when loaded. Any Image or Output
+node can be inspected directly with bounded GPU histograms, waveform and
+vectorscope reductions, clipping and percentiles, normalized patch statistics,
+and typed mask coverage summaries.
 
 calotype is a local, deterministic, non-destructive image color-grading engine
 designed to be driven by AI-written Python programs.
@@ -82,6 +86,35 @@ with ct.Engine() as engine:
     print(after.patches[0].rgb_mean)
 ```
 
+Creative LUTs are ordinary content-addressed graph resources. A LUT declares
+the color space of its samples; add an explicit conversion when it does not
+match the current image branch:
+
+```python
+look = ct.Lut.from_cube("Kodak-2383.cube", color_space="srgb")
+sRGB = graph.convert_color_space(localized, "srgb")
+graded = graph.lut3d(sRGB, look)
+working = graph.convert_color_space(graded, "rec2020-linear")
+output = graph.output(
+    working,
+    color_space="display-p3",
+    gamut_mapping="compress",
+    dither="ordered-8x8",
+)
+
+restored = ct.Graph.load(
+    "grade.calotype.json",
+    sources=[photo],
+    luts=[look],
+)
+```
+
+The initial LUT interchange format is Adobe/Resolve `.cube` with one
+`LUT_1D_SIZE` or `LUT_3D_SIZE` table and optional `DOMAIN_MIN`, `DOMAIN_MAX`,
+and `TITLE` lines. LUT payloads are not duplicated into graph JSON; the document
+stores a content identity and metadata, and loading requires the matching LUT
+binding.
+
 The SDK remains an early API. The rest of the documentation describes the target
 contract, including features that are not implemented yet.
 
@@ -113,6 +146,9 @@ modified. Lavapipe is a correctness profile only.
   batch-process images by writing normal Python programs.
 - **A composable image graph.** Operations are nodes in a typed directed acyclic
   graph. The engine does not impose a fixed sequence of grading stages.
+- **Explicit lookup transforms.** LUT and profile versions are part of
+  serialization and cache identity; grading nodes never silently apply a hidden
+  camera or creative look.
 - **Correct color by default.** Work proceeds in unclamped linear color, with
   explicit input, working-space, and output transforms.
 - **GPU first.** Rendering, masks, curves, and compositing run on the GPU through

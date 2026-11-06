@@ -6,11 +6,13 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::graph::{
-    BlackWhitePointSettings, BrushMaskSettings, BrushStroke, ColorRangeMaskSettings, ColorSpace,
-    ColorWheelSettings, Graph, LinearGradientMaskSettings, LuminanceRangeMaskSettings,
-    MaskBlurSettings, MaskCombineOp, MaskId, Node, NodeId, RadialMaskSettings,
+    BUILTIN_COLOR_PROFILE, BUILTIN_COLOR_PROFILE_VERSION, BlackWhitePointSettings, BlendMode,
+    BrushMaskSettings, BrushStroke, ColorRangeMaskSettings, ColorSpace, ColorWheelSettings,
+    DitherMode, GamutMapping, Graph, LinearGradientMaskSettings, LuminanceRangeMaskSettings,
+    MaskBlurSettings, MaskCombineOp, MaskId, Node, NodeId, OutputSettings, RadialMaskSettings,
     SelectiveColorSettings, ThreeWayGradeSettings,
 };
+use crate::lut::{CUBE_FORMAT_VERSION, Lut};
 use crate::raw::{SourceIdentity, SourceProfile};
 use crate::source::Image;
 use crate::{Error, Photo, Result};
@@ -23,6 +25,8 @@ const SCHEMA_VERSION: u32 = 1;
 enum PortKind {
     Image,
     Mask,
+    Lut,
+    Scalar,
     Output,
 }
 
@@ -31,6 +35,8 @@ impl PortKind {
         match self {
             Self::Image => "image",
             Self::Mask => "mask",
+            Self::Lut => "lut",
+            Self::Scalar => "scalar",
             Self::Output => "output",
         }
     }
@@ -145,10 +151,46 @@ const BLEND_INPUTS: &[InputSpec] = &[
         kind: PortKind::Mask,
     },
 ];
+const LUT_IMAGE_INPUTS: &[InputSpec] = &[
+    InputSpec {
+        name: "image",
+        kind: PortKind::Image,
+    },
+    InputSpec {
+        name: "lut",
+        kind: PortKind::Lut,
+    },
+];
+const IMAGE_SCALAR_INPUTS: &[InputSpec] = &[
+    InputSpec {
+        name: "image",
+        kind: PortKind::Image,
+    },
+    InputSpec {
+        name: "opacity",
+        kind: PortKind::Scalar,
+    },
+];
+const COMPOSITE_INPUTS: &[InputSpec] = &[
+    InputSpec {
+        name: "base",
+        kind: PortKind::Image,
+    },
+    InputSpec {
+        name: "top",
+        kind: PortKind::Image,
+    },
+    InputSpec {
+        name: "opacity",
+        kind: PortKind::Scalar,
+    },
+];
 
 fn node_spec(node_type: &str) -> Result<NodeSpec> {
     let (inputs, output, version) = match node_type {
         "source.synthetic" | "source.photo" => (NO_INPUTS, PortKind::Image, 1),
+        "resource.lut" => (NO_INPUTS, PortKind::Lut, 1),
+        "value.scalar" => (NO_INPUTS, PortKind::Scalar, 1),
         "tone.exposure"
         | "color.white_balance"
         | "color.saturation"
@@ -157,6 +199,10 @@ fn node_spec(node_type: &str) -> Result<NodeSpec> {
         | "tone.black_white_point"
         | "color.three_way_grade"
         | "color.selective" => (IMAGE_INPUT, PortKind::Image, 1),
+        "color.convert" => (IMAGE_INPUT, PortKind::Image, 1),
+        "color.lut_1d" | "color.lut_3d" => (LUT_IMAGE_INPUTS, PortKind::Image, 1),
+        "composite.opacity" => (IMAGE_SCALAR_INPUTS, PortKind::Image, 1),
+        "composite.blend_mode" => (COMPOSITE_INPUTS, PortKind::Image, 1),
         "mask.luminance_range"
         | "mask.linear_gradient"
         | "mask.radial"
@@ -165,7 +211,7 @@ fn node_spec(node_type: &str) -> Result<NodeSpec> {
         "mask.blur" | "mask.invert" => (MASK_INPUT, PortKind::Mask, 1),
         "mask.combine" => (MASK_COMBINE_INPUTS, PortKind::Mask, 1),
         "composite.blend" => (BLEND_INPUTS, PortKind::Image, 1),
-        "output.display" => (IMAGE_INPUT, PortKind::Output, 1),
+        "output.display" => (IMAGE_INPUT, PortKind::Output, 2),
         _ => {
             return Err(Error::graph(format!(
                 "unsupported graph node type {node_type:?}"
@@ -202,6 +248,82 @@ struct SourceProfileDocument {
     kind: String,
     camera_make: String,
     camera_model: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LutResourceParams {
+    id: String,
+    format_version: u32,
+    color_space: String,
+    dimension: String,
+    size: u32,
+    domain_min: [f32; 3],
+    domain_max: [f32; 3],
+}
+
+impl From<&Lut> for LutResourceParams {
+    fn from(lut: &Lut) -> Self {
+        let descriptor = lut.descriptor();
+        Self {
+            id: descriptor.id,
+            format_version: descriptor.format_version,
+            color_space: descriptor.color_space.name().to_string(),
+            dimension: descriptor.dimension.name().to_string(),
+            size: descriptor.size,
+            domain_min: descriptor.domain_min,
+            domain_max: descriptor.domain_max,
+        }
+    }
+}
+
+impl LutResourceParams {
+    fn matches(&self, lut: &Lut) -> bool {
+        let descriptor = lut.descriptor();
+        self.id == descriptor.id
+            && self.format_version == descriptor.format_version
+            && self.color_space == descriptor.color_space.name()
+            && self.dimension == descriptor.dimension.name()
+            && self.size == descriptor.size
+            && self.domain_min == descriptor.domain_min
+            && self.domain_max == descriptor.domain_max
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LutParams {
+    id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScalarParams {
+    value: f32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ColorConvertParams {
+    source: String,
+    destination: String,
+    profile: String,
+    profile_version: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpacityParams {
+    profile: String,
+    profile_version: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompositeParams {
+    mode: String,
+    profile: String,
+    profile_version: u32,
 }
 
 impl From<&SourceIdentity> for SourceParams {
@@ -410,6 +532,10 @@ struct EmptyParams {}
 #[serde(deny_unknown_fields)]
 struct OutputParams {
     color_space: String,
+    gamut_mapping: String,
+    dither: String,
+    profile: String,
+    profile_version: u32,
 }
 
 pub(crate) fn to_bytes(graph: &Graph) -> Result<Vec<u8>> {
@@ -452,7 +578,7 @@ fn to_document(graph: &Graph) -> Result<GraphDocument> {
             if matches!(node, Node::Output { .. }) && !names_by_node.contains_key(&id) {
                 return Err(Error::graph(format!("output node {id} has no name")));
             }
-            encode_node(node, id)
+            encode_node(graph, node, id)
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -474,7 +600,7 @@ fn to_document(graph: &Graph) -> Result<GraphDocument> {
     })
 }
 
-fn encode_node(node: &Node, id: NodeId) -> Result<NodeDocument> {
+fn encode_node(graph: &Graph, node: &Node, id: NodeId) -> Result<NodeDocument> {
     let node_id = format!("n{id}");
     let (node_type, inputs, output, params) = match node {
         Node::Synthetic { width, height } => (
@@ -491,6 +617,18 @@ fn encode_node(node: &Node, id: NodeId) -> Result<NodeDocument> {
             Vec::new(),
             PortKind::Image,
             to_params(SourceParams::from(source))?,
+        ),
+        Node::LutResource { lut } => (
+            "resource.lut",
+            Vec::new(),
+            PortKind::Lut,
+            to_params(LutResourceParams::from(lut.as_ref()))?,
+        ),
+        Node::Scalar { value } => (
+            "value.scalar",
+            Vec::new(),
+            PortKind::Scalar,
+            to_params(ScalarParams { value: *value })?,
         ),
         Node::Exposure { input, ev } => (
             "tone.exposure",
@@ -575,6 +713,74 @@ fn encode_node(node: &Node, id: NodeId) -> Result<NodeDocument> {
                 hue_shift: settings.hue_shift,
                 saturation_shift: settings.saturation_shift,
                 lightness_shift: settings.lightness_shift,
+            })?,
+        ),
+        Node::Lut1d { input, lut } => (
+            "color.lut_1d",
+            vec![
+                input_document("image", PortKind::Image, *input),
+                input_document("lut", PortKind::Lut, *lut),
+            ],
+            PortKind::Image,
+            to_params(LutParams {
+                id: lut_resource(graph, *lut)?.id().to_string(),
+            })?,
+        ),
+        Node::Lut3d { input, lut } => (
+            "color.lut_3d",
+            vec![
+                input_document("image", PortKind::Image, *input),
+                input_document("lut", PortKind::Lut, *lut),
+            ],
+            PortKind::Image,
+            to_params(LutParams {
+                id: lut_resource(graph, *lut)?.id().to_string(),
+            })?,
+        ),
+        Node::ColorConvert {
+            input,
+            source,
+            destination,
+        } => (
+            "color.convert",
+            vec![input_document("image", PortKind::Image, *input)],
+            PortKind::Image,
+            to_params(ColorConvertParams {
+                source: source.name().to_string(),
+                destination: destination.name().to_string(),
+                profile: BUILTIN_COLOR_PROFILE.to_string(),
+                profile_version: BUILTIN_COLOR_PROFILE_VERSION,
+            })?,
+        ),
+        Node::Opacity { input, opacity } => (
+            "composite.opacity",
+            vec![
+                input_document("image", PortKind::Image, *input),
+                input_document("opacity", PortKind::Scalar, *opacity),
+            ],
+            PortKind::Image,
+            to_params(OpacityParams {
+                profile: BUILTIN_COLOR_PROFILE.to_string(),
+                profile_version: BUILTIN_COLOR_PROFILE_VERSION,
+            })?,
+        ),
+        Node::Composite {
+            base,
+            top,
+            mode,
+            opacity,
+        } => (
+            "composite.blend_mode",
+            vec![
+                input_document("base", PortKind::Image, *base),
+                input_document("top", PortKind::Image, *top),
+                input_document("opacity", PortKind::Scalar, *opacity),
+            ],
+            PortKind::Image,
+            to_params(CompositeParams {
+                mode: mode.name().to_string(),
+                profile: BUILTIN_COLOR_PROFILE.to_string(),
+                profile_version: BUILTIN_COLOR_PROFILE_VERSION,
             })?,
         ),
         Node::LuminanceRangeMask { input, settings } => (
@@ -673,12 +879,16 @@ fn encode_node(node: &Node, id: NodeId) -> Result<NodeDocument> {
                 operation: mask_combine_name(*operation).to_string(),
             })?,
         ),
-        Node::Output { input, color_space } => (
+        Node::Output { input, settings } => (
             "output.display",
             vec![input_document("image", PortKind::Image, *input)],
             PortKind::Output,
             to_params(OutputParams {
-                color_space: color_space.name().to_string(),
+                color_space: settings.color_space.name().to_string(),
+                gamut_mapping: settings.gamut_mapping.name().to_string(),
+                dither: settings.dither.name().to_string(),
+                profile: BUILTIN_COLOR_PROFILE.to_string(),
+                profile_version: BUILTIN_COLOR_PROFILE_VERSION,
             })?,
         ),
     };
@@ -706,12 +916,21 @@ fn input_document(name: &str, kind: PortKind, node: NodeId) -> InputDocument {
     }
 }
 
+fn lut_resource(graph: &Graph, node: NodeId) -> Result<&Lut> {
+    match graph.node(node)? {
+        Node::LutResource { lut } => Ok(lut.as_ref()),
+        _ => Err(Error::graph(format!(
+            "node {node} is not a registered LUT resource"
+        ))),
+    }
+}
+
 fn to_params(value: impl Serialize) -> Result<Value> {
     serde_json::to_value(value)
         .map_err(|error| Error::graph(format!("failed to serialize node parameters: {error}")))
 }
 
-pub(crate) fn from_bytes(json: &[u8], sources: &[Photo]) -> Result<Graph> {
+pub(crate) fn from_bytes(json: &[u8], sources: &[Photo], luts: &[Lut]) -> Result<Graph> {
     let document: GraphDocument = serde_json::from_slice(json)
         .map_err(|error| Error::graph(format!("invalid graph JSON: {error}")))?;
     if document.schema != SCHEMA {
@@ -787,6 +1006,35 @@ pub(crate) fn from_bytes(json: &[u8], sources: &[Photo]) -> Result<Graph> {
                     source: source_identity,
                 });
             }
+            "resource.lut" => {
+                let params: LutResourceParams = parse_params(&node.params, &node.id)?;
+                if graph.lut_nodes.contains_key(&params.id) {
+                    return Err(Error::graph(format!(
+                        "node {} duplicates LUT resource {}",
+                        node.id, params.id
+                    )));
+                }
+                let lut = bind_lut(&params, luts)?;
+                let id = graph.nodes.len() as NodeId;
+                if params.matches(&lut) {
+                    graph.nodes.push(Node::LutResource {
+                        lut: Arc::new(lut.clone()),
+                    });
+                    graph.lut_nodes.insert(lut.id().to_string(), id);
+                }
+            }
+            "value.scalar" => {
+                let params: ScalarParams = parse_params(&node.params, &node.id)?;
+                if !params.value.is_finite() {
+                    return Err(Error::graph(format!(
+                        "node {} scalar value must be finite",
+                        node.id
+                    )));
+                }
+                graph.nodes.push(Node::Scalar {
+                    value: params.value,
+                });
+            }
             "tone.exposure" => {
                 let params: ExposureParams = parse_params(&node.params, &node.id)?;
                 graph.exposure(input_id(node, "image")?, params.ev)?;
@@ -851,6 +1099,78 @@ pub(crate) fn from_bytes(json: &[u8], sources: &[Photo]) -> Result<Graph> {
                         saturation_shift: params.saturation_shift,
                         lightness_shift: params.lightness_shift,
                     },
+                )?;
+            }
+            "color.lut_1d" => {
+                let params: LutParams = parse_params(&node.params, &node.id)?;
+                let lut = graph.lut_nodes.get(&params.id).copied().ok_or_else(|| {
+                    Error::graph(format!(
+                        "node {} references missing LUT resource {}",
+                        node.id, params.id
+                    ))
+                })?;
+                graph.lut1d_with_resource(input_id(node, "image")?, lut)?;
+            }
+            "color.lut_3d" => {
+                let params: LutParams = parse_params(&node.params, &node.id)?;
+                let lut = graph.lut_nodes.get(&params.id).copied().ok_or_else(|| {
+                    Error::graph(format!(
+                        "node {} references missing LUT resource {}",
+                        node.id, params.id
+                    ))
+                })?;
+                graph.lut3d_with_resource(input_id(node, "image")?, lut)?;
+            }
+            "color.convert" => {
+                let params: ColorConvertParams = parse_params(&node.params, &node.id)?;
+                if params.profile != BUILTIN_COLOR_PROFILE
+                    || params.profile_version != BUILTIN_COLOR_PROFILE_VERSION
+                {
+                    return Err(Error::graph(format!(
+                        "node {} uses unsupported color profile {}/{}",
+                        node.id, params.profile, params.profile_version
+                    )));
+                }
+                let source = ColorSpace::parse(&params.source)?;
+                let destination = ColorSpace::parse(&params.destination)?;
+                let input = input_id(node, "image")?;
+                if graph.image_color_space(input)? != source {
+                    return Err(Error::graph(format!(
+                        "node {} declares source {:?} but its input is {:?}",
+                        node.id,
+                        source.name(),
+                        graph.image_color_space(input)?.name()
+                    )));
+                }
+                graph.convert_color_space(input, destination)?;
+            }
+            "composite.opacity" => {
+                let params: OpacityParams = parse_params(&node.params, &node.id)?;
+                if params.profile != BUILTIN_COLOR_PROFILE
+                    || params.profile_version != BUILTIN_COLOR_PROFILE_VERSION
+                {
+                    return Err(Error::graph(format!(
+                        "node {} uses unsupported color profile {}/{}",
+                        node.id, params.profile, params.profile_version
+                    )));
+                }
+                graph.opacity_with_scalar(input_id(node, "image")?, input_id(node, "opacity")?)?;
+            }
+            "composite.blend_mode" => {
+                let params: CompositeParams = parse_params(&node.params, &node.id)?;
+                if params.profile != BUILTIN_COLOR_PROFILE
+                    || params.profile_version != BUILTIN_COLOR_PROFILE_VERSION
+                {
+                    return Err(Error::graph(format!(
+                        "node {} uses unsupported color profile {}/{}",
+                        node.id, params.profile, params.profile_version
+                    )));
+                }
+                graph.composite_with_scalar(
+                    input_id(node, "base")?,
+                    input_id(node, "top")?,
+                    BlendMode::parse(&params.mode)?,
+                    input_id(node, "opacity")?,
                 )?;
             }
             "mask.luminance_range" => {
@@ -951,9 +1271,21 @@ pub(crate) fn from_bytes(json: &[u8], sources: &[Photo]) -> Result<Graph> {
                 let name = names_by_node.get(&index).ok_or_else(|| {
                     Error::graph(format!("output node {} has no output name", node.id))
                 })?;
-                graph.output_named(
+                if params.profile != BUILTIN_COLOR_PROFILE
+                    || params.profile_version != BUILTIN_COLOR_PROFILE_VERSION
+                {
+                    return Err(Error::graph(format!(
+                        "node {} uses unsupported color profile {}/{}",
+                        node.id, params.profile, params.profile_version
+                    )));
+                }
+                graph.output_named_with_settings(
                     input_id(node, "image")?,
-                    ColorSpace::parse(&params.color_space)?,
+                    OutputSettings {
+                        color_space: ColorSpace::parse_output(&params.color_space)?,
+                        gamut_mapping: GamutMapping::parse(&params.gamut_mapping)?,
+                        dither: DitherMode::parse(&params.dither)?,
+                    },
                     name,
                 )?;
             }
@@ -1088,6 +1420,37 @@ fn bind_source(source: &SourceIdentity, photos: &[Photo]) -> Result<Arc<Image>> 
     }
 }
 
+fn bind_lut(params: &LutResourceParams, luts: &[Lut]) -> Result<Lut> {
+    if !is_sha256_identifier(&params.id) {
+        return Err(Error::graph(format!(
+            "LUT resource id {:?} is not a lowercase sha256 identifier",
+            params.id
+        )));
+    }
+    if params.format_version != CUBE_FORMAT_VERSION {
+        return Err(Error::graph(format!(
+            "LUT resource {} uses unsupported format version {}; expected {}",
+            params.id, params.format_version, CUBE_FORMAT_VERSION
+        )));
+    }
+    let matching: Vec<_> = luts.iter().filter(|lut| lut.id() == params.id).collect();
+    match matching.as_slice() {
+        [lut] if params.matches(lut) => Ok((*lut).clone()),
+        [] => Err(Error::graph(format!(
+            "missing LUT binding for {}",
+            params.id
+        ))),
+        [_] => Err(Error::graph(format!(
+            "LUT binding for {} has metadata incompatible with the graph document",
+            params.id
+        ))),
+        _ => Err(Error::graph(format!(
+            "ambiguous LUT binding for {}",
+            params.id
+        ))),
+    }
+}
+
 fn node_hash_inner(
     graph: &Graph,
     id: NodeId,
@@ -1096,7 +1459,7 @@ fn node_hash_inner(
     if let Some(hash) = memo.get(&id) {
         return Ok(hash.clone());
     }
-    let document = encode_node(graph.node(id)?, id)?;
+    let document = encode_node(graph, graph.node(id)?, id)?;
     let inputs = document
         .inputs
         .iter()
@@ -1356,6 +1719,32 @@ mod tests {
         graph
     }
 
+    fn b08_graph(one_d: &Lut, three_d: &Lut) -> (Graph, NodeId, NodeId) {
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(32, 24).unwrap();
+        let base = graph.lut3d(source, three_d).unwrap();
+        let encoded = graph.convert_color_space(base, ColorSpace::Srgb).unwrap();
+        let mapped = graph.lut1d(encoded, one_d).unwrap();
+        let working = graph
+            .convert_color_space(mapped, ColorSpace::Rec2020Linear)
+            .unwrap();
+        let top = graph.opacity(working, 0.6).unwrap();
+        let composed = graph
+            .composite(source, top, BlendMode::Multiply, 0.8)
+            .unwrap();
+        let output = graph
+            .output_with_settings(
+                composed,
+                OutputSettings {
+                    color_space: ColorSpace::DisplayP3,
+                    gamut_mapping: GamutMapping::Compress,
+                    dither: DitherMode::Ordered8x8,
+                },
+            )
+            .unwrap();
+        (graph, mapped, output)
+    }
+
     #[test]
     fn every_node_round_trips_with_byte_stable_json() {
         let photo = test_photo();
@@ -1364,7 +1753,7 @@ mod tests {
         let second = graph.canonical_bytes().unwrap();
         assert_eq!(first, second);
 
-        let loaded = Graph::from_json(&first, std::slice::from_ref(&photo)).unwrap();
+        let loaded = Graph::from_json(&first, std::slice::from_ref(&photo), &[]).unwrap();
         assert_eq!(loaded.canonical_bytes().unwrap(), first);
         assert_eq!(loaded.output_names(), vec!["linear-proof", "main"]);
         assert!(loaded.output_handle("main").is_ok());
@@ -1377,7 +1766,8 @@ mod tests {
             .output_named(appended_image, ColorSpace::Srgb, "appended")
             .unwrap();
         let appended_bytes = appended.canonical_bytes().unwrap();
-        let reloaded = Graph::from_json(&appended_bytes, std::slice::from_ref(&photo)).unwrap();
+        let reloaded =
+            Graph::from_json(&appended_bytes, std::slice::from_ref(&photo), &[]).unwrap();
         assert_eq!(reloaded.canonical_bytes().unwrap(), appended_bytes);
         assert!(reloaded.output_handle("appended").is_ok());
 
@@ -1411,11 +1801,11 @@ mod tests {
         let bytes = graph.canonical_bytes().unwrap();
 
         assert!(matches!(
-            Graph::from_json(&bytes, &[]),
+            Graph::from_json(&bytes, &[], &[]),
             Err(Error::Graph(message)) if message.contains("missing source binding")
         ));
         assert!(matches!(
-            Graph::from_json(&bytes, &[photo.clone(), photo.clone()]),
+            Graph::from_json(&bytes, &[photo.clone(), photo.clone()], &[]),
             Err(Error::Graph(message)) if message.contains("ambiguous source binding")
         ));
 
@@ -1424,7 +1814,7 @@ mod tests {
             "\"decoder_version\":\"0.7.0\"",
         );
         assert!(matches!(
-            Graph::from_json(incompatible.as_bytes(), std::slice::from_ref(&photo)),
+            Graph::from_json(incompatible.as_bytes(), std::slice::from_ref(&photo), &[]),
             Err(Error::Graph(message)) if message.contains("incompatible")
         ));
 
@@ -1432,7 +1822,11 @@ mod tests {
             .unwrap()
             .replace("\"format\":\"TEST\"", "\"format\":\"DNG\"");
         assert!(matches!(
-            Graph::from_json(incompatible_format.as_bytes(), std::slice::from_ref(&photo)),
+            Graph::from_json(
+                incompatible_format.as_bytes(),
+                std::slice::from_ref(&photo),
+                &[],
+            ),
             Err(Error::Graph(message)) if message.contains("incompatible")
         ));
 
@@ -1441,11 +1835,15 @@ mod tests {
             "\"camera_model\":\"different fixture\"",
         );
         assert!(matches!(
-            Graph::from_json(incompatible_profile.as_bytes(), std::slice::from_ref(&photo)),
+            Graph::from_json(
+                incompatible_profile.as_bytes(),
+                std::slice::from_ref(&photo),
+                &[],
+            ),
             Err(Error::Graph(message)) if message.contains("incompatible")
         ));
 
-        assert!(Graph::from_json(b"{}", &[]).is_err());
+        assert!(Graph::from_json(b"{}", &[], &[]).is_err());
     }
 
     #[test]
@@ -1457,7 +1855,7 @@ mod tests {
         let mutate = |edit: &dyn Fn(&mut Value)| {
             let mut value: Value = serde_json::from_slice(&original).unwrap();
             edit(&mut value);
-            Graph::from_json(&serde_json::to_vec(&value).unwrap(), &[])
+            Graph::from_json(&serde_json::to_vec(&value).unwrap(), &[], &[])
         };
 
         assert!(matches!(
@@ -1481,7 +1879,7 @@ mod tests {
             Err(Error::Graph(message)) if message.contains("unsupported version")
         ));
         assert!(matches!(
-            mutate(&|value| value["nodes"][1]["inputs"][0]["kind"] = Value::String("lut".to_string())),
+            mutate(&|value| value["nodes"][1]["inputs"][0]["kind"] = Value::String("audio".to_string())),
             Err(Error::Graph(message)) if message.contains("unknown variant")
         ));
         assert!(matches!(
@@ -1519,7 +1917,7 @@ mod tests {
                 "outputs": []
             })
         );
-        assert!(Graph::from_json(oversized_curve.as_bytes(), &[]).is_err());
+        assert!(Graph::from_json(oversized_curve.as_bytes(), &[], &[]).is_err());
     }
 
     #[test]
@@ -1627,6 +2025,106 @@ mod tests {
                 kind: PortKind::Image,
             }],
             params: serde_json::json!({"ev": 0.5}),
+        };
+
+        assert_ne!(
+            hash_node_document(&document(1)).unwrap(),
+            hash_node_document(&document(2)).unwrap()
+        );
+    }
+
+    #[test]
+    fn b08_resources_profiles_and_output_policy_round_trip_and_hash() {
+        let one_d = Lut::identity_1d(7, ColorSpace::Srgb).unwrap();
+        let three_d = Lut::identity_3d(5, ColorSpace::Rec2020Linear).unwrap();
+        let (graph, mapped, output) = b08_graph(&one_d, &three_d);
+        let bytes = graph.canonical_bytes().unwrap();
+        let document: Value = serde_json::from_slice(&bytes).unwrap();
+        let serialized = String::from_utf8(bytes.clone()).unwrap();
+        assert!(serialized.contains(&format!("\"id\":\"{}\"", one_d.id())));
+        assert!(serialized.contains("\"format_version\":1"));
+        assert!(serialized.contains("\"profile\":\"calotype-builtin-matrix-shaper\""));
+        assert!(serialized.contains("\"profile_version\":1"));
+        assert!(serialized.contains("\"gamut_mapping\":\"compress\""));
+        assert!(serialized.contains("\"dither\":\"ordered-8x8\""));
+        assert!(
+            document["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|node| node["type"] == "resource.lut")
+        );
+        assert!(
+            document["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|node| node["type"] == "output.display" && node["version"] == 2)
+        );
+
+        let loaded = Graph::from_json(&bytes, &[], &[one_d.clone(), three_d.clone()]).unwrap();
+        assert_eq!(loaded.canonical_bytes().unwrap(), bytes);
+        assert!(matches!(
+            Graph::from_json(&bytes, &[], &[]),
+            Err(Error::Graph(message)) if message.contains("missing LUT binding")
+        ));
+
+        let alternate = Lut::identity_1d(9, ColorSpace::Srgb).unwrap();
+        assert_ne!(one_d.id(), alternate.id());
+        let (alternate_graph, alternate_mapped, _) = b08_graph(&alternate, &three_d);
+        assert_ne!(
+            graph.node_hash(mapped).unwrap(),
+            alternate_graph.node_hash(alternate_mapped).unwrap()
+        );
+
+        let mut output_policy_graph = graph.clone();
+        let Node::Output {
+            input: composed, ..
+        } = graph.node(output).unwrap()
+        else {
+            panic!("expected output node");
+        };
+        let policy_output = output_policy_graph
+            .output_named_with_settings(
+                *composed,
+                OutputSettings {
+                    color_space: ColorSpace::Srgb,
+                    gamut_mapping: GamutMapping::Clip,
+                    dither: DitherMode::None,
+                },
+                "alternate-policy",
+            )
+            .unwrap();
+        assert_ne!(
+            graph.node_hash(output).unwrap(),
+            output_policy_graph.node_hash(policy_output).unwrap()
+        );
+    }
+
+    #[test]
+    fn profile_version_is_part_of_node_hash_material() {
+        let document = |version| NodeHashDocument {
+            schema: SCHEMA,
+            schema_version: SCHEMA_VERSION,
+            node_type: "output.display".to_string(),
+            version: 2,
+            inputs: vec![NodeHashInput {
+                name: "image".to_string(),
+                kind: PortKind::Image,
+                hash: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    .to_string(),
+            }],
+            outputs: vec![PortDocument {
+                name: "output".to_string(),
+                kind: PortKind::Output,
+            }],
+            params: serde_json::json!({
+                "color_space": "srgb",
+                "gamut_mapping": "clip",
+                "dither": "none",
+                "profile": BUILTIN_COLOR_PROFILE,
+                "profile_version": version
+            }),
         };
 
         assert_ne!(

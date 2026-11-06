@@ -64,7 +64,12 @@ with ct.Engine() as engine:
         feather_ev=0.4,
     )
     localized = graph.blend(curve, darker_highlights, highlights)
-    output = graph.output(localized, color_space="display-p3")
+    output = graph.output(
+        localized,
+        color_space="display-p3",
+        gamut_mapping="compress",
+        dither="ordered-8x8",
+    )
 
     result = engine.render(output, long_edge=2400)
     result.save("preview.jpg")
@@ -206,10 +211,40 @@ Implemented numerical nodes currently include:
 | `graph.invert_mask(mask)` | One mask | Scalar coverage inversion |
 | `graph.combine_masks(left, right, operation=...)` | Matching masks; `add`, `multiply`, or `subtract` | Clamped coverage composition |
 | `graph.blend(base, adjusted, mask)` | Two matching image branches and one matching mask | Normal blend from base to adjusted |
-| `graph.output(image, color_space=..., name=...)` | `srgb`, `display-p3`, optional unique name | Display encoding, ICC metadata, and a named graph endpoint |
+| `graph.lut1d(image, lut)` | Matching image color space and 1D `Lut` | GPU linear-interpolated per-channel curve |
+| `graph.lut3d(image, lut)` | Matching image color space and 3D `Lut` | GPU trilinearly interpolated color transform |
+| `graph.convert_color_space(image, color_space)` | Explicit destination space | Matrix and transfer-function conversion, including encoded sRGB/P3 |
+| `graph.opacity(image, opacity)` | Finite `0..1` | Multiplies straight alpha without changing RGB |
+| `graph.composite(base, top, mode=..., opacity=...)` | Matching branches; eight documented modes | Straight-alpha source-over compositing |
+| `graph.output(image, color_space=..., gamut_mapping=..., dither=..., name=...)` | `srgb` or `display-p3`; `clip` or `compress`; `none` or `ordered-8x8`; optional unique name | Display encoding, gamut policy, dither, ICC metadata, and named endpoint |
 
 The SDK should offer concise helpers for common sequences, but helpers must be
 ordinary graph builders. There must be no hidden undeletable nodes.
+
+### 5.1 LUT resources
+
+```python
+look = ct.Lut.from_cube("look.cube", color_space="srgb")
+identity = ct.Lut.identity_3d(33, color_space="rec2020-linear")
+
+print(look.id)              # sha256:...
+print(look.format_version)  # 1
+print(look.dimension, look.size)
+```
+
+`Lut.from_cube` accepts the documented `.cube` subset: one `LUT_1D_SIZE` or
+`LUT_3D_SIZE`, optional `DOMAIN_MIN`/`DOMAIN_MAX` triplets, optional `TITLE`,
+and exactly the declared number of RGB rows. Files are limited to 32 MiB, 1D
+tables to 2-65,536 entries, and 3D tables to 2-64 entries per axis. Three-
+dimensional rows use the `.cube` convention with red varying fastest.
+Non-finite values, malformed domains, missing or extra rows, and invalid UTF-8
+raise `LutError`.
+
+`Lut.id` is content-addressed over format version, declared color space, domain,
+dimensions, and table values; it contains no path. LUT data is uploaded once per
+engine identity and sampled from a read-only GPU storage buffer. The image
+branch must already be in the LUT's declared color space, so use
+`convert_color_space` instead of relying on a hidden conversion.
 
 Named outputs are handles into the same graph:
 
@@ -225,6 +260,22 @@ If `name` is omitted, the first available name is chosen from `main`,
 `output-2`, `output-3`, and so on. Existing unnamed `graph.output(...)` calls
 therefore continue to work. Names are unique within a graph and are preserved
 by serialization.
+
+### 5.2 Alpha and compositing
+
+Image samples are straight-alpha RGBA. LUT, color-conversion, grading, and
+opacity nodes preserve that convention. `opacity` changes only alpha.
+`composite` computes a blend color from straight RGB, applies top opacity to the
+source alpha, and then performs source-over compositing:
+
+```text
+source_alpha = top.alpha * opacity
+output_alpha = source_alpha + base.alpha * (1 - source_alpha)
+```
+
+When `base.alpha == 1`, this reduces to
+`mix(base.rgb, blended.rgb, source_alpha)`. All blend modes are per-pixel and
+deterministic, so full-frame and tiled evaluation are identical.
 
 ## 6. Masks and branching
 
@@ -356,6 +407,14 @@ dimensions. Synthetic sources are generated directly at execution size. The
 final output pass applies only the color transform and encoding; it does not
 shrink a full-resolution graph result.
 
+Output `gamut_mapping="clip"` is the default and preserves direct channel
+clipping. `gamut_mapping="compress"` clamps negative target RGB to zero and, if
+the peak channel exceeds one, scales all nonnegative channels together into the
+target gamut. `dither="ordered-8x8"` adds a deterministic ordered offset at the
+8-bit quantization stage; the default is `none`. The dither pattern uses global
+execution coordinates, so tiled and full-frame renders match exactly. Alpha is
+not dithered. PNG preserves it; JPEG export drops it.
+
 Normalized mask coordinates, EXIF-upright geometry, shorter-edge-relative radii,
 blur sigma, and feather widths use the execution dimensions, so their placement
 stays aligned between preview and full-resolution rendering. Render options do
@@ -473,7 +532,7 @@ The target determines the declared space:
 
 | Target | Result | `analysis_space` |
 | --- | --- | --- |
-| Image node | `ImageAnalysis` | `rec2020-linear` |
+| Image node | `ImageAnalysis` | The node's typed space, such as `rec2020-linear`, `display-p3-linear`, or `srgb-encoded` |
 | sRGB output | `ImageAnalysis` | `srgb-encoded` |
 | Display P3 output | `ImageAnalysis` | `display-p3-encoded` |
 | Mask | `MaskAnalysis` | `mask-coverage` |
@@ -547,19 +606,22 @@ payload = graph.to_json()
 restored = ct.Graph.load(
     "grade.calotype.json",
     sources=[photo],
+    luts=[look],
 )
 main = restored.output_handle("main")
 result = engine.render(main, long_edge=2048)
 ```
 
-`ct.Graph.from_json(payload, sources=[photo])` performs the same operation from
-memory. Loading returns a normal mutable graph; new nodes and outputs may be
-appended without changing previously saved bytes.
+`ct.Graph.from_json(payload, sources=[photo], luts=[look])` performs the same
+operation from memory. Loading returns a normal mutable graph; new nodes and
+outputs may be appended without changing previously saved bytes.
 
 Serialized graphs use stable node IDs, node type/version identifiers, explicit
-Image/Mask/Output port kinds, named outputs, and explicit parameter values. The
+Image/Mask/Lut/Scalar/Output port kinds, named outputs, explicit parameter
+values, LUT descriptors, and built-in color-profile name/version metadata. The
 JSON is canonical and byte-stable. It never contains Python object pointers,
-callbacks, module paths, temporary GPU identities, or source file paths.
+callbacks, module paths, LUT payloads, temporary GPU identities, or source file
+paths.
 
 RAW source nodes contain the SHA-256 content hash, decoder name/version, detected
 format, and structured camera-profile identity. `sources` is an explicit
@@ -606,9 +668,10 @@ under the adapter and memory limits. Oversized images and previews use tile-loca
 sources and intermediates when their expanded tiles fit. Error messages include
 the requested dimensions and the queried adapter limit where applicable.
 
-Graph document parsing, schema validation, parameter reconstruction, and source
-binding failures raise `GraphError`. Invalid arguments to graph construction
-methods continue to raise `ValueError` directly.
+Graph document parsing, schema validation, parameter reconstruction, and
+source/LUT binding failures raise `GraphError`. Invalid LUT files raised during
+`Lut.from_cube` use `LutError`. Invalid arguments to graph construction methods
+continue to raise `ValueError` directly.
 
 Analysis option and patch validation failures raise `AnalysisError`, which also
 subclasses `ValueError`. Invalid analysis target types raise `TypeError`.

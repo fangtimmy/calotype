@@ -83,7 +83,7 @@ Each render plan declares requirements such as:
 - `rgba32float` texture access.
 - `float32-filterable` sampling where a node performs interpolated sampling.
 - Single-channel mask storage.
-- 3D texture support for LUTs.
+- Read-only storage-buffer support for LUT tables.
 - Maximum texture size sufficient for the requested image or tile.
 - Maximum workgroup size.
 - Optional shader features.
@@ -115,12 +115,18 @@ Initial image resources:
 | --- | --- | --- |
 | Color image | `RGBA32Float` | Linear, unclamped, alpha reserved for composition |
 | Mask | `R32Float` | Scalar coverage, no color transform |
-| LUT 1D | `R32Float` | Curve interpolation |
-| LUT 3D | `RGBA32Float` | Color transform |
+| LUT 1D/3D | Read-only storage buffer of `vec4<f32>` | One shared interpolation kernel |
 | Readback preview | `Rgba8Unorm` or encoded bytes | Display transform in shader, then readback |
 
 Shader arithmetic and intermediate storage both use `f32`. The portable base
 profile does not require shader `f16` support.
+
+LUT payloads are cached by content identity and uploaded once per engine. The
+1D kernel linearly interpolates each channel between the two surrounding rows.
+The 3D kernel manually interpolates the eight surrounding entries with the
+`.cube` red-fastest layout. Both preserve alpha and issue one compute dispatch
+per tile, so no 3D texture feature or backend-specific sampling behavior is
+required.
 
 There is no public precision setting. An internal behavior-preserving storage
 optimization must invalidate affected cache entries.
@@ -219,7 +225,7 @@ The plan may reuse:
 - Decoded source textures.
 - Intermediate node outputs.
 - Masks.
-- LUT textures.
+- Content-addressed LUT buffers.
 - Final preview transforms.
 
 Typed mask resources are single-channel `R32Float` textures. Mask inversion is
@@ -228,6 +234,11 @@ exposure blended over its own input can lower to one masked-exposure pass.
 These lowerings preserve the graph's clamp, inversion, alpha, and mix semantics.
 Brush-mask stroke metadata and points are uploaded as compact read-only storage
 buffers; WGSL evaluates their ordered coverage without a CPU mask texture.
+
+LUT resources use the graph's registered content identity. Their descriptors,
+format version, declared color space, dimensions, and domain are part of graph
+serialization and recursive node/cache hashes. The table payload itself remains
+out of graph JSON and is supplied through an explicit binding on load.
 
 `blur_mask` lowers to two `R32Float` compute passes, horizontal then vertical.
 The normalized Gaussian weights live in a read-only storage buffer, and the
@@ -296,6 +307,7 @@ GPU work:
 - Creative grading.
 - Curves and LUT application.
 - Color-space transforms.
+- LUT interpolation.
 - Masks and compositing.
 - Spatial filters and detail operations.
 - Statistics and scope generation where practical.
@@ -335,6 +347,11 @@ and camera-profile identity.
 The cache schema and shader manifest constants are part of the engine build; a
 WGSL interface or resource-layout change must bump them so old process-local
 entries cannot be reused under new behavior.
+
+LUT storage buffers have a separate engine-local content cache. They are not
+texture-cache entries and are currently retained for the engine lifetime; graph
+and output caches still include the full LUT identity, so changing or rebinding
+a LUT cannot reuse stale image results.
 
 Entries are charged by their logical texture payload bytes. Driver row padding,
 tiling, allocator overhead, staging buffers, and transient uncached textures are
@@ -431,6 +448,7 @@ Conformance covers:
 
 - Matrix and transfer transforms.
 - Curves and LUT interpolation.
+- Output gamut mapping and ordered dither.
 - Mask generation and compositing.
 - Spatial filtering at tile boundaries.
 - Resize and output transforms.

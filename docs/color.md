@@ -33,13 +33,22 @@ default must not become an implicit global that bypasses port metadata.
 The initial built-in color spaces are:
 
 - Scene-linear Rec.2020.
+- Scene-linear sRGB primaries.
+- Scene-linear Display P3 primaries.
 - Linear camera RGB before the camera-profile transform.
-- sRGB.
-- Display P3.
+- Encoded sRGB.
+- Encoded Display P3.
 
 Display P3 means the photographic D65 white point with the sRGB transfer
 function. DCI-P3 is a different cinema projection target and is not the initial
 "P3" output.
+
+`color.convert` makes primaries and transfer changes explicit. Matrix selection
+uses the source and destination primaries; sRGB and Display P3 encoding use the
+piecewise sRGB transfer function. Alpha is never passed through the matrix or
+transfer curve. The built-in profile identity is
+`calotype-builtin-matrix-shaper` version `1`, and that version is serialized and
+included in recursive node/cache hashes.
 
 ## 3. Input transforms
 
@@ -283,6 +292,21 @@ to one masked-exposure pass with the same clamped and optionally inverted mask.
 Shared image branches are cached for one render evaluation so a local adjustment
 does not recompute its common base.
 
+`opacity` and `composite` operate on straight-alpha image data. Opacity only
+multiplies the alpha channel. `composite` evaluates a blend mode on straight
+RGB, multiplies top alpha by its opacity input, then applies source-over:
+
+```text
+a_s = top.a * opacity
+a_o = a_s + base.a * (1 - a_s)
+C_o = ((1 - a_s) * base.a * C_b + a_s * ((1 - base.a) * C_s + base.a * B(C_b, C_s))) / a_o
+```
+
+`normal`, `multiply`, `screen`, `overlay`, `darken`, `lighten`, `add`, and
+`difference` are deterministic per-pixel modes. LUTs, color conversion,
+opacity, and compositing preserve alpha; only final encoded storage quantizes
+it. PNG preserves alpha and JPEG does not.
+
 ## 8. Output
 
 Output nodes choose:
@@ -305,6 +329,22 @@ Output conversion is where display clipping and gamut mapping occur. If a graph
 requests an output transform that cannot represent the image, the result must
 report clipping rather than hiding it.
 
+The implemented output policies are:
+
+- `gamut_mapping="clip"` retains direct channel clipping and is the default,
+  preserving existing output behavior.
+- `gamut_mapping="compress"` maps target RGB negatives to zero, finds the peak
+  nonnegative channel, and scales all nonnegative channels together when that
+  peak exceeds one. This keeps highlight relationships instead of independently
+  clipping channels.
+- `dither="none"` is the default exact path.
+- `dither="ordered-8x8"` applies a deterministic Bayer offset before
+  `Rgba8Unorm` quantization. It uses global execution coordinates, so tile and
+  full-frame results are identical for the same execution size.
+
+These policies act only at output. They do not clamp scene-linear
+intermediates.
+
 ## 9. LUTs and profiles
 
 LUT and profile files are versioned data resources, not node code.
@@ -323,12 +363,30 @@ directly. Arbitrary ICC profile support may later add LittleCMS behind the same
 transform boundary if real inputs require it; it is not part of the initial
 dependency stack.
 
+The implemented creative LUT interchange is Adobe/Resolve `.cube` version 1:
+
+- Exactly one `LUT_1D_SIZE` or `LUT_3D_SIZE` declaration.
+- Optional `TITLE`, `DOMAIN_MIN`, and `DOMAIN_MAX`.
+- Three finite RGB values per table row, with exactly the declared count.
+- 3D row order with red varying fastest, then green, then blue.
+- 32 MiB maximum file, 1D size `2..=65536`, and 3D size `2..=64`.
+
+One-dimensional lookup is linear per channel between table rows. Three-
+dimensional lookup is trilinear across the eight surrounding entries on the
+GPU. Inputs outside the declared domain clamp to its edge. LUT identity includes
+the format version, declared color space, domain, dimensions, and table content.
+It is registered as a graph resource, referenced by a typed Lut input, and never
+embedded in graph JSON. The LUT's declared color space must match the image
+branch; insert explicit `color.convert` nodes rather than assuming an encoded
+or linear interpretation.
+
 ## 10. Scopes and analysis
 
 Scopes and patch statistics are GPU reductions over one selected graph point.
 The analysis space is explicit in every result:
 
-- Image nodes: unclamped scene-linear Rec.2020.
+- Working image nodes: unclamped scene-linear Rec.2020.
+- Explicitly converted image nodes: the node's declared linear or encoded space.
 - sRGB output nodes: encoded sRGB.
 - Display P3 output nodes: encoded Display P3.
 - Mask nodes: coverage in `[0, 1]`.
@@ -337,9 +395,9 @@ Image and output values are never mixed in a single scope. Output analysis runs
 the same output transform and `Rgba8Unorm` storage conversion as export into a
 transient analysis texture, then reduces its normalized stored levels. It does
 not create or read back the frame-sized RGBA buffer used by `Engine.render`.
-Image analysis rejects non-finite scene-linear RGB rather than returning
-corrupted reductions. Only bounded histograms, waveform/vectorscope grids,
-patch summaries, and mask summaries cross back to Python.
+Image analysis rejects non-finite RGB rather than returning corrupted
+reductions. Only bounded histograms, waveform/vectorscope grids, patch
+summaries, and mask summaries cross back to Python.
 
 Histogram binning, clipping, percentile midpoint, waveform orientation,
 vectorscope axes, patch coordinate, and preview-resampling semantics are

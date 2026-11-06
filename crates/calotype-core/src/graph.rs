@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::Photo;
+use crate::lut::{Lut, LutDimension};
 use crate::raw::SourceIdentity;
 use crate::source::Image;
 use crate::{Error, Result};
@@ -11,6 +12,8 @@ pub const MAX_TONE_CURVE_POINTS: usize = 16;
 pub const MAX_BRUSH_STROKES: usize = 256;
 pub const MAX_BRUSH_POINTS: usize = 4096;
 pub const MAX_MASK_BLUR_SIGMA: f32 = 0.02;
+pub const BUILTIN_COLOR_PROFILE: &str = "calotype-builtin-matrix-shaper";
+pub const BUILTIN_COLOR_PROFILE_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MaskId(NodeId);
@@ -149,14 +152,30 @@ impl MaskCombineOp {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ColorSpace {
+    Rec2020Linear,
+    SrgbLinear,
+    DisplayP3Linear,
     Srgb,
     DisplayP3,
 }
 
 impl ColorSpace {
     pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "rec2020-linear" => Ok(Self::Rec2020Linear),
+            "srgb-linear" => Ok(Self::SrgbLinear),
+            "display-p3-linear" => Ok(Self::DisplayP3Linear),
+            "srgb" => Ok(Self::Srgb),
+            "display-p3" => Ok(Self::DisplayP3),
+            _ => Err(Error::graph(format!(
+                "unsupported color space {value:?}; available: rec2020-linear, srgb-linear, display-p3-linear, srgb, display-p3"
+            ))),
+        }
+    }
+
+    pub fn parse_output(value: &str) -> Result<Self> {
         match value {
             "srgb" => Ok(Self::Srgb),
             "display-p3" => Ok(Self::DisplayP3),
@@ -168,9 +187,158 @@ impl ColorSpace {
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::Rec2020Linear => "rec2020-linear",
+            Self::SrgbLinear => "srgb-linear",
+            Self::DisplayP3Linear => "display-p3-linear",
             Self::Srgb => "srgb",
             Self::DisplayP3 => "display-p3",
         }
+    }
+
+    pub fn is_encoded(self) -> bool {
+        matches!(self, Self::Srgb | Self::DisplayP3)
+    }
+
+    pub fn linear(self) -> Self {
+        match self {
+            Self::Rec2020Linear | Self::SrgbLinear | Self::DisplayP3Linear => self,
+            Self::Srgb => Self::SrgbLinear,
+            Self::DisplayP3 => Self::DisplayP3Linear,
+        }
+    }
+
+    pub fn output(self) -> Result<Self> {
+        if self.is_encoded() {
+            Ok(self)
+        } else {
+            Err(Error::graph(format!(
+                "output color space must be srgb or display-p3, got {:?}",
+                self.name()
+            )))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BlendMode {
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    Add,
+    Difference,
+}
+
+impl BlendMode {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "normal" => Ok(Self::Normal),
+            "multiply" => Ok(Self::Multiply),
+            "screen" => Ok(Self::Screen),
+            "overlay" => Ok(Self::Overlay),
+            "darken" => Ok(Self::Darken),
+            "lighten" => Ok(Self::Lighten),
+            "add" => Ok(Self::Add),
+            "difference" => Ok(Self::Difference),
+            _ => Err(Error::graph(format!(
+                "unsupported blend mode {value:?}; available: normal, multiply, screen, overlay, darken, lighten, add, difference"
+            ))),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Multiply => "multiply",
+            Self::Screen => "screen",
+            Self::Overlay => "overlay",
+            Self::Darken => "darken",
+            Self::Lighten => "lighten",
+            Self::Add => "add",
+            Self::Difference => "difference",
+        }
+    }
+
+    pub(crate) fn shader_id(self) -> u32 {
+        match self {
+            Self::Normal => 0,
+            Self::Multiply => 1,
+            Self::Screen => 2,
+            Self::Overlay => 3,
+            Self::Darken => 4,
+            Self::Lighten => 5,
+            Self::Add => 6,
+            Self::Difference => 7,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GamutMapping {
+    Clip,
+    Compress,
+}
+
+impl GamutMapping {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "clip" => Ok(Self::Clip),
+            "compress" => Ok(Self::Compress),
+            _ => Err(Error::graph(format!(
+                "unsupported gamut mapping {value:?}; available: clip, compress"
+            ))),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Clip => "clip",
+            Self::Compress => "compress",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DitherMode {
+    None,
+    Ordered8x8,
+}
+
+impl DitherMode {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "none" => Ok(Self::None),
+            "ordered-8x8" => Ok(Self::Ordered8x8),
+            _ => Err(Error::graph(format!(
+                "unsupported dither mode {value:?}; available: none, ordered-8x8"
+            ))),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Ordered8x8 => "ordered-8x8",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OutputSettings {
+    pub color_space: ColorSpace,
+    pub gamut_mapping: GamutMapping,
+    pub dither: DitherMode,
+}
+
+impl OutputSettings {
+    pub fn new(color_space: ColorSpace) -> Result<Self> {
+        Ok(Self {
+            color_space: color_space.output()?,
+            gamut_mapping: GamutMapping::Clip,
+            dither: DitherMode::None,
+        })
     }
 }
 
@@ -222,6 +390,35 @@ pub(crate) enum Node {
         input: NodeId,
         settings: SelectiveColorSettings,
     },
+    Scalar {
+        value: f32,
+    },
+    LutResource {
+        lut: Arc<Lut>,
+    },
+    Lut1d {
+        input: NodeId,
+        lut: NodeId,
+    },
+    Lut3d {
+        input: NodeId,
+        lut: NodeId,
+    },
+    ColorConvert {
+        input: NodeId,
+        source: ColorSpace,
+        destination: ColorSpace,
+    },
+    Opacity {
+        input: NodeId,
+        opacity: NodeId,
+    },
+    Composite {
+        base: NodeId,
+        top: NodeId,
+        mode: BlendMode,
+        opacity: NodeId,
+    },
     LuminanceRangeMask {
         input: NodeId,
         settings: LuminanceRangeMaskSettings,
@@ -256,7 +453,7 @@ pub(crate) enum Node {
     },
     Output {
         input: NodeId,
-        color_space: ColorSpace,
+        settings: OutputSettings,
     },
 }
 
@@ -287,6 +484,11 @@ impl Node {
                 | Self::ThreeWayGrade { .. }
                 | Self::Blend { .. }
                 | Self::SelectiveColor { .. }
+                | Self::Lut1d { .. }
+                | Self::Lut3d { .. }
+                | Self::ColorConvert { .. }
+                | Self::Opacity { .. }
+                | Self::Composite { .. }
         )
     }
 
@@ -309,6 +511,7 @@ impl Node {
 pub struct Graph {
     pub(crate) nodes: Vec<Node>,
     pub(crate) outputs: BTreeMap<String, NodeId>,
+    pub(crate) lut_nodes: BTreeMap<String, NodeId>,
 }
 
 impl Graph {
@@ -337,7 +540,7 @@ impl Graph {
     }
 
     pub fn exposure(&mut self, input: NodeId, ev: f32) -> Result<NodeId> {
-        self.require_image(input)?;
+        self.require_working_image(input)?;
         if !ev.is_finite() {
             return Err(Error::graph("exposure EV must be finite"));
         }
@@ -345,7 +548,7 @@ impl Graph {
     }
 
     pub fn white_balance(&mut self, input: NodeId, temperature: f32, tint: f32) -> Result<NodeId> {
-        self.require_image(input)?;
+        self.require_working_image(input)?;
         if !temperature.is_finite() || !(2000.0..=25000.0).contains(&temperature) {
             return Err(Error::graph(
                 "white-balance temperature must be between 2000 and 25000 kelvin",
@@ -364,7 +567,7 @@ impl Graph {
     }
 
     pub fn saturation(&mut self, input: NodeId, amount: f32) -> Result<NodeId> {
-        self.require_image(input)?;
+        self.require_working_image(input)?;
         if !amount.is_finite() || !(0.0..=4.0).contains(&amount) {
             return Err(Error::graph("saturation amount must be between 0 and 4"));
         }
@@ -372,7 +575,7 @@ impl Graph {
     }
 
     pub fn contrast(&mut self, input: NodeId, amount: f32) -> Result<NodeId> {
-        self.require_image(input)?;
+        self.require_working_image(input)?;
         if !amount.is_finite() || !(-1.0..=1.0).contains(&amount) {
             return Err(Error::graph("contrast amount must be between -1 and 1"));
         }
@@ -380,7 +583,7 @@ impl Graph {
     }
 
     pub fn log_tone_curve(&mut self, input: NodeId, points: Vec<(f32, f32)>) -> Result<NodeId> {
-        self.require_image(input)?;
+        self.require_working_image(input)?;
         validate_tone_curve(&points)?;
         Ok(self.push(Node::LogToneCurve { input, points }))
     }
@@ -390,7 +593,7 @@ impl Graph {
         input: NodeId,
         settings: BlackWhitePointSettings,
     ) -> Result<NodeId> {
-        self.require_image(input)?;
+        self.require_working_image(input)?;
         validate_black_white_point(settings)?;
         Ok(self.push(Node::BlackWhitePoint { input, settings }))
     }
@@ -400,7 +603,7 @@ impl Graph {
         input: NodeId,
         mut settings: ThreeWayGradeSettings,
     ) -> Result<NodeId> {
-        self.require_image(input)?;
+        self.require_working_image(input)?;
         for wheel in [
             &mut settings.shadows,
             &mut settings.midtones,
@@ -417,7 +620,7 @@ impl Graph {
         input: NodeId,
         settings: LuminanceRangeMaskSettings,
     ) -> Result<MaskId> {
-        self.require_image(input)?;
+        self.require_working_image(input)?;
         validate_luminance_range_mask(settings)?;
         Ok(MaskId(
             self.push(Node::LuminanceRangeMask { input, settings }),
@@ -429,7 +632,7 @@ impl Graph {
         input: NodeId,
         settings: LinearGradientMaskSettings,
     ) -> Result<MaskId> {
-        self.require_image(input)?;
+        self.require_working_image(input)?;
         validate_linear_gradient_mask(settings)?;
         Ok(MaskId(
             self.push(Node::LinearGradientMask { input, settings }),
@@ -437,7 +640,7 @@ impl Graph {
     }
 
     pub fn radial_mask(&mut self, input: NodeId, settings: RadialMaskSettings) -> Result<MaskId> {
-        self.require_image(input)?;
+        self.require_working_image(input)?;
         validate_radial_mask(settings)?;
         Ok(MaskId(self.push(Node::RadialMask { input, settings })))
     }
@@ -447,7 +650,7 @@ impl Graph {
         input: NodeId,
         mut settings: ColorRangeMaskSettings,
     ) -> Result<MaskId> {
-        self.require_image(input)?;
+        self.require_working_image(input)?;
         validate_color_range_mask(settings)?;
         settings.hue = settings.hue.rem_euclid(360.0);
         Ok(MaskId(self.push(Node::ColorRangeMask { input, settings })))
@@ -496,6 +699,11 @@ impl Graph {
                 "masked blend image branches must have matching dimensions",
             ));
         }
+        if self.image_color_space(adjusted)? != self.image_color_space(base)? {
+            return Err(Error::graph(
+                "masked blend image branches must have matching color spaces",
+            ));
+        }
         if self.mask_dimensions(mask)? != dimensions {
             return Err(Error::graph(
                 "mask dimensions must match the masked blend images",
@@ -513,15 +721,168 @@ impl Graph {
         input: NodeId,
         mut settings: SelectiveColorSettings,
     ) -> Result<NodeId> {
-        self.require_image(input)?;
+        self.require_working_image(input)?;
         validate_selective_color(settings)?;
         settings.hue = settings.hue.rem_euclid(360.0);
         Ok(self.push(Node::SelectiveColor { input, settings }))
     }
 
+    pub fn lut1d(&mut self, input: NodeId, lut: &Lut) -> Result<NodeId> {
+        self.require_image(input)?;
+        if lut.dimension() != LutDimension::OneD {
+            return Err(Error::graph("lut1d requires a one-dimensional LUT"));
+        }
+        self.require_lut_color_space(input, lut)?;
+        let lut = self.register_lut(lut);
+        self.lut1d_with_resource(input, lut)
+    }
+
+    pub fn lut3d(&mut self, input: NodeId, lut: &Lut) -> Result<NodeId> {
+        self.require_image(input)?;
+        if lut.dimension() != LutDimension::ThreeD {
+            return Err(Error::graph("lut3d requires a three-dimensional LUT"));
+        }
+        self.require_lut_color_space(input, lut)?;
+        let lut = self.register_lut(lut);
+        self.lut3d_with_resource(input, lut)
+    }
+
+    pub(crate) fn lut1d_with_resource(&mut self, input: NodeId, lut: NodeId) -> Result<NodeId> {
+        self.require_image(input)?;
+        let resource = self.lut_resource(lut)?;
+        if resource.dimension() != LutDimension::OneD {
+            return Err(Error::graph("lut1d requires a one-dimensional LUT"));
+        }
+        self.require_lut_color_space(input, resource)?;
+        Ok(self.push(Node::Lut1d { input, lut }))
+    }
+
+    pub(crate) fn lut3d_with_resource(&mut self, input: NodeId, lut: NodeId) -> Result<NodeId> {
+        self.require_image(input)?;
+        let resource = self.lut_resource(lut)?;
+        if resource.dimension() != LutDimension::ThreeD {
+            return Err(Error::graph("lut3d requires a three-dimensional LUT"));
+        }
+        self.require_lut_color_space(input, resource)?;
+        Ok(self.push(Node::Lut3d { input, lut }))
+    }
+
+    pub fn convert_color_space(
+        &mut self,
+        input: NodeId,
+        destination: ColorSpace,
+    ) -> Result<NodeId> {
+        self.require_image(input)?;
+        let source = self.image_color_space(input)?;
+        if source == destination {
+            return Err(Error::graph(format!(
+                "color conversion source and destination are both {:?}",
+                source.name()
+            )));
+        }
+        Ok(self.push(Node::ColorConvert {
+            input,
+            source,
+            destination,
+        }))
+    }
+
+    pub fn opacity(&mut self, input: NodeId, opacity: f32) -> Result<NodeId> {
+        self.require_image(input)?;
+        if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+            return Err(Error::graph("opacity must be finite and between 0 and 1"));
+        }
+        let scalar = self.push(Node::Scalar { value: opacity });
+        self.opacity_with_scalar(input, scalar)
+    }
+
+    pub(crate) fn opacity_with_scalar(&mut self, input: NodeId, scalar: NodeId) -> Result<NodeId> {
+        self.require_image(input)?;
+        let value = self.scalar_value(scalar)?;
+        if !(0.0..=1.0).contains(&value) {
+            return Err(Error::graph("opacity scalar must be between 0 and 1"));
+        }
+        Ok(self.push(Node::Opacity {
+            input,
+            opacity: scalar,
+        }))
+    }
+
+    pub fn composite(
+        &mut self,
+        base: NodeId,
+        top: NodeId,
+        mode: BlendMode,
+        opacity: f32,
+    ) -> Result<NodeId> {
+        self.require_image(base)?;
+        self.require_image(top)?;
+        let dimensions = self.image_dimensions(base)?;
+        if self.image_dimensions(top)? != dimensions {
+            return Err(Error::graph(
+                "composite image branches must have matching dimensions",
+            ));
+        }
+        let base_space = self.image_color_space(base)?;
+        if self.image_color_space(top)? != base_space {
+            return Err(Error::graph(
+                "composite image branches must have matching color spaces",
+            ));
+        }
+        if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+            return Err(Error::graph("opacity must be finite and between 0 and 1"));
+        }
+        let scalar = self.push(Node::Scalar { value: opacity });
+        self.composite_with_scalar(base, top, mode, scalar)
+    }
+
+    pub(crate) fn composite_with_scalar(
+        &mut self,
+        base: NodeId,
+        top: NodeId,
+        mode: BlendMode,
+        scalar: NodeId,
+    ) -> Result<NodeId> {
+        self.require_image(base)?;
+        self.require_image(top)?;
+        let dimensions = self.image_dimensions(base)?;
+        if self.image_dimensions(top)? != dimensions {
+            return Err(Error::graph(
+                "composite image branches must have matching dimensions",
+            ));
+        }
+        let base_space = self.image_color_space(base)?;
+        if self.image_color_space(top)? != base_space {
+            return Err(Error::graph(
+                "composite image branches must have matching color spaces",
+            ));
+        }
+        let value = self.scalar_value(scalar)?;
+        if !(0.0..=1.0).contains(&value) {
+            return Err(Error::graph(
+                "composite opacity scalar must be between 0 and 1",
+            ));
+        }
+        Ok(self.push(Node::Composite {
+            base,
+            top,
+            mode,
+            opacity: scalar,
+        }))
+    }
+
     pub fn output(&mut self, input: NodeId, color_space: ColorSpace) -> Result<NodeId> {
         let name = self.next_output_name();
         self.output_named(input, color_space, &name)
+    }
+
+    pub fn output_with_settings(
+        &mut self,
+        input: NodeId,
+        settings: OutputSettings,
+    ) -> Result<NodeId> {
+        let name = self.next_output_name();
+        self.output_named_with_settings(input, settings, &name)
     }
 
     pub fn output_named(
@@ -530,12 +891,22 @@ impl Graph {
         color_space: ColorSpace,
         name: &str,
     ) -> Result<NodeId> {
-        self.require_image(input)?;
+        self.output_named_with_settings(input, OutputSettings::new(color_space)?, name)
+    }
+
+    pub fn output_named_with_settings(
+        &mut self,
+        input: NodeId,
+        settings: OutputSettings,
+        name: &str,
+    ) -> Result<NodeId> {
+        self.require_working_image(input)?;
+        settings.color_space.output()?;
         validate_output_name(name)?;
         if self.outputs.contains_key(name) {
             return Err(Error::graph(format!("output name {name:?} already exists")));
         }
-        let id = self.push(Node::Output { input, color_space });
+        let id = self.push(Node::Output { input, settings });
         self.outputs.insert(name.to_string(), id);
         Ok(id)
     }
@@ -563,13 +934,17 @@ impl Graph {
         crate::graph_schema::node_hash(self, id)
     }
 
-    pub fn from_json(json: &[u8], sources: &[Photo]) -> Result<Self> {
-        crate::graph_schema::from_bytes(json, sources)
+    pub fn from_json(json: &[u8], sources: &[Photo], luts: &[Lut]) -> Result<Self> {
+        crate::graph_schema::from_bytes(json, sources, luts)
     }
 
-    pub fn load(path: impl AsRef<std::path::Path>, sources: &[Photo]) -> Result<Self> {
+    pub fn load(
+        path: impl AsRef<std::path::Path>,
+        sources: &[Photo],
+        luts: &[Lut],
+    ) -> Result<Self> {
         let json = std::fs::read(path)?;
-        Self::from_json(&json, sources)
+        Self::from_json(&json, sources, luts)
     }
 
     pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
@@ -583,9 +958,9 @@ impl Graph {
             .ok_or_else(|| Error::graph(format!("node {id} does not exist")))
     }
 
-    pub(crate) fn output_node(&self, id: NodeId) -> Result<(NodeId, ColorSpace)> {
+    pub(crate) fn output_settings(&self, id: NodeId) -> Result<(NodeId, OutputSettings)> {
         match self.node(id)? {
-            Node::Output { input, color_space } => Ok((*input, *color_space)),
+            Node::Output { input, settings } => Ok((*input, *settings)),
             _ => Err(Error::graph(format!("node {id} is not an output node"))),
         }
     }
@@ -602,7 +977,15 @@ impl Graph {
             | Node::BlackWhitePoint { input, .. }
             | Node::ThreeWayGrade { input, .. }
             | Node::Blend { base: input, .. }
-            | Node::SelectiveColor { input, .. } => self.image_dimensions(*input),
+            | Node::SelectiveColor { input, .. }
+            | Node::Lut1d { input, .. }
+            | Node::Lut3d { input, .. }
+            | Node::ColorConvert { input, .. }
+            | Node::Opacity { input, .. }
+            | Node::Composite { base: input, .. } => self.image_dimensions(*input),
+            Node::Scalar { .. } | Node::LutResource { .. } => Err(Error::graph(format!(
+                "value node {id} cannot be used as an image input"
+            ))),
             Node::LuminanceRangeMask { .. }
             | Node::LinearGradientMask { .. }
             | Node::RadialMask { .. }
@@ -641,6 +1024,117 @@ impl Graph {
             Ok(())
         } else {
             Err(Error::graph(format!("node {id} is not an image node")))
+        }
+    }
+
+    fn require_working_image(&self, id: NodeId) -> Result<()> {
+        self.require_image(id)?;
+        let color_space = self.image_color_space(id)?;
+        if color_space != ColorSpace::Rec2020Linear {
+            return Err(Error::graph(format!(
+                "node {id} is in {:?}; this operation requires rec2020-linear input",
+                color_space.name()
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn image_color_space(&self, id: NodeId) -> Result<ColorSpace> {
+        match self.node(id)? {
+            Node::Synthetic { .. } | Node::Decoded { .. } => Ok(ColorSpace::Rec2020Linear),
+            Node::Exposure { .. }
+            | Node::WhiteBalance { .. }
+            | Node::Saturation { .. }
+            | Node::Contrast { .. }
+            | Node::LogToneCurve { .. }
+            | Node::BlackWhitePoint { .. }
+            | Node::ThreeWayGrade { .. }
+            | Node::SelectiveColor { .. } => Ok(ColorSpace::Rec2020Linear),
+            Node::Blend { base, .. } | Node::Opacity { input: base, .. } => {
+                self.image_color_space(*base)
+            }
+            Node::Lut1d { input, .. }
+            | Node::Lut3d { input, .. }
+            | Node::ColorConvert { input, .. } => {
+                let space = self.image_color_space(*input)?;
+                match self.node(id)? {
+                    Node::ColorConvert { destination, .. } => Ok(*destination),
+                    Node::Lut1d { lut, .. } | Node::Lut3d { lut, .. } => {
+                        let Node::LutResource { lut } = self.node(*lut)? else {
+                            return Err(Error::graph(format!(
+                                "node {id} references a non-LUT resource node {lut}"
+                            )));
+                        };
+                        if lut.color_space() != space {
+                            return Err(Error::graph(format!(
+                                "LUT color space {:?} does not match image color space {:?}",
+                                lut.color_space().name(),
+                                space.name()
+                            )));
+                        }
+                        Ok(space)
+                    }
+                    _ => unreachable!("node kind was matched above"),
+                }
+            }
+            Node::Composite { base, .. } => self.image_color_space(*base),
+            Node::LuminanceRangeMask { .. }
+            | Node::LinearGradientMask { .. }
+            | Node::RadialMask { .. }
+            | Node::ColorRangeMask { .. }
+            | Node::BrushMask { .. }
+            | Node::MaskBlur { .. }
+            | Node::MaskInvert { .. }
+            | Node::MaskCombine { .. } => Err(Error::graph(format!(
+                "mask node {id} has no image color space"
+            ))),
+            Node::Scalar { .. } | Node::LutResource { .. } => Err(Error::graph(format!(
+                "value node {id} has no image color space"
+            ))),
+            Node::Output { .. } => Err(Error::graph(format!(
+                "output node {id} has no input image color space"
+            ))),
+        }
+    }
+
+    fn register_lut(&mut self, lut: &Lut) -> NodeId {
+        if let Some(id) = self.lut_nodes.get(lut.id()) {
+            return *id;
+        }
+        let id = self.push(Node::LutResource {
+            lut: Arc::new(lut.clone()),
+        });
+        self.lut_nodes.insert(lut.id().to_string(), id);
+        id
+    }
+
+    pub(crate) fn lut_resource(&self, id: NodeId) -> Result<&Lut> {
+        match self.node(id)? {
+            Node::LutResource { lut } => Ok(lut.as_ref()),
+            _ => Err(Error::graph(format!(
+                "node {id} is not a registered LUT resource"
+            ))),
+        }
+    }
+
+    fn require_lut_color_space(&self, input: NodeId, lut: &Lut) -> Result<()> {
+        let image_space = self.image_color_space(input)?;
+        if image_space != lut.color_space() {
+            return Err(Error::graph(format!(
+                "LUT color space {:?} does not match image color space {:?}",
+                lut.color_space().name(),
+                image_space.name()
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn scalar_value(&self, id: NodeId) -> Result<f32> {
+        match self.node(id)? {
+            Node::Scalar { value } => Ok(*value),
+            _ => Err(Error::graph(format!(
+                "node {id} is not a scalar value node"
+            ))),
         }
     }
 

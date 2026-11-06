@@ -47,10 +47,43 @@ const BRADFORD_INVERSE: [[f32; 3]; 3] = [
 
 pub(crate) fn rec2020_to(color_space: ColorSpace) -> [[f32; 3]; 3] {
     let target_to_xyz = match color_space {
-        ColorSpace::Srgb => SRGB_TO_XYZ,
-        ColorSpace::DisplayP3 => DISPLAY_P3_TO_XYZ,
+        ColorSpace::Rec2020Linear => REC2020_TO_XYZ,
+        ColorSpace::SrgbLinear | ColorSpace::Srgb => SRGB_TO_XYZ,
+        ColorSpace::DisplayP3Linear | ColorSpace::DisplayP3 => DISPLAY_P3_TO_XYZ,
     };
     multiply(inverse(target_to_xyz), REC2020_TO_XYZ)
+}
+
+pub(crate) fn linear_to_linear(source: ColorSpace, destination: ColorSpace) -> [[f32; 3]; 3] {
+    let source_to_xyz = match source {
+        ColorSpace::Rec2020Linear => REC2020_TO_XYZ,
+        ColorSpace::SrgbLinear | ColorSpace::Srgb => SRGB_TO_XYZ,
+        ColorSpace::DisplayP3Linear | ColorSpace::DisplayP3 => DISPLAY_P3_TO_XYZ,
+    };
+    let destination_to_xyz = match destination {
+        ColorSpace::Rec2020Linear => REC2020_TO_XYZ,
+        ColorSpace::SrgbLinear | ColorSpace::Srgb => SRGB_TO_XYZ,
+        ColorSpace::DisplayP3Linear | ColorSpace::DisplayP3 => DISPLAY_P3_TO_XYZ,
+    };
+    multiply(inverse(destination_to_xyz), source_to_xyz)
+}
+
+#[cfg(test)]
+pub(crate) fn srgb_decode(value: f32) -> f32 {
+    if value <= 0.040_45 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn srgb_encode(value: f32) -> f32 {
+    if value <= 0.003_130_8 {
+        12.92 * value
+    } else {
+        1.055 * value.powf(1.0 / 2.4) - 0.055
+    }
 }
 
 pub(crate) fn white_balance_matrix(temperature: f32, tint: f32) -> [[f32; 3]; 3] {
@@ -204,7 +237,13 @@ mod tests {
 
     #[test]
     fn rec2020_red_lands_inside_each_output_gamut() {
-        for color_space in [ColorSpace::Srgb, ColorSpace::DisplayP3] {
+        for color_space in [
+            ColorSpace::Rec2020Linear,
+            ColorSpace::SrgbLinear,
+            ColorSpace::DisplayP3Linear,
+            ColorSpace::Srgb,
+            ColorSpace::DisplayP3,
+        ] {
             let matrix = rec2020_to(color_space);
             let red = [matrix[0][0], matrix[1][0], matrix[2][0]];
             assert!(red.iter().all(|value| value.is_finite()));
@@ -306,6 +345,38 @@ mod tests {
         let expected = [0.212_673, 0.715_152, 0.072_175];
         for (actual, expected) in weights.into_iter().zip(expected) {
             assert!((actual - expected).abs() < 1.0e-5);
+        }
+    }
+
+    #[test]
+    fn linear_space_conversions_round_trip() {
+        for source in [
+            ColorSpace::Rec2020Linear,
+            ColorSpace::SrgbLinear,
+            ColorSpace::DisplayP3Linear,
+        ] {
+            for destination in [
+                ColorSpace::Rec2020Linear,
+                ColorSpace::SrgbLinear,
+                ColorSpace::DisplayP3Linear,
+            ] {
+                let forward = linear_to_linear(source, destination);
+                let backward = linear_to_linear(destination, source);
+                let identity = multiply(backward, forward);
+                for (row, values) in identity.iter().enumerate() {
+                    for (column, value) in values.iter().enumerate() {
+                        let expected = if row == column { 1.0 } else { 0.0 };
+                        assert!((value - expected).abs() < 1.0e-5);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn srgb_transfer_round_trips_in_range() {
+        for value in [0.0, 0.001, 0.003, 0.18, 0.5, 0.99, 1.0] {
+            assert!((srgb_decode(srgb_encode(value)) - value).abs() < 1.0e-6);
         }
     }
 }

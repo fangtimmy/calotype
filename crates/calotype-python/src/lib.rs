@@ -6,13 +6,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use calotype_core::{
     AnalysisDiagnostics as CoreAnalysisDiagnostics, AnalysisOptions, AnalysisPatch,
-    BlackWhitePointSettings, BrushMaskSettings, BrushStroke as CoreBrushStroke,
-    ColorRangeMaskSettings, ColorSpace, ColorWheelSettings, Engine as CoreEngine, Frame,
-    FrameStats, GpuCapabilities, Graph as CoreGraph, ImageAnalysis as CoreImageAnalysis,
-    LinearGradientMaskSettings, LuminanceRangeMaskSettings, MaskAnalysis as CoreMaskAnalysis,
-    MaskBlurSettings, MaskCombineOp, MaskId, NodeId, PatchStatistics as CorePatchStatistics,
-    Photo as CorePhoto, RadialMaskSettings, RenderDiagnostics as CoreRenderDiagnostics,
-    SelectiveColorSettings, ThreeWayGradeSettings,
+    BlackWhitePointSettings, BlendMode, BrushMaskSettings, BrushStroke as CoreBrushStroke,
+    CUBE_FORMAT_VERSION, ColorRangeMaskSettings, ColorSpace, ColorWheelSettings, DitherMode,
+    Engine as CoreEngine, Frame, FrameStats, GamutMapping, GpuCapabilities, Graph as CoreGraph,
+    ImageAnalysis as CoreImageAnalysis, LinearGradientMaskSettings, LuminanceRangeMaskSettings,
+    Lut as CoreLut, MaskAnalysis as CoreMaskAnalysis, MaskBlurSettings, MaskCombineOp, MaskId,
+    NodeId, OutputSettings, PatchStatistics as CorePatchStatistics, Photo as CorePhoto,
+    RadialMaskSettings, RenderDiagnostics as CoreRenderDiagnostics, SelectiveColorSettings,
+    ThreeWayGradeSettings,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -65,6 +66,12 @@ pyo3::create_exception!(
     AnalysisError,
     PyValueError,
     "Inspection parameters or analysis targets are invalid."
+);
+pyo3::create_exception!(
+    _native,
+    LutError,
+    PyValueError,
+    "A LUT file or resource binding is invalid."
 );
 
 #[pyclass(module = "calotype._native")]
@@ -402,6 +409,76 @@ impl BrushStroke {
 
 #[pyclass(module = "calotype._native")]
 #[derive(Clone)]
+struct Lut {
+    inner: CoreLut,
+}
+
+#[pymethods]
+impl Lut {
+    #[staticmethod]
+    #[pyo3(signature = (path, *, color_space="rec2020-linear"))]
+    fn from_cube(py: Python<'_>, path: PathBuf, color_space: &str) -> PyResult<Self> {
+        let color_space = ColorSpace::parse(color_space).map_err(to_value_error)?;
+        let inner = py
+            .detach(move || CoreLut::from_cube(path, color_space))
+            .map_err(to_lut_error)?;
+        Ok(Self { inner })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (size, *, color_space="rec2020-linear"))]
+    fn identity_1d(size: u32, color_space: &str) -> PyResult<Self> {
+        let color_space = ColorSpace::parse(color_space).map_err(to_value_error)?;
+        let inner = CoreLut::identity_1d(size, color_space).map_err(to_lut_error)?;
+        Ok(Self { inner })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (size, *, color_space="rec2020-linear"))]
+    fn identity_3d(size: u32, color_space: &str) -> PyResult<Self> {
+        let color_space = ColorSpace::parse(color_space).map_err(to_value_error)?;
+        let inner = CoreLut::identity_3d(size, color_space).map_err(to_lut_error)?;
+        Ok(Self { inner })
+    }
+
+    #[getter]
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+
+    #[getter]
+    fn format_version(&self) -> u32 {
+        CUBE_FORMAT_VERSION
+    }
+
+    #[getter]
+    fn color_space(&self) -> &'static str {
+        self.inner.color_space().name()
+    }
+
+    #[getter]
+    fn dimension(&self) -> &'static str {
+        self.inner.dimension().name()
+    }
+
+    #[getter]
+    fn size(&self) -> u32 {
+        self.inner.size()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "<calotype.Lut dimension={} size={} color_space={} id={}>",
+            self.inner.dimension().name(),
+            self.inner.size(),
+            self.inner.color_space().name(),
+            self.inner.id()
+        )
+    }
+}
+
+#[pyclass(module = "calotype._native")]
+#[derive(Clone)]
 struct Graph {
     inner: Arc<Mutex<CoreGraph>>,
 }
@@ -416,16 +493,18 @@ impl Graph {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (document, *, sources=None))]
+    #[pyo3(signature = (document, *, sources=None, luts=None))]
     fn from_json(
         py: Python<'_>,
         document: &str,
         sources: Option<Vec<Py<Photo>>>,
+        luts: Option<Vec<Py<Lut>>>,
     ) -> PyResult<Self> {
         let bindings = source_bindings(py, sources)?;
+        let lut_bindings = lut_bindings(py, luts);
         let document = document.as_bytes().to_vec();
         let graph = py
-            .detach(move || CoreGraph::from_json(&document, &bindings))
+            .detach(move || CoreGraph::from_json(&document, &bindings, &lut_bindings))
             .map_err(to_graph_error)?;
         Ok(Self {
             inner: Arc::new(Mutex::new(graph)),
@@ -433,11 +512,17 @@ impl Graph {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (path, *, sources=None))]
-    fn load(py: Python<'_>, path: PathBuf, sources: Option<Vec<Py<Photo>>>) -> PyResult<Self> {
+    #[pyo3(signature = (path, *, sources=None, luts=None))]
+    fn load(
+        py: Python<'_>,
+        path: PathBuf,
+        sources: Option<Vec<Py<Photo>>>,
+        luts: Option<Vec<Py<Lut>>>,
+    ) -> PyResult<Self> {
         let bindings = source_bindings(py, sources)?;
+        let lut_bindings = lut_bindings(py, luts);
         let graph = py
-            .detach(move || CoreGraph::load(path, &bindings))
+            .detach(move || CoreGraph::load(path, &bindings, &lut_bindings))
             .map_err(to_graph_error)?;
         Ok(Self {
             inner: Arc::new(Mutex::new(graph)),
@@ -879,17 +964,94 @@ impl Graph {
         Ok(self.node(id))
     }
 
-    #[pyo3(signature = (image, *, color_space="srgb", name=None))]
-    fn output(&self, image: &Node, color_space: &str, name: Option<&str>) -> PyResult<Node> {
+    fn lut1d(&self, image: &Node, lut: &Lut) -> PyResult<Node> {
+        self.ensure_same_graph(image)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .lut1d(image.id, &lut.inner)
+            .map_err(to_value_error)?;
+        Ok(self.node(id))
+    }
+
+    fn lut3d(&self, image: &Node, lut: &Lut) -> PyResult<Node> {
+        self.ensure_same_graph(image)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .lut3d(image.id, &lut.inner)
+            .map_err(to_value_error)?;
+        Ok(self.node(id))
+    }
+
+    fn convert_color_space(&self, image: &Node, color_space: &str) -> PyResult<Node> {
         self.ensure_same_graph(image)?;
         let color_space = ColorSpace::parse(color_space).map_err(to_value_error)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .convert_color_space(image.id, color_space)
+            .map_err(to_value_error)?;
+        Ok(self.node(id))
+    }
+
+    fn opacity(&self, image: &Node, opacity: f32) -> PyResult<Node> {
+        self.ensure_same_graph(image)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .opacity(image.id, opacity)
+            .map_err(to_value_error)?;
+        Ok(self.node(id))
+    }
+
+    #[pyo3(signature = (base, top, *, mode="normal", opacity=1.0))]
+    fn composite(&self, base: &Node, top: &Node, mode: &str, opacity: f32) -> PyResult<Node> {
+        self.ensure_same_graph(base)?;
+        self.ensure_same_graph(top)?;
+        let mode = BlendMode::parse(mode).map_err(to_value_error)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .composite(base.id, top.id, mode, opacity)
+            .map_err(to_value_error)?;
+        Ok(self.node(id))
+    }
+
+    #[pyo3(signature = (
+        image,
+        *,
+        color_space="srgb",
+        gamut_mapping="clip",
+        dither="none",
+        name=None
+    ))]
+    fn output(
+        &self,
+        image: &Node,
+        color_space: &str,
+        gamut_mapping: &str,
+        dither: &str,
+        name: Option<&str>,
+    ) -> PyResult<Node> {
+        self.ensure_same_graph(image)?;
+        let settings = OutputSettings {
+            color_space: ColorSpace::parse_output(color_space).map_err(to_value_error)?,
+            gamut_mapping: GamutMapping::parse(gamut_mapping).map_err(to_value_error)?,
+            dither: DitherMode::parse(dither).map_err(to_value_error)?,
+        };
         let mut graph = self
             .inner
             .lock()
             .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?;
         let id = match name {
-            Some(name) => graph.output_named(image.id, color_space, name),
-            None => graph.output(image.id, color_space),
+            Some(name) => graph.output_named_with_settings(image.id, settings, name),
+            None => graph.output_with_settings(image.id, settings),
         }
         .map_err(to_value_error)?;
         Ok(self.node(id))
@@ -1688,6 +1850,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Engine>()?;
     module.add_class::<Graph>()?;
     module.add_class::<ImageAnalysis>()?;
+    module.add_class::<Lut>()?;
     module.add_class::<Mask>()?;
     module.add_class::<MaskAnalysis>()?;
     module.add_class::<Node>()?;
@@ -1716,6 +1879,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     module.add("GraphError", module.py().get_type::<GraphError>())?;
     module.add("AnalysisError", module.py().get_type::<AnalysisError>())?;
+    module.add("LutError", module.py().get_type::<LutError>())?;
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }
@@ -1732,6 +1896,7 @@ fn to_runtime_error(error: calotype_core::Error) -> PyErr {
         calotype_core::Error::UnsupportedProfile(_) => {
             UnsupportedProfileError::new_err(error.to_string())
         }
+        calotype_core::Error::Lut(_) => LutError::new_err(error.to_string()),
         _ => PyRuntimeError::new_err(error.to_string()),
     }
 }
@@ -1742,6 +1907,10 @@ fn to_value_error(error: calotype_core::Error) -> PyErr {
 
 fn to_graph_error(error: calotype_core::Error) -> PyErr {
     GraphError::new_err(error.to_string())
+}
+
+fn to_lut_error(error: calotype_core::Error) -> PyErr {
+    LutError::new_err(error.to_string())
 }
 
 fn to_analysis_error(error: calotype_core::Error) -> PyErr {
@@ -1763,4 +1932,11 @@ fn source_bindings(py: Python<'_>, sources: Option<Vec<Py<Photo>>>) -> PyResult<
         .iter()
         .map(|source| source.borrow(py).inner.clone())
         .collect())
+}
+
+fn lut_bindings(py: Python<'_>, luts: Option<Vec<Py<Lut>>>) -> Vec<CoreLut> {
+    luts.unwrap_or_default()
+        .iter()
+        .map(|lut| lut.borrow(py).inner.clone())
+        .collect()
 }

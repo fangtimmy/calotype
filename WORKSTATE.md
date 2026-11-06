@@ -2,7 +2,8 @@
 
 Updated: 2026-11-06
 Branch: `rewrite/rust-core`
-Latest feature commit: `feat: add encoded image ingestion` (this commit).
+Latest feature commit: `feat: add LUTs color transforms and compositing` (this
+commit).
 
 ## Objective
 
@@ -17,6 +18,32 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 
 ## Current State
 
+- B08 adds content-addressed 1D and 3D LUT resources through the typed `Lut`
+  port, with Python loading through a bounded Adobe/Resolve `.cube` parser.
+  LUT identity covers the parser format version, declared color space,
+  dimensions, domain, and table content. The table payload is omitted from
+  graph JSON and must be rebound explicitly on load.
+- GPU LUT interpolation uses one shared read-only storage-buffer kernel for both
+  dimensions: per-channel linear interpolation for 1D and red-fastest manual
+  trilinear interpolation for 3D. Alpha is preserved. LUT buffers are cached by
+  content identity for the engine lifetime and intentionally sit outside the
+  Image/Mask/Output LRU budget.
+- Explicit `color.convert` nodes support Rec.2020, sRGB, and Display P3
+  primaries in linear and encoded forms. Built-in matrix/shaper profile name
+  and version metadata participates in serialization and recursive node hashes.
+- Typed Scalar ports support `opacity` and `composite` without putting payloads
+  or Python callbacks into graph documents. Compositing uses straight-alpha
+  source-over with `normal`, `multiply`, `screen`, `overlay`, `darken`,
+  `lighten`, `add`, and `difference` modes.
+- Output policy adds gamut `clip`/`compress` and deterministic global-coordinate
+  `ordered-8x8` dither. Alpha is never dithered; compression scales
+  out-of-gamut channels together instead of independently clipping them.
+- `output.display` advances to node version 2 because its serialized parameters
+  and rendered behavior changed. Schema version remains 1; all other existing
+  node types remain version 1.
+- Image analysis now reports the target image node's declared color space and
+  uses that space's RGB luminance coefficients rather than assuming every image
+  node is Rec.2020 linear.
 - B07 adds content-based encoded-image ingestion for camera RAW, JPEG, PNG, and
   TIFF. Extension names are not authoritative. JPEG and PNG dispatch directly
   from their signatures; TIFF first goes through rawler and falls back to the
@@ -79,16 +106,16 @@ Iterate toward a general, cross-platform professional RAW grading engine:
   usage, budget, and bypass state. `Engine.cache_used_bytes` reports live
   accounting.
 - B04 adds `Engine.analyze(target, ...)` for any Image node, Output node, or
-  typed Mask. Image nodes report unclamped scene-linear Rec.2020; Output nodes
-  report quantized encoded sRGB or Display P3; masks report coverage. Results
-  include RGB and luminance histograms, per-channel clipping, `0.01/0.50/0.99`
-  histogram percentiles, waveform, vectorscope, normalized patch statistics,
-  and mask coverage summaries.
+  typed Mask. Image nodes report their unclamped declared color space; Output
+  nodes report quantized encoded sRGB or Display P3; masks report coverage.
+  Results include RGB and luminance histograms, per-channel clipping,
+  `0.01/0.50/0.99` histogram percentiles, waveform, vectorscope, normalized
+  patch statistics, and mask coverage summaries.
 - Inspection evaluates only the requested node's reachable subgraph and does
   not require or serialize an Output node. Image analysis writes one reusable
-  scene-linear analysis texture and bounded counter buffers; Output analysis
-  runs the exact output pass into one transient `Rgba8Unorm` analysis texture
-  and reduces its stored levels without a frame-sized CPU readback.
+  typed analysis texture and bounded counter buffers; Output analysis runs the
+  exact output pass into one transient `Rgba8Unorm` analysis texture and reduces
+  its stored levels without a frame-sized CPU readback.
 - Scope and mask histogram counters are exact `uint32` GPU atomics returned as
   NumPy `uint64`. Patch and mask means use workgroup-local `f32` sums followed
   by `f64` CPU aggregation, so cross-backend conformance allows `2e-5`
@@ -106,11 +133,9 @@ Iterate toward a general, cross-platform professional RAW grading engine:
   and the host repository is never mounted into the container.
 - B03 adds the stable `calotype.graph` schema version 1. Every implemented node
   serializes a stable ID, type, implementation version, typed inputs/outputs,
-  and explicit parameters. The schema discriminates Image, Mask, and Output
-  ports so future Lut/Scalar kinds do not reinterpret existing documents.
-- Node implementation versions are registered per node type. All current types
-  are version 1, but a future version 2 for one operation can evolve without
-  changing the accepted version of unrelated node types.
+  and explicit parameters. The schema discriminates Image, Mask, Lut, Scalar,
+  and Output ports. Node implementation versions are registered per node type;
+  all current types are version 1 except `output.display` version 2.
 - Graph JSON is compact and byte-stable. Repeated serialization and
   `save -> load -> save` produce identical bytes. Unknown schema/version, node
   type/version, document or parameter fields, port kinds, and forward references
@@ -138,7 +163,8 @@ Iterate toward a general, cross-platform professional RAW grading engine:
   geometric, OKLCh color-range and freehand brush masks, typed mask blur,
   inversion and combination, masked blending, sRGB/Display P3 export, bounded
   node and mask inspection, a bounded diagnostic RGB view, and bounded
-  process-local GPU caches.
+  process-local GPU caches, creative 1D/3D LUTs, explicit color conversion,
+  straight-alpha blend-mode compositing, and output gamut/dither policy.
 - B01 separates graph definition dimensions from render execution dimensions.
   A preview applies exact GPU area-average box filtering in scene-linear RGBA,
   and executes every reachable image and mask node at the requested execution
@@ -237,7 +263,7 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 ## Next Batch
 
 The authoritative execution queue is [PLAN.md](PLAN.md). The next batch is
-`B08: LUTs, color transforms, and compositing`.
+`B09: Tone and color grading breadth`.
 
 ## Verification
 
@@ -255,6 +281,21 @@ uv run pytest -q
 
 Latest batch verification:
 
+- B08 passes `cargo fmt --all -- --check`, Clippy with `-D warnings`, 119 Rust
+  tests, Ruff check/format, release `maturin develop`, and 43 Python tests on
+  Apple M4 Pro/Metal.
+- B08 tests cover 1D linear and 3D trilinear interpolation against CPU
+  reference values, identity behavior, `.cube` bounds and axis order,
+  serialization/cache invalidation by LUT content, color-conversion round
+  trips and encoded-reference values, straight-alpha opacity/compositing, all
+  eight blend modes, full-frame/tiled equivalence, gamut compression, and
+  ordered dither. Output analysis is tested against the exact gamut mapping and
+  dither policy used by export.
+- Linux current-tree acceptance passes in the Debian/lavapipe container: 119
+  Rust tests, 43 Python tests, wheel build and install, Vulkan smoke, and
+  Linux-vs-wheel conformance with `max_delta=0` for normal sRGB, Display P3, and
+  quantization-boundary outputs. The verified adapter is
+  `llvmpipe (LLVM 15.0.6, 128 bits)` through Vulkan, Mesa 22.3.6.
 - B07 passes `cargo fmt --all -- --check`, Clippy with `-D warnings`, 103 Rust
   tests, Ruff check/format, release `maturin develop`, and 39 Python tests on
   Apple M4 Pro/Metal.
