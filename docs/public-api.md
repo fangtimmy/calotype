@@ -150,6 +150,9 @@ Implemented numerical nodes currently include:
 | `graph.three_way_grade(image, shadows_hue=..., midtones_hue=..., highlights_hue=...)` | OKLab hue in degrees, per-range strength `0..1`, identity `0` | Smooth shadow/midtone/highlight color wheels |
 | `graph.selective_color(image, hue=..., ...)` | OKLCh angle in degrees, selectable width/feather, hue/saturation/lightness shifts | Circular hue-band grading in OKLab |
 | `graph.luminance_range_mask(image, low_ev=..., high_ev=..., feather_ev=...)` | Scene-linear EV relative to middle gray | Typed scalar luminance-range mask |
+| `graph.linear_gradient_mask(image, start_x=..., start_y=..., end_x=..., end_y=...)` | Normalized start and end coordinates | Smooth projected gradient from zero to one |
+| `graph.radial_mask(image, center_x=..., center_y=..., radius_x=..., radius_y=..., feather=...)` | Normalized center, short-edge-relative radii, feather `0..1` | Typed elliptical radial mask |
+| `graph.combine_masks(left, right, operation=...)` | Matching masks; `add`, `multiply`, or `subtract` | Clamped coverage composition |
 | `graph.blend(base, adjusted, mask)` | Two matching image branches and one matching mask | Normal blend from base to adjusted |
 | `graph.output(image, color_space=...)` | `srgb`, `display-p3` | Display encoding and ICC metadata |
 
@@ -169,14 +172,29 @@ highlights = graph.luminance_range_mask(
     high_ev=6.0,
     feather_ev=0.4,
 )
+upper_frame = graph.linear_gradient_mask(
+    source,
+    start_x=0.5,
+    start_y=0.65,
+    end_x=0.5,
+    end_y=0.15,
+)
+selected_highlights = graph.combine_masks(
+    highlights,
+    upper_frame,
+    operation="multiply",
+)
 darker = graph.exposure(source, ev=-0.5)
-mixed = graph.blend(source, darker, highlights)
+mixed = graph.blend(source, darker, selected_highlights)
 ```
 
-`luminance_range_mask` currently uses Rec.2020 luminance relative to linear
-middle gray. The `Mask` handle can only be used by mask-consuming nodes such as
-`blend`; passing it as an image is rejected. Geometric, imported, and semantic
-mask generators fit the same typed-port contract when implemented.
+`luminance_range_mask` uses Rec.2020 luminance relative to linear middle gray.
+Geometric coordinates follow the upright image, with the origin at the top-left
+and `y` increasing downward. Radial distances use the shorter image edge as one
+unit, so equal radii form a physically circular mask on any aspect ratio. The
+`Mask` handle can only be used by mask-producing or mask-consuming nodes such as
+`combine_masks` and `blend`; passing it as an image is rejected. Imported and
+semantic mask generators fit the same typed-port contract when implemented.
 
 ## 7. Rendering
 

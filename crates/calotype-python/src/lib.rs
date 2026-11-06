@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use calotype_core::{
     BlackWhitePointSettings, ColorSpace, ColorWheelSettings, Engine as CoreEngine, Frame,
-    FrameStats, Graph as CoreGraph, LuminanceRangeMaskSettings, MaskId, NodeId, Photo as CorePhoto,
-    SelectiveColorSettings, ThreeWayGradeSettings,
+    FrameStats, Graph as CoreGraph, LinearGradientMaskSettings, LuminanceRangeMaskSettings,
+    MaskCombineOp, MaskId, NodeId, Photo as CorePhoto, RadialMaskSettings, SelectiveColorSettings,
+    ThreeWayGradeSettings,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -283,6 +284,91 @@ impl Graph {
                     feather_ev,
                 },
             )
+            .map_err(to_value_error)?;
+        Ok(self.mask(id))
+    }
+
+    #[pyo3(signature = (
+        image,
+        *,
+        start_x=0.5,
+        start_y=0.0,
+        end_x=0.5,
+        end_y=1.0
+    ))]
+    fn linear_gradient_mask(
+        &self,
+        image: &Node,
+        start_x: f32,
+        start_y: f32,
+        end_x: f32,
+        end_y: f32,
+    ) -> PyResult<Mask> {
+        self.ensure_same_graph(image)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .linear_gradient_mask(
+                image.id,
+                LinearGradientMaskSettings {
+                    start_x,
+                    start_y,
+                    end_x,
+                    end_y,
+                },
+            )
+            .map_err(to_value_error)?;
+        Ok(self.mask(id))
+    }
+
+    #[pyo3(signature = (
+        image,
+        *,
+        center_x=0.5,
+        center_y=0.5,
+        radius_x=0.25,
+        radius_y=0.25,
+        feather=0.5
+    ))]
+    fn radial_mask(
+        &self,
+        image: &Node,
+        center_x: f32,
+        center_y: f32,
+        radius_x: f32,
+        radius_y: f32,
+        feather: f32,
+    ) -> PyResult<Mask> {
+        self.ensure_same_graph(image)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .radial_mask(
+                image.id,
+                RadialMaskSettings {
+                    center_x,
+                    center_y,
+                    radius_x,
+                    radius_y,
+                    feather,
+                },
+            )
+            .map_err(to_value_error)?;
+        Ok(self.mask(id))
+    }
+
+    #[pyo3(signature = (left, right, *, operation="multiply"))]
+    fn combine_masks(&self, left: &Mask, right: &Mask, operation: &str) -> PyResult<Mask> {
+        self.ensure_same_mask(left)?;
+        self.ensure_same_mask(right)?;
+        let operation = MaskCombineOp::parse(operation).map_err(to_value_error)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .combine_masks(left.id, right.id, operation)
             .map_err(to_value_error)?;
         Ok(self.mask(id))
     }

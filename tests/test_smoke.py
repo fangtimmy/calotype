@@ -115,16 +115,34 @@ def test_invalid_graph_inputs_fail_at_the_boundary() -> None:
     with pytest.raises(ValueError, match="feather_ev"):
         graph.luminance_range_mask(source, feather_ev=-0.1)
 
+    with pytest.raises(ValueError, match="start and end"):
+        graph.linear_gradient_mask(source, start_x=0.5, start_y=0.5, end_x=0.5, end_y=0.5)
+
+    with pytest.raises(ValueError, match="radii"):
+        graph.radial_mask(source, radius_x=0.0)
+
+    with pytest.raises(ValueError, match="feather"):
+        graph.radial_mask(source, feather=1.1)
+
     mismatched = graph.synthetic_pattern(width=16, height=12)
     mask = graph.luminance_range_mask(source)
     with pytest.raises(ValueError, match="dimensions"):
         graph.blend(source, mismatched, mask)
+
+    other_dimensions = graph.radial_mask(mismatched)
+    with pytest.raises(ValueError, match="matching dimensions"):
+        graph.combine_masks(mask, other_dimensions)
+
+    with pytest.raises(ValueError, match="unsupported mask combine"):
+        graph.combine_masks(mask, mask, operation="screen")
 
     other_graph = ct.Graph()
     other_source = other_graph.synthetic_pattern(width=32, height=24)
     other_mask = other_graph.luminance_range_mask(other_source)
     with pytest.raises(ValueError, match="different graph"):
         graph.blend(source, source, other_mask)
+    with pytest.raises(ValueError, match="different graph"):
+        graph.combine_masks(mask, other_mask)
 
     with pytest.raises(ValueError, match="hue_range"):
         graph.selective_color(source, hue=120.0, hue_range=400.0)
@@ -293,6 +311,53 @@ def test_luminance_mask_blends_selected_tones() -> None:
         assert not np.array_equal(selected_rgb[10, 26], neutral_rgb[10, 26])
         assert np.array_equal(selected_rgb[10, 160], neutral_rgb[10, 160])
         assert repr(selected_mask) == "<calotype.Mask>"
+
+
+def test_geometric_masks_and_combine_blend_selected_regions() -> None:
+    with ct.Engine() as engine:
+        graph = ct.Graph()
+        source = graph.synthetic_pattern(width=320, height=200)
+        adjusted = graph.exposure(source, ev=1.0)
+        vertical = graph.linear_gradient_mask(
+            source, start_x=0.5, start_y=0.0, end_x=0.5, end_y=0.4
+        )
+        radial = graph.radial_mask(
+            source,
+            center_x=0.5,
+            center_y=0.5,
+            radius_x=0.25,
+            radius_y=0.25,
+            feather=0.0,
+        )
+        feathered = graph.radial_mask(
+            source,
+            center_x=0.5,
+            center_y=0.5,
+            radius_x=0.25,
+            radius_y=0.25,
+            feather=0.5,
+        )
+        combined = graph.combine_masks(vertical, radial, operation="multiply")
+
+        neutral = engine.render(graph.output(source)).to_numpy()
+        bright = engine.render(graph.output(adjusted)).to_numpy()
+        gradient = engine.render(graph.output(graph.blend(source, adjusted, vertical))).to_numpy()
+        circular = engine.render(graph.output(graph.blend(source, adjusted, radial))).to_numpy()
+        feathered_rgb = engine.render(
+            graph.output(graph.blend(source, adjusted, feathered))
+        ).to_numpy()
+        multiplied = engine.render(graph.output(graph.blend(source, adjusted, combined))).to_numpy()
+
+        assert np.array_equal(gradient[0, 160], neutral[0, 160])
+        assert np.array_equal(gradient[199, 160], bright[199, 160])
+        assert np.array_equal(circular[100, 160], bright[100, 160])
+        assert np.array_equal(circular[5, 315], neutral[5, 315])
+        assert not np.array_equal(feathered_rgb[100, 210], neutral[100, 210])
+        assert not np.array_equal(feathered_rgb[100, 210], bright[100, 210])
+        assert np.array_equal(multiplied[0, 160], neutral[0, 160])
+        assert np.array_equal(multiplied[100, 160], bright[100, 160])
+        assert np.array_equal(multiplied[5, 315], neutral[5, 315])
+        assert repr(combined) == "<calotype.Mask>"
 
 
 def test_selective_color_preserves_identity_and_alters_selected_hue(tmp_path: Path) -> None:

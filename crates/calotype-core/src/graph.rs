@@ -53,6 +53,51 @@ pub struct LuminanceRangeMaskSettings {
     pub feather_ev: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct LinearGradientMaskSettings {
+    pub start_x: f32,
+    pub start_y: f32,
+    pub end_x: f32,
+    pub end_y: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RadialMaskSettings {
+    pub center_x: f32,
+    pub center_y: f32,
+    pub radius_x: f32,
+    pub radius_y: f32,
+    pub feather: f32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MaskCombineOp {
+    Add,
+    Multiply,
+    Subtract,
+}
+
+impl MaskCombineOp {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "add" => Ok(Self::Add),
+            "multiply" => Ok(Self::Multiply),
+            "subtract" => Ok(Self::Subtract),
+            _ => Err(Error::graph(format!(
+                "unsupported mask combine operation {value:?}; available: add, multiply, subtract"
+            ))),
+        }
+    }
+
+    pub(crate) fn shader_id(self) -> u32 {
+        match self {
+            Self::Add => 0,
+            Self::Multiply => 1,
+            Self::Subtract => 2,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ColorSpace {
     Srgb,
@@ -123,6 +168,19 @@ pub(crate) enum Node {
     LuminanceRangeMask {
         input: NodeId,
         settings: LuminanceRangeMaskSettings,
+    },
+    LinearGradientMask {
+        input: NodeId,
+        settings: LinearGradientMaskSettings,
+    },
+    RadialMask {
+        input: NodeId,
+        settings: RadialMaskSettings,
+    },
+    MaskCombine {
+        left: MaskId,
+        right: MaskId,
+        operation: MaskCombineOp,
     },
     Output {
         input: NodeId,
@@ -264,6 +322,41 @@ impl Graph {
         ))
     }
 
+    pub fn linear_gradient_mask(
+        &mut self,
+        input: NodeId,
+        settings: LinearGradientMaskSettings,
+    ) -> Result<MaskId> {
+        self.require_image(input)?;
+        validate_linear_gradient_mask(settings)?;
+        Ok(MaskId(
+            self.push(Node::LinearGradientMask { input, settings }),
+        ))
+    }
+
+    pub fn radial_mask(&mut self, input: NodeId, settings: RadialMaskSettings) -> Result<MaskId> {
+        self.require_image(input)?;
+        validate_radial_mask(settings)?;
+        Ok(MaskId(self.push(Node::RadialMask { input, settings })))
+    }
+
+    pub fn combine_masks(
+        &mut self,
+        left: MaskId,
+        right: MaskId,
+        operation: MaskCombineOp,
+    ) -> Result<MaskId> {
+        let dimensions = self.mask_dimensions(left)?;
+        if self.mask_dimensions(right)? != dimensions {
+            return Err(Error::graph("combined masks must have matching dimensions"));
+        }
+        Ok(MaskId(self.push(Node::MaskCombine {
+            left,
+            right,
+            operation,
+        })))
+    }
+
     pub fn blend(&mut self, base: NodeId, adjusted: NodeId, mask: MaskId) -> Result<NodeId> {
         self.require_image(base)?;
         self.require_image(adjusted)?;
@@ -326,7 +419,10 @@ impl Graph {
             | Node::ThreeWayGrade { input, .. }
             | Node::Blend { base: input, .. }
             | Node::SelectiveColor { input, .. } => self.image_dimensions(*input),
-            Node::LuminanceRangeMask { .. } => Err(Error::graph(format!(
+            Node::LuminanceRangeMask { .. }
+            | Node::LinearGradientMask { .. }
+            | Node::RadialMask { .. }
+            | Node::MaskCombine { .. } => Err(Error::graph(format!(
                 "mask node {id} cannot be used as an image input"
             ))),
             Node::Output { .. } => Err(Error::graph(format!(
@@ -337,7 +433,10 @@ impl Graph {
 
     pub(crate) fn mask_dimensions(&self, id: MaskId) -> Result<(u32, u32)> {
         match self.node(id.node_id())? {
-            Node::LuminanceRangeMask { input, .. } => self.image_dimensions(*input),
+            Node::LuminanceRangeMask { input, .. }
+            | Node::LinearGradientMask { input, .. }
+            | Node::RadialMask { input, .. } => self.image_dimensions(*input),
+            Node::MaskCombine { left, .. } => self.mask_dimensions(*left),
             _ => Err(Error::graph(format!(
                 "node {} is not a mask node",
                 id.node_id()
@@ -373,6 +472,52 @@ fn validate_luminance_range_mask(settings: LuminanceRangeMaskSettings) -> Result
         return Err(Error::graph(
             "luminance mask feather_ev must be finite and nonnegative",
         ));
+    }
+    Ok(())
+}
+
+fn validate_linear_gradient_mask(settings: LinearGradientMaskSettings) -> Result<()> {
+    if ![
+        settings.start_x,
+        settings.start_y,
+        settings.end_x,
+        settings.end_y,
+    ]
+    .iter()
+    .all(|value| value.is_finite())
+    {
+        return Err(Error::graph(
+            "linear gradient mask coordinates must be finite",
+        ));
+    }
+    let dx = settings.end_x - settings.start_x;
+    let dy = settings.end_y - settings.start_y;
+    if dx * dx + dy * dy <= f32::EPSILON {
+        return Err(Error::graph(
+            "linear gradient mask start and end must be different",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_radial_mask(settings: RadialMaskSettings) -> Result<()> {
+    if ![
+        settings.center_x,
+        settings.center_y,
+        settings.radius_x,
+        settings.radius_y,
+        settings.feather,
+    ]
+    .iter()
+    .all(|value| value.is_finite())
+    {
+        return Err(Error::graph("radial mask parameters must be finite"));
+    }
+    if settings.radius_x <= 0.0 || settings.radius_y <= 0.0 {
+        return Err(Error::graph("radial mask radii must be positive"));
+    }
+    if !(0.0..=1.0).contains(&settings.feather) {
+        return Err(Error::graph("radial mask feather must be between 0 and 1"));
     }
     Ok(())
 }

@@ -62,6 +62,32 @@ class Graph:
         high_ev: float = 2.0,
         feather_ev: float = 0.5,
     ) -> Mask: ...
+    def linear_gradient_mask(
+        self,
+        image: Node,
+        *,
+        start_x: float = 0.5,
+        start_y: float = 0.0,
+        end_x: float = 0.5,
+        end_y: float = 1.0,
+    ) -> Mask: ...
+    def radial_mask(
+        self,
+        image: Node,
+        *,
+        center_x: float = 0.5,
+        center_y: float = 0.5,
+        radius_x: float = 0.25,
+        radius_y: float = 0.25,
+        feather: float = 0.5,
+    ) -> Mask: ...
+    def combine_masks(
+        self,
+        left: Mask,
+        right: Mask,
+        *,
+        operation: str = "multiply",
+    ) -> Mask: ...
     def blend(self, base: Node, adjusted: Node, mask: Mask) -> Node: ...
     def selective_color(
         self,

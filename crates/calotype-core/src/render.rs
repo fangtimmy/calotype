@@ -12,7 +12,7 @@ use crate::color::{
     lms_to_rec2020_matrix, oklab_to_lms_matrix, rec2020_luminance_weights, rec2020_to,
     rec2020_to_lms_matrix,
 };
-use crate::graph::{ColorSpace, Graph, MAX_TONE_CURVE_POINTS, MaskId, Node, NodeId};
+use crate::graph::{ColorSpace, Graph, MAX_TONE_CURVE_POINTS, MaskCombineOp, MaskId, Node, NodeId};
 use crate::source::synthetic_pattern;
 use crate::{Error, Result};
 
@@ -230,6 +230,9 @@ struct GpuRenderer {
     three_way_grade: Kernel,
     selective_color: Kernel,
     luminance_range_mask: Kernel,
+    linear_gradient_mask: Kernel,
+    radial_mask: Kernel,
+    mask_combine: Kernel,
     blend: Kernel,
     output: Kernel,
     source_cache: Mutex<Option<(u64, GpuImage)>>,
@@ -278,6 +281,9 @@ impl GpuRenderer {
         let three_way_grade = Kernel::three_way_grade(&device);
         let selective_color = Kernel::selective_color(&device);
         let luminance_range_mask = Kernel::luminance_range_mask(&device);
+        let linear_gradient_mask = Kernel::linear_gradient_mask(&device);
+        let radial_mask = Kernel::radial_mask(&device);
+        let mask_combine = Kernel::mask_combine(&device);
         let blend = Kernel::blend(&device);
         let output = Kernel::output(&device);
 
@@ -294,6 +300,9 @@ impl GpuRenderer {
             three_way_grade,
             selective_color,
             luminance_range_mask,
+            linear_gradient_mask,
+            radial_mask,
+            mask_combine,
             blend,
             output,
             source_cache: Mutex::new(None),
@@ -487,7 +496,10 @@ impl GpuRenderer {
                 let source = self.evaluate_image(context, *input)?;
                 self.apply_selective_color(&source, *settings)
             }
-            Node::LuminanceRangeMask { .. } => {
+            Node::LuminanceRangeMask { .. }
+            | Node::LinearGradientMask { .. }
+            | Node::RadialMask { .. }
+            | Node::MaskCombine { .. } => {
                 Err(Error::render("mask node cannot be evaluated as an image"))
             }
             Node::Output { .. } => {
@@ -506,11 +518,30 @@ impl GpuRenderer {
         if let Some(cached) = context.cache.get(&node) {
             return Ok(cached.clone());
         }
-        let Node::LuminanceRangeMask { input, settings } = context.graph.node(node)? else {
-            return Err(Error::render("node is not a luminance range mask"));
+        let image = match context.graph.node(node)? {
+            Node::LuminanceRangeMask { input, settings } => {
+                let source = self.evaluate_image(context, *input)?;
+                self.apply_luminance_range_mask(&source, *settings)?
+            }
+            Node::LinearGradientMask { settings, .. } => {
+                let (width, height) = context.graph.mask_dimensions(mask)?;
+                self.apply_linear_gradient_mask(width, height, *settings)
+            }
+            Node::RadialMask { settings, .. } => {
+                let (width, height) = context.graph.mask_dimensions(mask)?;
+                self.apply_radial_mask(width, height, *settings)
+            }
+            Node::MaskCombine {
+                left,
+                right,
+                operation,
+            } => {
+                let left = self.evaluate_mask(context, *left)?;
+                let right = self.evaluate_mask(context, *right)?;
+                self.apply_mask_combine(&left, &right, *operation)
+            }
+            _ => return Err(Error::render("node is not a mask node")),
         };
-        let source = self.evaluate_image(context, *input)?;
-        let image = self.apply_luminance_range_mask(&source, *settings)?;
         if context.shared.contains(&node) {
             context.cache.insert(node, image.clone());
         }
@@ -960,6 +991,151 @@ impl GpuRenderer {
         Ok(destination)
     }
 
+    fn apply_linear_gradient_mask(
+        &self,
+        width: u32,
+        height: u32,
+        settings: crate::LinearGradientMaskSettings,
+    ) -> GpuImage {
+        let destination = self.create_float_texture(width, height, "linear gradient mask");
+        let params = LinearGradientMaskParams {
+            start: [settings.start_x, settings.start_y],
+            end: [settings.end_x, settings.end_y],
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("linear gradient mask parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("linear gradient mask bind group"),
+            layout: &self.linear_gradient_mask.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: param_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(
+            &self.linear_gradient_mask,
+            &bind_group,
+            width,
+            height,
+            "linear gradient mask",
+        );
+        destination
+    }
+
+    fn apply_radial_mask(
+        &self,
+        width: u32,
+        height: u32,
+        settings: crate::RadialMaskSettings,
+    ) -> GpuImage {
+        let destination = self.create_float_texture(width, height, "radial mask");
+        let params = RadialMaskParams {
+            center: [settings.center_x, settings.center_y],
+            radii: [settings.radius_x, settings.radius_y],
+            feather: settings.feather,
+            _padding: [0.0; 3],
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("radial mask parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("radial mask bind group"),
+            layout: &self.radial_mask.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: param_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(&self.radial_mask, &bind_group, width, height, "radial mask");
+        destination
+    }
+
+    fn apply_mask_combine(
+        &self,
+        left: &GpuImage,
+        right: &GpuImage,
+        operation: MaskCombineOp,
+    ) -> GpuImage {
+        let destination = self.create_float_texture(left.width, left.height, "mask combine");
+        let params = MaskCombineParams {
+            operation: operation.shader_id(),
+            _padding: [0; 3],
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("mask combine parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let left_view = left
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let right_view = right
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mask combine bind group"),
+            layout: &self.mask_combine.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&left_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&right_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: param_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(
+            &self.mask_combine,
+            &bind_group,
+            left.width,
+            left.height,
+            "mask combine",
+        );
+        destination
+    }
+
     fn apply_blend(
         &self,
         base: &GpuImage,
@@ -1186,8 +1362,14 @@ fn count_node_references(
             count_node_references(graph, *adjusted, counts)?;
             count_node_references(graph, mask.node_id(), counts)?;
         }
-        Node::LuminanceRangeMask { input, .. } => {
+        Node::LuminanceRangeMask { input, .. }
+        | Node::LinearGradientMask { input, .. }
+        | Node::RadialMask { input, .. } => {
             count_node_references(graph, *input, counts)?;
+        }
+        Node::MaskCombine { left, right, .. } => {
+            count_node_references(graph, left.node_id(), counts)?;
+            count_node_references(graph, right.node_id(), counts)?;
         }
         Node::Output { .. } => {}
     }
@@ -1362,6 +1544,59 @@ impl Kernel {
         )
     }
 
+    fn linear_gradient_mask(device: &wgpu::Device) -> Self {
+        let label = "linear gradient mask";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                storage_texture_entry(0, wgpu::TextureFormat::Rgba32Float),
+                uniform_entry(1),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            include_str!("shaders/linear_gradient_mask.wgsl"),
+            bind_group_layout,
+        )
+    }
+
+    fn radial_mask(device: &wgpu::Device) -> Self {
+        let label = "radial mask";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                storage_texture_entry(0, wgpu::TextureFormat::Rgba32Float),
+                uniform_entry(1),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            include_str!("shaders/radial_mask.wgsl"),
+            bind_group_layout,
+        )
+    }
+
+    fn mask_combine(device: &wgpu::Device) -> Self {
+        let label = "mask combine";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                texture_entry(1, false),
+                storage_texture_entry(2, wgpu::TextureFormat::Rgba32Float),
+                uniform_entry(3),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            include_str!("shaders/mask_combine.wgsl"),
+            bind_group_layout,
+        )
+    }
+
     fn blend(device: &wgpu::Device) -> Self {
         let label = "masked blend";
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1510,6 +1745,29 @@ struct LuminanceRangeMaskParams {
     high_ev: f32,
     feather_ev: f32,
     _padding: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LinearGradientMaskParams {
+    start: [f32; 2],
+    end: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct RadialMaskParams {
+    center: [f32; 2],
+    radii: [f32; 2],
+    feather: f32,
+    _padding: [f32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MaskCombineParams {
+    operation: u32,
+    _padding: [u32; 3],
 }
 
 #[repr(C)]
@@ -1664,8 +1922,9 @@ fn extent(width: u32, height: u32) -> wgpu::Extent3d {
 mod tests {
     use super::{Engine, Frame, encode_icc_profile, srgb_decode, target_dimensions};
     use crate::{
-        BlackWhitePointSettings, ColorSpace, ColorWheelSettings, Graph, LuminanceRangeMaskSettings,
-        SelectiveColorSettings, ThreeWayGradeSettings,
+        BlackWhitePointSettings, ColorSpace, ColorWheelSettings, Graph, LinearGradientMaskSettings,
+        LuminanceRangeMaskSettings, MaskCombineOp, RadialMaskSettings, SelectiveColorSettings,
+        ThreeWayGradeSettings,
     };
 
     #[test]
@@ -2090,5 +2349,233 @@ mod tests {
             .unwrap();
         let mismatched = graph.synthetic_pattern(16, 12).unwrap();
         assert!(graph.blend(source, mismatched, mask).is_err());
+    }
+
+    #[test]
+    fn geometric_masks_follow_image_geometry_and_feather() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(600, 400).unwrap();
+        let adjusted = graph.exposure(source, 1.0).unwrap();
+        let linear = graph
+            .linear_gradient_mask(
+                source,
+                LinearGradientMaskSettings {
+                    start_x: 0.5,
+                    start_y: 0.0,
+                    end_x: 0.5,
+                    end_y: 1.0,
+                },
+            )
+            .unwrap();
+        let reversed = graph
+            .linear_gradient_mask(
+                source,
+                LinearGradientMaskSettings {
+                    start_x: 0.5,
+                    start_y: 1.0,
+                    end_x: 0.5,
+                    end_y: 0.0,
+                },
+            )
+            .unwrap();
+        let radial = graph
+            .radial_mask(
+                source,
+                RadialMaskSettings {
+                    center_x: 0.5,
+                    center_y: 0.5,
+                    radius_x: 0.25,
+                    radius_y: 0.25,
+                    feather: 0.0,
+                },
+            )
+            .unwrap();
+        let feathered = graph
+            .radial_mask(
+                source,
+                RadialMaskSettings {
+                    center_x: 0.5,
+                    center_y: 0.5,
+                    radius_x: 0.25,
+                    radius_y: 0.25,
+                    feather: 0.5,
+                },
+            )
+            .unwrap();
+
+        let neutral_output = graph.output(source, ColorSpace::Srgb).unwrap();
+        let adjusted_output = graph.output(adjusted, ColorSpace::Srgb).unwrap();
+        let linear_blend = graph.blend(source, adjusted, linear).unwrap();
+        let linear_output = graph.output(linear_blend, ColorSpace::Srgb).unwrap();
+        let reversed_blend = graph.blend(source, adjusted, reversed).unwrap();
+        let reversed_output = graph.output(reversed_blend, ColorSpace::Srgb).unwrap();
+        let radial_blend = graph.blend(source, adjusted, radial).unwrap();
+        let radial_output = graph.output(radial_blend, ColorSpace::Srgb).unwrap();
+        let feathered_blend = graph.blend(source, adjusted, feathered).unwrap();
+        let feathered_output = graph.output(feathered_blend, ColorSpace::Srgb).unwrap();
+
+        let neutral = engine.render(&graph, neutral_output, None).unwrap();
+        let adjusted = engine.render(&graph, adjusted_output, None).unwrap();
+        let linear = engine.render(&graph, linear_output, None).unwrap();
+        let reversed = engine.render(&graph, reversed_output, None).unwrap();
+        let radial = engine.render(&graph, radial_output, None).unwrap();
+        let feathered = engine.render(&graph, feathered_output, None).unwrap();
+
+        assert_eq!(pixel(&linear, 300, 0), pixel(&neutral, 300, 0));
+        assert_eq!(pixel(&linear, 300, 399), pixel(&adjusted, 300, 399));
+        assert_eq!(pixel(&reversed, 300, 0), pixel(&adjusted, 300, 0));
+        assert_eq!(pixel(&reversed, 300, 399), pixel(&neutral, 300, 399));
+        assert_eq!(pixel(&radial, 300, 200), pixel(&adjusted, 300, 200));
+        assert_eq!(pixel(&radial, 590, 10), pixel(&neutral, 590, 10));
+        assert_eq!(pixel(&radial, 390, 200), pixel(&adjusted, 390, 200));
+        assert_eq!(pixel(&radial, 410, 200), pixel(&neutral, 410, 200));
+        assert_eq!(pixel(&radial, 300, 290), pixel(&adjusted, 300, 290));
+        assert_eq!(pixel(&radial, 300, 310), pixel(&neutral, 300, 310));
+        assert_ne!(pixel(&feathered, 400, 200), pixel(&neutral, 400, 200));
+        assert_ne!(pixel(&feathered, 400, 200), pixel(&adjusted, 400, 200));
+    }
+
+    #[test]
+    fn mask_combine_operations_cover_typed_boundaries() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(600, 400).unwrap();
+        let adjusted = graph.exposure(source, 1.0).unwrap();
+        let full = graph
+            .luminance_range_mask(
+                source,
+                LuminanceRangeMaskSettings {
+                    low_ev: -30.0,
+                    high_ev: 30.0,
+                    feather_ev: 0.0,
+                },
+            )
+            .unwrap();
+        let empty = graph
+            .luminance_range_mask(
+                source,
+                LuminanceRangeMaskSettings {
+                    low_ev: 8.0,
+                    high_ev: 9.0,
+                    feather_ev: 0.0,
+                },
+            )
+            .unwrap();
+
+        let multiplied = graph
+            .combine_masks(full, empty, MaskCombineOp::Multiply)
+            .unwrap();
+        let added = graph
+            .combine_masks(full, empty, MaskCombineOp::Add)
+            .unwrap();
+        let subtracted = graph
+            .combine_masks(full, empty, MaskCombineOp::Subtract)
+            .unwrap();
+        let inverted = graph
+            .combine_masks(empty, full, MaskCombineOp::Subtract)
+            .unwrap();
+
+        let neutral_output = graph.output(source, ColorSpace::Srgb).unwrap();
+        let adjusted_output = graph.output(adjusted, ColorSpace::Srgb).unwrap();
+        let multiplied_blend = graph.blend(source, adjusted, multiplied).unwrap();
+        let multiplied_output = graph.output(multiplied_blend, ColorSpace::Srgb).unwrap();
+        let added_blend = graph.blend(source, adjusted, added).unwrap();
+        let added_output = graph.output(added_blend, ColorSpace::Srgb).unwrap();
+        let subtracted_blend = graph.blend(source, adjusted, subtracted).unwrap();
+        let subtracted_output = graph.output(subtracted_blend, ColorSpace::Srgb).unwrap();
+        let inverted_blend = graph.blend(source, adjusted, inverted).unwrap();
+        let inverted_output = graph.output(inverted_blend, ColorSpace::Srgb).unwrap();
+
+        let neutral = engine.render(&graph, neutral_output, None).unwrap();
+        let adjusted = engine.render(&graph, adjusted_output, None).unwrap();
+        let multiplied = engine.render(&graph, multiplied_output, None).unwrap();
+        let added = engine.render(&graph, added_output, None).unwrap();
+        let subtracted = engine.render(&graph, subtracted_output, None).unwrap();
+        let inverted = engine.render(&graph, inverted_output, None).unwrap();
+
+        assert_eq!(multiplied.pixels, neutral.pixels);
+        assert_eq!(added.pixels, adjusted.pixels);
+        assert_eq!(subtracted.pixels, adjusted.pixels);
+        assert_eq!(inverted.pixels, neutral.pixels);
+        assert!(MaskCombineOp::parse("screen").is_err());
+    }
+
+    #[test]
+    fn geometric_masks_and_combines_validate_parameters_and_dimensions() {
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(32, 24).unwrap();
+
+        assert!(
+            graph
+                .linear_gradient_mask(
+                    source,
+                    LinearGradientMaskSettings {
+                        start_x: 0.5,
+                        start_y: 0.5,
+                        end_x: 0.5,
+                        end_y: 0.5,
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            graph
+                .radial_mask(
+                    source,
+                    RadialMaskSettings {
+                        center_x: 0.5,
+                        center_y: 0.5,
+                        radius_x: 0.0,
+                        radius_y: 0.25,
+                        feather: 0.5,
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            graph
+                .radial_mask(
+                    source,
+                    RadialMaskSettings {
+                        center_x: 0.5,
+                        center_y: 0.5,
+                        radius_x: 0.25,
+                        radius_y: 0.25,
+                        feather: 1.1,
+                    },
+                )
+                .is_err()
+        );
+
+        let first = graph.radial_mask(
+            source,
+            RadialMaskSettings {
+                center_x: 0.5,
+                center_y: 0.5,
+                radius_x: 0.25,
+                radius_y: 0.25,
+                feather: 0.5,
+            },
+        );
+        let other_source = graph.synthetic_pattern(16, 12).unwrap();
+        let second = graph.radial_mask(
+            other_source,
+            RadialMaskSettings {
+                center_x: 0.5,
+                center_y: 0.5,
+                radius_x: 0.25,
+                radius_y: 0.25,
+                feather: 0.5,
+            },
+        );
+        let (Ok(first), Ok(second)) = (first, second) else {
+            panic!("valid radial masks should be created");
+        };
+        assert!(
+            graph
+                .combine_masks(first, second, MaskCombineOp::Multiply)
+                .is_err()
+        );
     }
 }

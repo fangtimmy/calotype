@@ -202,11 +202,24 @@ Masks and alpha are scalar data:
 Masks never inherit a color space merely because they share an array layout with
 image channels.
 
-The initial `luminance_range_mask` evaluates Rec.2020 luminance in stops relative
+`luminance_range_mask` evaluates Rec.2020 luminance in stops relative
 to linear middle gray `0.18`. Values inside the `low_ev..high_ev` interval receive
 weight one. `feather_ev` creates smooth transitions below the low bound and above
 the high bound; zero feather produces hard boundaries. The mask is stored as
 scalar GPU data and is never passed through an image transfer function.
+
+Geometric masks use normalized image coordinates with the origin at the top-left
+and `y` increasing downward. `linear_gradient_mask` projects each pixel onto the
+`start -> end` axis and applies a smooth transition from weight zero at `start`
+to weight one at `end`. `radial_mask` has weight one at its center and falls to
+zero at its elliptical boundary. Its `feather` transitions symmetrically across
+both sides of that boundary. Geometric distances are normalized by the shorter
+image edge, so equal radial radii stay visually circular regardless of image
+aspect ratio.
+
+`combine_masks` keeps mask data typed. Add clamps the sum to one, multiply
+intersects coverage, and subtract clamps the left-minus-right result to zero.
+Every combined mask requires matching dimensions.
 
 `blend` mixes two image branches using that scalar weight. A zero mask returns
 the base branch exactly, a one mask returns the adjusted branch exactly, and
