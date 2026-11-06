@@ -142,6 +142,7 @@ file bytes
   -> CPU decoder
   -> normalized input representation
   -> GPU upload
+  -> GPU source resample when preview dimensions are smaller
   -> GPU graph evaluation
   -> GPU preview transform
   -> GPU readback
@@ -192,7 +193,8 @@ There is no central fixed grading pipeline. A graph is validated and compiled:
 2. Detect cycles and reject invalid connections.
 3. Resolve the requested output and prune dead branches.
 4. Determine required color transforms and output precision.
-5. Decide the working resolution or tile schedule.
+5. Separate graph definition dimensions from requested execution dimensions,
+   choosing source resampling and a full-frame or tile schedule.
 6. Query caches using node and dependency hashes.
 7. Emit GPU passes for missing work.
 8. Reuse or evict intermediates according to the memory budget.
@@ -252,6 +254,10 @@ Errors are grouped by stable, user-actionable categories:
 Errors include the failing object and the available alternatives where possible.
 They do not silently downgrade to a hidden CPU engine or a different image
 interpretation.
+
+The Python binding maps missing required adapter features to `CapabilityError`.
+An image or dispatch extent beyond the current device limit maps to
+`ImageTooLargeError`, which subclasses `CapabilityError`.
 
 ## 11. Dependency direction
 

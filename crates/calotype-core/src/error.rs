@@ -8,6 +8,10 @@ pub enum Error {
     Render(String),
     #[error("decode error: {0}")]
     Decode(String),
+    #[error("unsupported GPU capability: {0}")]
+    Capability(String),
+    #[error("image is too large for the current GPU: {0}")]
+    ImageTooLarge(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("image encoding error: {0}")]
@@ -27,5 +31,13 @@ impl Error {
 
     pub(crate) fn decode(message: impl fmt::Display) -> Self {
         Self::Decode(message.to_string())
+    }
+
+    pub(crate) fn capability(message: impl fmt::Display) -> Self {
+        Self::Capability(message.to_string())
+    }
+
+    pub(crate) fn image_too_large(message: impl fmt::Display) -> Self {
+        Self::ImageTooLarge(message.to_string())
     }
 }

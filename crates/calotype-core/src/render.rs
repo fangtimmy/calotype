@@ -21,6 +21,8 @@ use crate::{Error, Result};
 
 const COPY_ROW_ALIGNMENT: u32 = 256;
 const DEFAULT_MASK_TILE_SIZE: u32 = 1024;
+const WORKGROUP_X: u32 = 8;
+const WORKGROUP_Y: u32 = 8;
 
 #[derive(Clone, Debug)]
 pub struct AdapterInfo {
@@ -28,6 +30,79 @@ pub struct AdapterInfo {
     pub backend: String,
     pub device_type: String,
     pub driver: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct GpuCapabilities {
+    pub max_texture_dimension_2d: u32,
+    pub max_storage_buffer_binding_size: u64,
+    pub max_compute_workgroup_size_x: u32,
+    pub max_compute_workgroup_size_y: u32,
+    pub max_compute_workgroup_size_z: u32,
+    pub max_compute_invocations_per_workgroup: u32,
+    pub max_compute_workgroups_per_dimension: u32,
+    pub rgba32float_storage: bool,
+    pub r32float_storage: bool,
+    pub rgba8unorm_storage: bool,
+    pub rgba32float_filterable: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResamplingPolicy {
+    None,
+    AreaAverage,
+    Procedural,
+    Mixed,
+}
+
+impl ResamplingPolicy {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::AreaAverage => "area-average",
+            Self::Procedural => "procedural",
+            Self::Mixed => "mixed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RenderDiagnostics {
+    pub definition_width: u32,
+    pub definition_height: u32,
+    pub execution_width: u32,
+    pub execution_height: u32,
+    pub resampling_policy: ResamplingPolicy,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RenderPlan {
+    execution: (u32, u32),
+    diagnostics: RenderDiagnostics,
+}
+
+impl RenderPlan {
+    fn new(
+        graph: &Graph,
+        root: NodeId,
+        long_edge: Option<u32>,
+        capabilities: &GpuCapabilities,
+    ) -> Result<Self> {
+        let definition = graph.image_dimensions(root)?;
+        let execution = target_dimensions(definition.0, definition.1, long_edge)?;
+        capabilities.validate_render_dimensions(definition, execution)?;
+        let resampling_policy = source_resampling_policy(graph, root, definition, execution)?;
+        Ok(Self {
+            execution,
+            diagnostics: RenderDiagnostics {
+                definition_width: definition.0,
+                definition_height: definition.1,
+                execution_width: execution.0,
+                execution_height: execution.1,
+                resampling_policy,
+            },
+        })
+    }
 }
 
 pub struct Engine {
@@ -45,6 +120,10 @@ impl Engine {
         &self.renderer.adapter_info
     }
 
+    pub fn capabilities(&self) -> &GpuCapabilities {
+        &self.renderer.capabilities
+    }
+
     pub fn render(&self, graph: &Graph, output: NodeId, long_edge: Option<u32>) -> Result<Frame> {
         self.renderer.render(graph, output, long_edge)
     }
@@ -56,6 +135,7 @@ pub struct Frame {
     color_space: ColorSpace,
     pixels: Vec<u8>,
     render_time_ms: f64,
+    diagnostics: RenderDiagnostics,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -92,6 +172,10 @@ impl Frame {
 
     pub fn render_time_ms(&self) -> f64 {
         self.render_time_ms
+    }
+
+    pub fn diagnostics(&self) -> RenderDiagnostics {
+        self.diagnostics
     }
 
     pub fn stats(&self) -> FrameStats {
@@ -226,6 +310,8 @@ struct GpuRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     adapter_info: AdapterInfo,
+    capabilities: GpuCapabilities,
+    downsample: Kernel,
     exposure: Kernel,
     color_matrix: Kernel,
     contrast: Kernel,
@@ -244,6 +330,145 @@ struct GpuRenderer {
     masked_exposure: Kernel,
     output: Kernel,
     source_cache: Mutex<Option<(u64, GpuImage)>>,
+    #[cfg(test)]
+    allocations: Mutex<Vec<TextureAllocation>>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug)]
+struct TextureAllocation {
+    label: String,
+    width: u32,
+    height: u32,
+}
+
+impl GpuCapabilities {
+    fn query(adapter: &wgpu::Adapter) -> Result<Self> {
+        let limits = adapter.limits();
+        let rgba32float = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba32Float);
+        let r32float = adapter.get_texture_format_features(wgpu::TextureFormat::R32Float);
+        let rgba8unorm = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba8Unorm);
+        require_format_usages(
+            "Rgba32Float",
+            rgba32float,
+            wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::COPY_DST,
+        )?;
+        require_format_usages(
+            "R32Float",
+            r32float,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+        )?;
+        require_format_usages(
+            "Rgba8Unorm",
+            rgba8unorm,
+            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        )?;
+        let capabilities = Self {
+            max_texture_dimension_2d: limits.max_texture_dimension_2d,
+            max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
+            max_compute_workgroup_size_x: limits.max_compute_workgroup_size_x,
+            max_compute_workgroup_size_y: limits.max_compute_workgroup_size_y,
+            max_compute_workgroup_size_z: limits.max_compute_workgroup_size_z,
+            max_compute_invocations_per_workgroup: limits.max_compute_invocations_per_workgroup,
+            max_compute_workgroups_per_dimension: limits.max_compute_workgroups_per_dimension,
+            rgba32float_storage: rgba32float
+                .allowed_usages
+                .contains(wgpu::TextureUsages::STORAGE_BINDING),
+            r32float_storage: r32float
+                .allowed_usages
+                .contains(wgpu::TextureUsages::STORAGE_BINDING),
+            rgba8unorm_storage: rgba8unorm
+                .allowed_usages
+                .contains(wgpu::TextureUsages::STORAGE_BINDING),
+            rgba32float_filterable: rgba32float
+                .flags
+                .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE),
+        };
+        capabilities.validate_required()?;
+        Ok(capabilities)
+    }
+
+    fn validate_required(&self) -> Result<()> {
+        if self.max_texture_dimension_2d == 0 {
+            return Err(Error::capability(
+                "adapter reports a zero 2D texture dimension limit",
+            ));
+        }
+        if self.max_compute_workgroup_size_x < WORKGROUP_X
+            || self.max_compute_workgroup_size_y < WORKGROUP_Y
+            || self.max_compute_workgroup_size_z < 1
+            || self.max_compute_invocations_per_workgroup < WORKGROUP_X * WORKGROUP_Y
+        {
+            return Err(Error::capability(format!(
+                "adapter compute workgroup limits are insufficient for the {WORKGROUP_X}x{WORKGROUP_Y} shader workgroup"
+            )));
+        }
+        if self.max_compute_workgroups_per_dimension == 0 {
+            return Err(Error::capability(
+                "adapter does not support compute dispatch groups",
+            ));
+        }
+        if !self.rgba32float_storage {
+            return Err(Error::capability(
+                "adapter does not support Rgba32Float storage textures required for scene-linear image processing",
+            ));
+        }
+        if !self.r32float_storage {
+            return Err(Error::capability(
+                "adapter does not support R32Float storage textures required for typed masks",
+            ));
+        }
+        if !self.rgba8unorm_storage {
+            return Err(Error::capability(
+                "adapter does not support Rgba8Unorm storage textures required for output encoding",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_render_dimensions(
+        &self,
+        definition: (u32, u32),
+        execution: (u32, u32),
+    ) -> Result<()> {
+        for (label, (width, height)) in [("source", definition), ("render execution", execution)] {
+            if width > self.max_texture_dimension_2d || height > self.max_texture_dimension_2d {
+                return Err(Error::image_too_large(format!(
+                    "{label} dimensions {width}x{height} exceed the adapter maximum texture dimension {}; use an image within that limit until tiled execution is available",
+                    self.max_texture_dimension_2d
+                )));
+            }
+        }
+
+        let (dispatch_x, dispatch_y) =
+            workgroups(execution.0, execution.1, WORKGROUP_X, WORKGROUP_Y);
+        if dispatch_x > self.max_compute_workgroups_per_dimension
+            || dispatch_y > self.max_compute_workgroups_per_dimension
+        {
+            return Err(Error::image_too_large(format!(
+                "render execution dimensions {}x{} require {dispatch_x}x{dispatch_y} compute workgroups, above the adapter limit {}",
+                execution.0, execution.1, self.max_compute_workgroups_per_dimension
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn require_format_usages(
+    format: &str,
+    features: wgpu::TextureFormatFeatures,
+    required: wgpu::TextureUsages,
+) -> Result<()> {
+    let missing = required.difference(features.allowed_usages);
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::capability(format!(
+            "adapter does not support required {format} texture usages: {missing:?}"
+        )))
+    }
 }
 
 impl GpuRenderer {
@@ -271,16 +496,22 @@ impl GpuRenderer {
                 info.driver_info
             },
         };
+        let capabilities = GpuCapabilities::query(&adapter)?;
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("calotype device"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
+            required_limits: adapter.limits(),
             memory_hints: wgpu::MemoryHints::Performance,
             ..Default::default()
         }))
-        .map_err(|error| Error::render(format!("failed to create GPU device: {error}")))?;
+        .map_err(|error| {
+            Error::capability(format!(
+                "failed to create a GPU device with the adapter's reported limits: {error}"
+            ))
+        })?;
 
+        let downsample = Kernel::downsample(&device);
         let exposure = Kernel::exposure(&device);
         let color_matrix = Kernel::color_matrix(&device);
         let contrast = Kernel::contrast(&device);
@@ -304,6 +535,8 @@ impl GpuRenderer {
             device,
             queue,
             adapter_info,
+            capabilities,
+            downsample,
             exposure,
             color_matrix,
             contrast,
@@ -322,6 +555,8 @@ impl GpuRenderer {
             masked_exposure,
             output,
             source_cache: Mutex::new(None),
+            #[cfg(test)]
+            allocations: Mutex::new(Vec::new()),
         })
     }
 
@@ -338,20 +573,22 @@ impl GpuRenderer {
     ) -> Result<Frame> {
         let started = Instant::now();
         let (input, color_space) = graph.output_node(output)?;
-        let (source_width, source_height) = graph.image_dimensions(input)?;
-        let (width, height) = target_dimensions(source_width, source_height, long_edge)?;
+        let plan = RenderPlan::new(graph, input, long_edge, &self.capabilities)?;
+        let (width, height) = plan.execution;
 
-        let mut context = RenderContext::new(graph, input, mask_tile_size)?;
+        let mut context = RenderContext::new(graph, input, plan.execution, mask_tile_size)?;
         let input_image = self.evaluate_image(&mut context, input)?;
+        if (input_image.width, input_image.height) != plan.execution {
+            return Err(Error::render(format!(
+                "graph produced {}x{}; expected planned execution size {}x{}",
+                input_image.width, input_image.height, width, height
+            )));
+        }
         let output_texture = self.create_output_texture(width, height);
         let output_view = output_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         let matrix = rec2020_to(color_space);
         let params = OutputParams {
-            target_width: width,
-            target_height: height,
-            _padding0: 0,
-            _padding1: 0,
             matrix_0: [matrix[0][0], matrix[0][1], matrix[0][2], 0.0],
             matrix_1: [matrix[1][0], matrix[1][1], matrix[1][2], 0.0],
             matrix_2: [matrix[2][0], matrix[2][1], matrix[2][2], 0.0],
@@ -409,7 +646,7 @@ impl GpuRenderer {
             });
             pass.set_pipeline(&self.output.pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
-            let (x, y) = workgroups(width, height, 8, 8);
+            let (x, y) = workgroups(width, height, WORKGROUP_X, WORKGROUP_Y);
             pass.dispatch_workgroups(x, y, 1);
         }
         encoder.copy_texture_to_buffer(
@@ -469,6 +706,7 @@ impl GpuRenderer {
             color_space,
             pixels,
             render_time_ms: started.elapsed().as_secs_f64() * 1000.0,
+            diagnostics: plan.diagnostics,
         })
     }
 
@@ -479,11 +717,19 @@ impl GpuRenderer {
 
         let graph = context.graph;
         let image = match graph.node(node)? {
-            Node::Synthetic { width, height } => {
-                let pixels = synthetic_pattern(*width, *height);
-                self.upload_source(*width, *height, &pixels)
+            Node::Synthetic { .. } => {
+                let (width, height) = context.execution;
+                let pixels = synthetic_pattern(width, height);
+                self.upload_source(width, height, &pixels)
             }
-            Node::Decoded { image } => self.decoded_source(image),
+            Node::Decoded { image } => {
+                let source = self.decoded_source(image)?;
+                if (source.width, source.height) == context.execution {
+                    Ok(source)
+                } else {
+                    self.apply_area_downsample(&source, context.execution)
+                }
+            }
             Node::Exposure { input, ev } => {
                 let source = self.evaluate_image(context, *input)?;
                 self.apply_exposure(&source, *ev)
@@ -562,11 +808,11 @@ impl GpuRenderer {
                 self.apply_luminance_range_mask(&source, *settings)?
             }
             Node::LinearGradientMask { settings, .. } => {
-                let (width, height) = context.graph.mask_dimensions(mask)?;
+                let (width, height) = context.execution;
                 self.apply_linear_gradient_mask(width, height, *settings)
             }
             Node::RadialMask { settings, .. } => {
-                let (width, height) = context.graph.mask_dimensions(mask)?;
+                let (width, height) = context.execution;
                 self.apply_radial_mask(width, height, *settings)
             }
             Node::ColorRangeMask { input, settings } => {
@@ -574,7 +820,7 @@ impl GpuRenderer {
                 self.apply_color_range_mask(&source, *settings)
             }
             Node::BrushMask { settings, .. } => {
-                let (width, height) = context.graph.mask_dimensions(mask)?;
+                let (width, height) = context.execution;
                 self.apply_brush_mask(width, height, settings)
             }
             Node::MaskBlur { input, settings } => {
@@ -652,6 +898,8 @@ impl GpuRenderer {
         pixels: &[f32],
         label: &str,
     ) -> Result<GpuImage> {
+        #[cfg(test)]
+        self.record_allocation(label, width, height);
         let row_bytes = width
             .checked_mul(16)
             .ok_or_else(|| Error::render("source row size overflow"))?;
@@ -699,6 +947,38 @@ impl GpuRenderer {
             width,
             height,
         })
+    }
+
+    fn apply_area_downsample(&self, source: &GpuImage, target: (u32, u32)) -> Result<GpuImage> {
+        let destination = self.create_float_texture(target.0, target.1, "preview downsample");
+        let source_view = source
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("preview downsample bind group"),
+            layout: &self.downsample.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+            ],
+        });
+        self.dispatch(
+            &self.downsample,
+            &bind_group,
+            target.0,
+            target.1,
+            "preview downsample",
+        );
+        Ok(destination)
     }
 
     fn apply_exposure(&self, source: &GpuImage, ev: f32) -> Result<GpuImage> {
@@ -1445,7 +1725,12 @@ impl GpuRenderer {
                 });
                 pass.set_pipeline(&self.mask_blur.pipeline);
                 pass.set_bind_group(0, &bind_group, &[]);
-                let (x, y) = workgroups(tile.output_size[0], tile.output_size[1], 8, 8);
+                let (x, y) = workgroups(
+                    tile.output_size[0],
+                    tile.output_size[1],
+                    WORKGROUP_X,
+                    WORKGROUP_Y,
+                );
                 pass.dispatch_workgroups(x, y, 1);
             }
             param_buffers.push(param_buffer);
@@ -1724,13 +2009,15 @@ impl GpuRenderer {
             });
             pass.set_pipeline(&kernel.pipeline);
             pass.set_bind_group(0, bind_group, &[]);
-            let (x, y) = workgroups(width, height, 8, 8);
+            let (x, y) = workgroups(width, height, WORKGROUP_X, WORKGROUP_Y);
             pass.dispatch_workgroups(x, y, 1);
         }
         self.queue.submit(Some(encoder.finish()));
     }
 
     fn create_float_texture(&self, width: u32, height: u32, label: &str) -> GpuImage {
+        #[cfg(test)]
+        self.record_allocation(label, width, height);
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: extent(width, height),
@@ -1749,6 +2036,8 @@ impl GpuRenderer {
     }
 
     fn create_mask_texture(&self, width: u32, height: u32, label: &str) -> GpuMask {
+        #[cfg(test)]
+        self.record_allocation(label, width, height);
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: extent(width, height),
@@ -1767,6 +2056,8 @@ impl GpuRenderer {
     }
 
     fn create_output_texture(&self, width: u32, height: u32) -> wgpu::Texture {
+        #[cfg(test)]
+        self.record_allocation("encoded output", width, height);
         self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("encoded output"),
             size: extent(width, height),
@@ -1777,6 +2068,28 @@ impl GpuRenderer {
             usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         })
+    }
+
+    #[cfg(test)]
+    fn record_allocation(&self, label: &str, width: u32, height: u32) {
+        self.allocations
+            .lock()
+            .expect("allocation log lock is not poisoned")
+            .push(TextureAllocation {
+                label: label.to_string(),
+                width,
+                height,
+            });
+    }
+
+    #[cfg(test)]
+    fn take_allocations(&self) -> Vec<TextureAllocation> {
+        std::mem::take(
+            &mut *self
+                .allocations
+                .lock()
+                .expect("allocation log lock is not poisoned"),
+        )
     }
 }
 
@@ -1796,6 +2109,7 @@ struct GpuMask {
 
 struct RenderContext<'a> {
     graph: &'a Graph,
+    execution: (u32, u32),
     shared: HashSet<NodeId>,
     image_cache: HashMap<NodeId, GpuImage>,
     mask_cache: HashMap<NodeId, GpuMask>,
@@ -1803,7 +2117,12 @@ struct RenderContext<'a> {
 }
 
 impl<'a> RenderContext<'a> {
-    fn new(graph: &'a Graph, root: NodeId, mask_tile_size: Option<u32>) -> Result<Self> {
+    fn new(
+        graph: &'a Graph,
+        root: NodeId,
+        execution: (u32, u32),
+        mask_tile_size: Option<u32>,
+    ) -> Result<Self> {
         let mut counts = HashMap::new();
         count_node_references(graph, root, &mut counts)?;
         let shared = counts
@@ -1812,12 +2131,72 @@ impl<'a> RenderContext<'a> {
             .collect();
         Ok(Self {
             graph,
+            execution,
             shared,
             image_cache: HashMap::new(),
             mask_cache: HashMap::new(),
             mask_tile_size,
         })
     }
+}
+
+#[derive(Default)]
+struct SourceKinds {
+    decoded: bool,
+    synthetic: bool,
+}
+
+fn source_resampling_policy(
+    graph: &Graph,
+    root: NodeId,
+    definition: (u32, u32),
+    execution: (u32, u32),
+) -> Result<ResamplingPolicy> {
+    if definition == execution {
+        return Ok(ResamplingPolicy::None);
+    }
+
+    let mut sources = SourceKinds::default();
+    collect_source_kinds(graph, root, &mut sources)?;
+    match (sources.decoded, sources.synthetic) {
+        (true, false) => Ok(ResamplingPolicy::AreaAverage),
+        (false, true) => Ok(ResamplingPolicy::Procedural),
+        (true, true) => Ok(ResamplingPolicy::Mixed),
+        (false, false) => Err(Error::render("graph has no image source")),
+    }
+}
+
+fn collect_source_kinds(graph: &Graph, node: NodeId, sources: &mut SourceKinds) -> Result<()> {
+    match graph.node(node)? {
+        Node::Synthetic { .. } => sources.synthetic = true,
+        Node::Decoded { .. } => sources.decoded = true,
+        Node::Exposure { input, .. }
+        | Node::ColorMatrix { input, .. }
+        | Node::Contrast { input, .. }
+        | Node::LogToneCurve { input, .. }
+        | Node::BlackWhitePoint { input, .. }
+        | Node::ThreeWayGrade { input, .. }
+        | Node::SelectiveColor { input, .. } => collect_source_kinds(graph, *input, sources)?,
+        Node::Blend { base, adjusted, .. } => {
+            collect_source_kinds(graph, *base, sources)?;
+            collect_source_kinds(graph, *adjusted, sources)?;
+        }
+        Node::LuminanceRangeMask { input, .. }
+        | Node::LinearGradientMask { input, .. }
+        | Node::RadialMask { input, .. }
+        | Node::ColorRangeMask { input, .. }
+        | Node::BrushMask { input, .. } => collect_source_kinds(graph, *input, sources)?,
+        Node::MaskBlur { input, .. } => {
+            collect_source_kinds(graph, input.node_id(), sources)?;
+        }
+        Node::MaskInvert { input } => collect_source_kinds(graph, input.node_id(), sources)?,
+        Node::MaskCombine { left, right, .. } => {
+            collect_source_kinds(graph, left.node_id(), sources)?;
+            collect_source_kinds(graph, right.node_id(), sources)?;
+        }
+        Node::Output { .. } => {}
+    }
+    Ok(())
 }
 
 fn count_node_references(
@@ -1879,6 +2258,23 @@ struct Kernel {
 }
 
 impl Kernel {
+    fn downsample(device: &wgpu::Device) -> Self {
+        let label = "preview downsample";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                storage_texture_entry(1, wgpu::TextureFormat::Rgba32Float),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            include_str!("shaders/downsample.wgsl"),
+            bind_group_layout,
+        )
+    }
+
     fn exposure(device: &wgpu::Device) -> Self {
         let label = "exposure";
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2448,10 +2844,6 @@ struct SelectiveColorUniform {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct OutputParams {
-    target_width: u32,
-    target_height: u32,
-    _padding0: u32,
-    _padding1: u32,
     matrix_0: [f32; 4],
     matrix_1: [f32; 4],
     matrix_2: [f32; 4],
@@ -2633,10 +3025,16 @@ fn extent(width: u32, height: u32) -> wgpu::Extent3d {
 
 #[cfg(test)]
 mod tests {
-    use super::{Engine, Frame, encode_icc_profile, srgb_decode, target_dimensions};
+    use std::sync::Arc;
+
+    use super::{
+        Engine, Frame, GpuCapabilities, RenderDiagnostics, ResamplingPolicy, encode_icc_profile,
+        srgb_decode, target_dimensions,
+    };
+    use crate::source::Image;
     use crate::{
         BlackWhitePointSettings, BrushMaskSettings, BrushStroke, ColorRangeMaskSettings,
-        ColorSpace, ColorWheelSettings, Graph, LinearGradientMaskSettings,
+        ColorSpace, ColorWheelSettings, Error, Graph, LinearGradientMaskSettings,
         LuminanceRangeMaskSettings, MaskBlurSettings, MaskCombineOp, NodeId, RadialMaskSettings,
         SelectiveColorSettings, ThreeWayGradeSettings,
     };
@@ -2652,6 +3050,366 @@ mod tests {
             (500, 800)
         );
         assert_eq!(target_dimensions(320, 200, Some(800)).unwrap(), (320, 200));
+        assert_eq!(
+            target_dimensions(6000, 4000, Some(2048)).unwrap(),
+            (2048, 1365)
+        );
+        assert_eq!(
+            target_dimensions(4000, 6000, Some(2048)).unwrap(),
+            (1365, 2048)
+        );
+        assert_eq!(
+            target_dimensions(6000, 6000, Some(2048)).unwrap(),
+            (2048, 2048)
+        );
+    }
+
+    fn test_capabilities(max_texture_dimension_2d: u32) -> GpuCapabilities {
+        GpuCapabilities {
+            max_texture_dimension_2d,
+            max_storage_buffer_binding_size: u64::MAX,
+            max_compute_workgroup_size_x: 256,
+            max_compute_workgroup_size_y: 256,
+            max_compute_workgroup_size_z: 64,
+            max_compute_invocations_per_workgroup: 256,
+            max_compute_workgroups_per_dimension: 65_535,
+            rgba32float_storage: true,
+            r32float_storage: true,
+            rgba8unorm_storage: true,
+            rgba32float_filterable: false,
+        }
+    }
+
+    #[test]
+    fn capability_gate_rejects_images_above_adapter_texture_limit() {
+        let capabilities = test_capabilities(64);
+        let error = capabilities
+            .validate_render_dimensions((65, 32), (32, 16))
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::ImageTooLarge(message) if message.contains("maximum texture dimension 64"))
+        );
+    }
+
+    #[test]
+    fn capability_gate_rejects_missing_storage_formats_and_workgroups() {
+        let mut capabilities = test_capabilities(16_384);
+        capabilities.rgba32float_storage = false;
+        assert!(matches!(
+            capabilities.validate_required(),
+            Err(Error::Capability(message)) if message.contains("Rgba32Float")
+        ));
+
+        let mut capabilities = test_capabilities(16_384);
+        capabilities.max_compute_invocations_per_workgroup = 32;
+        assert!(matches!(
+            capabilities.validate_required(),
+            Err(Error::Capability(message)) if message.contains("workgroup")
+        ));
+    }
+
+    #[test]
+    fn capability_gate_rejects_large_images_before_texture_allocation() {
+        let engine = Engine::new().unwrap();
+        let limit = engine.capabilities().max_texture_dimension_2d;
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(limit + 1, 2).unwrap();
+        let output = graph.output(source, ColorSpace::Srgb).unwrap();
+
+        engine.renderer.take_allocations();
+        let error = match engine.render(&graph, output, None) {
+            Ok(_) => panic!("oversized image unexpectedly rendered"),
+            Err(error) => error,
+        };
+
+        assert!(matches!(
+            error,
+            Error::ImageTooLarge(message) if message.contains("maximum texture dimension")
+        ));
+        assert!(engine.renderer.take_allocations().is_empty());
+    }
+
+    fn test_image(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [f32; 4]) -> Arc<Image> {
+        let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
+        for y in 0..height {
+            for x in 0..width {
+                pixels.extend_from_slice(&pixel(x, y));
+            }
+        }
+        Arc::new(Image::new(width, height, pixels).unwrap())
+    }
+
+    fn solid_image(width: u32, height: u32, rgb: [f32; 3]) -> Arc<Image> {
+        test_image(width, height, move |_, _| [rgb[0], rgb[1], rgb[2], 1.0])
+    }
+
+    #[test]
+    fn preview_area_downsample_removes_high_frequency_aliasing() {
+        let engine = Engine::new().unwrap();
+        let source_image = test_image(8, 8, |x, y| {
+            let value = ((x + y) % 2) as f32;
+            [value, value, value, 1.0]
+        });
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(source_image);
+        let output = graph.output(source, ColorSpace::Srgb).unwrap();
+
+        let frame = engine.render(&graph, output, Some(4)).unwrap();
+
+        assert_eq!((frame.width(), frame.height()), (4, 4));
+        assert_eq!(
+            frame.diagnostics().resampling_policy,
+            ResamplingPolicy::AreaAverage
+        );
+        let expected = srgb_encode(0.5);
+        for y in 0..4 {
+            for x in 0..4 {
+                let pixel = pixel(&frame, x, y);
+                assert!(pixel[..3].iter().all(|value| value.abs_diff(expected) <= 2));
+                assert_eq!(pixel[3], 255);
+            }
+        }
+    }
+
+    #[test]
+    fn preview_area_downsample_preserves_impulse_energy() {
+        let engine = Engine::new().unwrap();
+        let source_image = test_image(8, 8, |x, y| {
+            if (x, y) == (3, 5) {
+                [1.0, 1.0, 1.0, 1.0]
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            }
+        });
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(source_image);
+        let output = graph.output(source, ColorSpace::Srgb).unwrap();
+
+        let frame = engine.render(&graph, output, Some(4)).unwrap();
+        let linear_sum: f32 = frame
+            .pixels
+            .chunks_exact(4)
+            .map(|pixel| srgb_decode(pixel[0]))
+            .sum();
+
+        assert!((linear_sum - 0.25).abs() < 0.01);
+        assert_eq!(pixel(&frame, 1, 2)[0], srgb_encode(0.25));
+    }
+
+    #[test]
+    fn preview_and_full_resolution_keep_normalized_mask_edges_aligned() {
+        let engine = Engine::new().unwrap();
+        let source_image = solid_image(96, 64, [0.18, 0.18, 0.18]);
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(source_image);
+        let adjusted = graph.exposure(source, 1.0).unwrap();
+        let mask = graph
+            .linear_gradient_mask(
+                source,
+                LinearGradientMaskSettings {
+                    start_x: 0.25,
+                    start_y: 0.5,
+                    end_x: 0.75,
+                    end_y: 0.5,
+                },
+            )
+            .unwrap();
+        let blended = graph.blend(source, adjusted, mask).unwrap();
+        let neutral = graph.output(source, ColorSpace::Srgb).unwrap();
+        let bright = graph.output(adjusted, ColorSpace::Srgb).unwrap();
+        let selected = graph.output(blended, ColorSpace::Srgb).unwrap();
+
+        let full_neutral = engine.render(&graph, neutral, None).unwrap();
+        let full_bright = engine.render(&graph, bright, None).unwrap();
+        let full_selected = engine.render(&graph, selected, None).unwrap();
+        let preview_neutral = engine.render(&graph, neutral, Some(48)).unwrap();
+        let preview_bright = engine.render(&graph, bright, Some(48)).unwrap();
+        let preview_selected = engine.render(&graph, selected, Some(48)).unwrap();
+
+        for normalized_x in [0.3, 0.5, 0.7] {
+            let full_x = ((full_neutral.width() - 1) as f32 * normalized_x).round() as u32;
+            let preview_x = ((preview_neutral.width() - 1) as f32 * normalized_x).round() as u32;
+            let full_coverage =
+                blend_coverage(&full_neutral, &full_bright, &full_selected, full_x, 32);
+            let preview_coverage = blend_coverage(
+                &preview_neutral,
+                &preview_bright,
+                &preview_selected,
+                preview_x,
+                16,
+            );
+            assert!(
+                (full_coverage - preview_coverage).abs() < 0.06,
+                "normalized x={normalized_x}: full={full_coverage}, preview={preview_coverage}"
+            );
+        }
+    }
+
+    #[test]
+    fn preview_and_full_resolution_keep_hard_mask_edges_aligned() {
+        let engine = Engine::new().unwrap();
+        let source_image = solid_image(128, 64, [0.18, 0.18, 0.18]);
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(source_image);
+        let adjusted = graph.exposure(source, 1.0).unwrap();
+        let mask = graph
+            .radial_mask(
+                source,
+                RadialMaskSettings {
+                    center_x: 0.5,
+                    center_y: 0.5,
+                    radius_x: 0.25,
+                    radius_y: 0.25,
+                    feather: 0.0,
+                },
+            )
+            .unwrap();
+        let blended = graph.blend(source, adjusted, mask).unwrap();
+        let neutral = graph.output(source, ColorSpace::Srgb).unwrap();
+        let bright = graph.output(adjusted, ColorSpace::Srgb).unwrap();
+        let selected = graph.output(blended, ColorSpace::Srgb).unwrap();
+
+        let frames = |long_edge| {
+            (
+                engine.render(&graph, neutral, long_edge).unwrap(),
+                engine.render(&graph, bright, long_edge).unwrap(),
+                engine.render(&graph, selected, long_edge).unwrap(),
+            )
+        };
+        let (full_neutral, full_bright, full_selected) = frames(None);
+        let (preview_neutral, preview_bright, preview_selected) = frames(Some(64));
+
+        let first_selected_x = |neutral: &Frame, bright: &Frame, selected: &Frame| {
+            let y = neutral.height() / 2;
+            (1..neutral.width())
+                .find(|&x| blend_coverage(neutral, bright, selected, x, y) > 0.5)
+                .unwrap()
+        };
+        let full_edge = first_selected_x(&full_neutral, &full_bright, &full_selected);
+        let preview_edge = first_selected_x(&preview_neutral, &preview_bright, &preview_selected);
+        let full_normalized = full_edge as f32 / full_neutral.width() as f32;
+        let preview_normalized = preview_edge as f32 / preview_neutral.width() as f32;
+
+        assert!(
+            (full_normalized - preview_normalized).abs() < 1.5 / preview_neutral.width() as f32,
+            "full edge={full_normalized}, preview edge={preview_normalized}"
+        );
+    }
+
+    #[test]
+    fn preview_supports_branches_and_multiple_outputs() {
+        let engine = Engine::new().unwrap();
+        let source_image = solid_image(80, 120, [0.2, 0.2, 0.2]);
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(source_image);
+        let brighter = graph.exposure(source, 0.8).unwrap();
+        let darker = graph.exposure(source, -0.8).unwrap();
+        let mask = graph
+            .radial_mask(
+                source,
+                RadialMaskSettings {
+                    center_x: 0.5,
+                    center_y: 0.5,
+                    radius_x: 0.25,
+                    radius_y: 0.35,
+                    feather: 0.2,
+                },
+            )
+            .unwrap();
+        let first = graph.blend(source, brighter, mask).unwrap();
+        let inverted = graph.invert_mask(mask).unwrap();
+        let second = graph.blend(first, darker, inverted).unwrap();
+        let first_output = graph.output(first, ColorSpace::Srgb).unwrap();
+        let second_output = graph.output(second, ColorSpace::DisplayP3).unwrap();
+
+        let first = engine.render(&graph, first_output, Some(40)).unwrap();
+        let second = engine.render(&graph, second_output, Some(40)).unwrap();
+
+        assert_eq!((first.width(), first.height()), (27, 40));
+        assert_eq!((second.width(), second.height()), (27, 40));
+        assert_eq!(
+            first.diagnostics().resampling_policy,
+            ResamplingPolicy::AreaAverage
+        );
+        assert_ne!(first.pixels, second.pixels);
+    }
+
+    #[test]
+    fn preview_reports_mixed_decoded_and_procedural_sources() {
+        let engine = Engine::new().unwrap();
+        let source_image = solid_image(32, 32, [0.2, 0.2, 0.2]);
+        let mut graph = Graph::new();
+        let decoded = graph.decoded_for_test(source_image);
+        let synthetic = graph.synthetic_pattern(32, 32).unwrap();
+        let mask = graph
+            .radial_mask(
+                decoded,
+                RadialMaskSettings {
+                    center_x: 0.5,
+                    center_y: 0.5,
+                    radius_x: 0.25,
+                    radius_y: 0.25,
+                    feather: 0.1,
+                },
+            )
+            .unwrap();
+        let blended = graph.blend(decoded, synthetic, mask).unwrap();
+        let output = graph.output(blended, ColorSpace::Srgb).unwrap();
+
+        let frame = engine.render(&graph, output, Some(16)).unwrap();
+
+        assert_eq!(
+            frame.diagnostics().resampling_policy,
+            ResamplingPolicy::Mixed
+        );
+    }
+
+    #[test]
+    fn preview_allocates_intermediates_at_execution_resolution() {
+        let engine = Engine::new().unwrap();
+        let source_image = solid_image(160, 120, [0.16, 0.22, 0.28]);
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(source_image);
+        let adjusted = graph.exposure(source, 0.5).unwrap();
+        let mask = graph
+            .radial_mask(
+                source,
+                RadialMaskSettings {
+                    center_x: 0.4,
+                    center_y: 0.6,
+                    radius_x: 0.3,
+                    radius_y: 0.2,
+                    feather: 0.1,
+                },
+            )
+            .unwrap();
+        let mask = graph
+            .blur_mask(mask, MaskBlurSettings { sigma: 0.01 })
+            .unwrap();
+        let blended = graph.blend(source, adjusted, mask).unwrap();
+        let output = graph.output(blended, ColorSpace::Srgb).unwrap();
+
+        engine.renderer.take_allocations();
+        engine.render(&graph, output, Some(80)).unwrap();
+        let allocations = engine.renderer.take_allocations();
+
+        assert!(allocations.iter().any(|allocation| {
+            allocation.label == "decoded source"
+                && allocation.width == 160
+                && allocation.height == 120
+        }));
+        for allocation in allocations
+            .iter()
+            .filter(|allocation| allocation.label != "decoded source")
+        {
+            assert!(
+                allocation.width <= 80 && allocation.height <= 60,
+                "{} allocated at {}x{}",
+                allocation.label,
+                allocation.width,
+                allocation.height
+            );
+        }
     }
 
     #[test]
@@ -2674,6 +3432,13 @@ mod tests {
             color_space: ColorSpace::Srgb,
             pixels,
             render_time_ms: 0.0,
+            diagnostics: RenderDiagnostics {
+                definition_width: width,
+                definition_height: height,
+                execution_width: width,
+                execution_height: height,
+                resampling_policy: ResamplingPolicy::None,
+            },
         }
     }
 

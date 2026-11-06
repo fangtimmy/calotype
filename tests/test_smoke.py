@@ -8,6 +8,7 @@ import pytest
 def test_synthetic_render_and_save(tmp_path: Path) -> None:
     with ct.Engine() as engine:
         assert engine.adapter_info["backend"]
+        assert engine.capabilities.max_texture_dimension_2d > 0
 
         graph = ct.Graph()
         source = graph.synthetic_pattern(width=320, height=200)
@@ -21,8 +22,37 @@ def test_synthetic_render_and_save(tmp_path: Path) -> None:
         assert (result.width, result.height) == (160, 100)
         assert result.color_space == "srgb"
         assert result.render_time_ms >= 0
+        diagnostics = result.diagnostics
+        assert (diagnostics.definition_width, diagnostics.definition_height) == (320, 200)
+        assert (diagnostics.execution_width, diagnostics.execution_height) == (160, 100)
+        assert diagnostics.resampling_policy == "procedural"
         assert path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
         assert b"iCCP" in path.read_bytes()
+
+
+def test_render_diagnostics_identify_no_resampling_for_full_resolution() -> None:
+    with ct.Engine() as engine:
+        graph = ct.Graph()
+        source = graph.synthetic_pattern(width=320, height=200)
+        result = engine.render(graph.output(source))
+
+        diagnostics = result.diagnostics
+        assert (diagnostics.definition_width, diagnostics.definition_height) == (320, 200)
+        assert (diagnostics.execution_width, diagnostics.execution_height) == (320, 200)
+        assert diagnostics.resampling_policy == "none"
+
+
+def test_image_beyond_adapter_texture_limit_is_a_typed_error() -> None:
+    with ct.Engine() as engine:
+        limit = engine.capabilities.max_texture_dimension_2d
+        graph = ct.Graph()
+        source = graph.synthetic_pattern(width=limit + 1, height=2)
+        output = graph.output(source)
+
+        with pytest.raises(ct.ImageTooLargeError, match="maximum texture dimension"):
+            engine.render(output)
+
+        assert issubclass(ct.ImageTooLargeError, ct.CapabilityError)
 
 
 def test_render_statistics_and_numpy_view() -> None:

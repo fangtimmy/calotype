@@ -2,7 +2,7 @@
 
 Updated: 2026-11-06
 Branch: `rewrite/rust-core`
-Latest feature commit: `3817617 feat: tile mask blur execution`
+Latest feature commit: `feat: fix preview execution resolution` (B01)
 
 ## Objective
 
@@ -25,6 +25,26 @@ Iterate toward a general, cross-platform professional RAW grading engine:
   geometric, OKLCh color-range and freehand brush masks, typed mask blur,
   inversion and combination, masked blending, sRGB/Display P3 export, render
   analysis, a bounded diagnostic RGB view, and a one-image decoded-source cache.
+- B01 separates graph definition dimensions from render execution dimensions.
+  A preview uploads the cached decoded source once, applies an exact GPU
+  area-average box filter in scene-linear RGBA, and executes every reachable
+  image and mask node at the requested execution size. Synthetic sources are
+  generated directly at execution size. The output pass only applies color
+  conversion and encoding; the former full-resolution graph plus final bilinear
+  shrink path has been removed.
+- Normalized masks, EXIF-upright geometry, shorter-edge-relative radii, feather
+  widths, and blur sigma are evaluated against execution dimensions. Branching,
+  multiple outputs, typed Image/Mask ports, and existing node semantics are
+  unchanged.
+- Engine creation now requests the selected adapter's reported limits and checks
+  actual texture-format usages plus compute workgroup dimensions. The
+  `engine.capabilities` object reports texture, storage-buffer, workgroup,
+  storage-format, and `Rgba32Float` filtering support. The old hard-coded
+  8192-pixel synthetic-image ceiling was removed.
+- `RenderResult.diagnostics` reports definition dimensions, execution
+  dimensions, and one of `none`, `area-average`, `procedural`, or `mixed`.
+  Images beyond the current adapter limit raise `ImageTooLargeError`, a subclass
+  of `CapabilityError`; missing required adapter features raise `CapabilityError`.
 - Black/white point maps Rec.2020 luminance through an explicit scene-linear
   interval. Values below the black point become zero, the white point maps to
   one, and highlights above it remain above one for later graph nodes. RGB is
@@ -103,7 +123,7 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 ## Next Batch
 
 The authoritative execution queue is [PLAN.md](PLAN.md). The next batch is
-`B01: Preview resolution and capability errors`.
+`B02: Linux conformance and wheel build`.
 
 ## Verification
 
@@ -121,25 +141,32 @@ uv run pytest -q
 
 Latest batch verification:
 
-- All Rust, Clippy, Ruff, and pytest gates pass: 39 Rust tests, 17 Python tests.
-- Release wheel builds for abi3 Python >= 3.10 and declares `numpy>=2.0`.
-- Real RAW: Sony ILCE-7CM2 `DSC00971.ARW`, 3072x4608. The base used
-  `5600 K / +4` white balance, `+0.7 EV` exposure, black/white point, contrast,
-  and saturation. A five-point brush mask used radius `0.085`, hardness `0.55`,
-  and flow `0.85` for a `-0.65 EV` local adjustment; its blur used sigma `0.006`,
-  or about `18.4 px` on the 3072-pixel short edge, and a `56 px` halo radius.
-- The full-resolution image produced 15 non-overlapping output tiles per blur
-  pass. Its decoded pixels matched the previous full-frame reference exactly:
-  ImageMagick `AE 0`, `PAE 0`, `RMSE 0`.
-- Full-resolution output remained 3072x4608 with mean luminance `0.1821` and
-  low/high channel clipping at `0.02%` / `0.02%`.
-- The exported JPEG contains an ICC profile identified as `Display P3`.
-- Apple M4 Pro / Metal, warm decoded-source cache, 21 interleaved paired samples
-  at 2K long edge: base `49.27 ms`, brush-only `60.68 ms`, brush plus blur
-  `87.18 ms`, and blur plus combine plus blend `87.92 ms`.
-- Comparison artifacts (gitignored):
-  full-frame reference `artifacts/mask-blur/blurred-display-p3.jpg` and tiled
-  output `artifacts/mask-tiling/tiled-blurred-display-p3.jpg`.
+- All gates pass: `cargo fmt`, Clippy with `-D warnings`, 49 Rust tests, Ruff
+  check/format, release `maturin develop`, and 19 Python tests.
+- Synthetic coverage includes high-frequency rejection, unit impulse energy,
+  soft and hard normalized mask-edge alignment between preview and full
+  resolution, multiple aspect ratios, branched graphs, multiple outputs, mixed
+  source diagnostics, capability-gate errors, and a texture-allocation assertion
+  that every non-source preview intermediate is at execution size.
+- Capability rejection was exercised against the live adapter by requesting a
+  `16385 x 2` synthetic image against the queried 16384-pixel limit; it raised
+  `ImageTooLargeError` before allocation.
+- Real RAW: Sony ILCE-7CM2 `DSC00971.ARW`, decoded upright at 3072x4608.
+  Apple M4 Pro / Metal reported `max_texture_dimension_2d=16384`,
+  `max_storage_buffer_binding_size=4294967292`, workgroup size `1024x1024x1024`,
+  1024 invocations per workgroup, 65535 workgroups per dimension,
+  `Rgba32Float`/`R32Float`/`Rgba8Unorm` storage support, and `Rgba32Float`
+  filtering support.
+- Paired 2K preview benchmark, same grading graph, warm decoded-source cache,
+  15 renders per state: before `67.82 ms` median with full 3072x4608 graph
+  execution; after `12.33 ms` median with `area-average` execution at
+  1365x2048. This is a 5.50x speedup and 81.8% lower wall time.
+- Before/after JPEG comparison at 1365x2048: normalized RMSE `0.00698931`
+  (about 1.78 8-bit levels), PAE `0.286275`, PSNR `43.11 dB`; only 0.086% of
+  pixels exceeded a 5% luminance difference. The preview visibly removes
+  high-frequency aliasing rather than adding it.
+- Both compared JPEGs and the example PNGs carry a Display P3 ICC profile.
+  Benchmark artifacts are gitignored under `artifacts/b01-preview/`.
 
 Also render a real RAW sample and validate the exported ICC profile for every
 batch.

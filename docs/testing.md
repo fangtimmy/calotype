@@ -74,6 +74,8 @@ Cover:
 - Cache invalidation after a leaf change.
 - Cache reuse across independent branches.
 - Preview/full-resolution consistency.
+- Preview source resampling for high-frequency and impulse patterns.
+- Preview execution allocation bounds and render diagnostics.
 
 ### 3.4 Color tests
 
@@ -117,6 +119,8 @@ boundary until small redistributable RAW fixtures are added.
 Cover:
 
 - Required format support.
+- Adapter texture, storage-format, filtering, and workgroup capability queries.
+- Typed image-too-large rejection before allocation.
 - Full-frame and tiled equivalence.
 - Filter overlap at tile boundaries.
 - Color transform tolerance.

@@ -153,7 +153,17 @@ metadata.
 
 ## 7. Resolution and spatial semantics
 
-Preview and full-resolution renders must be behaviorally comparable.
+The graph definition has a fixed resolution for a given source and node layout.
+A render request has a separate execution resolution. When `long_edge` requests
+a smaller preview, the engine resamples the source once on the GPU before graph
+evaluation, then executes reachable image and mask nodes at the preview
+resolution. It does not evaluate the graph at full resolution and resize the
+finished output.
+
+The preview source policy is an area-average box filter in scene-linear RGBA.
+This preserves local mean value and rejects high-frequency content that cannot
+be represented at the preview size. Full-resolution rendering remains the
+behavioral reference; preview and export must remain visually comparable.
 
 Spatial node parameters should be expressed in resolution-independent units
 where possible:
@@ -163,10 +173,13 @@ where possible:
 - Crop and geometry in normalized coordinates.
 
 A node that cannot be scale-invariant declares a resolution policy. The renderer
-uses that metadata when compiling previews. Full-resolution behavior is always
-the reference result.
+uses that metadata when compiling previews. Normalized mask coordinates,
+shorter-edge-relative radii and feathers, and EXIF-upright geometry are evaluated
+against the execution resolution so they stay aligned with image content at any
+preview size.
 
-Resizing is an output operation. It must not silently create a different graph.
+Output encoding does not resize. The execution resolution is chosen before graph
+evaluation and reported in render diagnostics.
 
 ## 8. Evaluation
 

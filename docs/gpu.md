@@ -59,6 +59,24 @@ image semantics.
 Portability is achieved through runtime capability checks, not platform
 conditionals.
 
+The engine queries the selected adapter for its actual limits and texture-format
+features. The default device is requested with the adapter's reported limits
+rather than `wgpu`'s conservative default limits. Engine setup records at least:
+
+- Maximum 2D texture dimension.
+- Maximum storage-buffer binding size.
+- Maximum compute workgroup dimensions and invocations.
+- Maximum compute workgroups per dimension.
+- `Rgba32Float`, `R32Float`, and `Rgba8Unorm` storage support.
+- Whether `Rgba32Float` can be sampled with a filtering sampler.
+
+The current image path requires `Rgba32Float` upload, texture binding, and
+storage access; `R32Float` texture and storage access for masks; and
+`Rgba8Unorm` storage access plus copy-source access for encoded output. Missing
+required usages raise the typed capability error during engine creation. Filter
+support is reported rather than assumed; current resampling uses explicit
+texture loads and does not depend on a hardware filtering sampler.
+
 Each render plan declares requirements such as:
 
 - `rgba32float` texture access.
@@ -76,6 +94,12 @@ If a requirement is missing, the engine either:
 
 It must not silently produce a different visual result.
 
+Image dimensions are checked against the queried texture limit before any source
+upload or intermediate allocation. Until tiled execution exists, an image beyond
+that limit raises the typed image-too-large error, even when a smaller preview is
+requested, because the current source presentation still requires one full-size
+GPU texture.
+
 ## 5. Resource formats
 
 Initial image resources:
@@ -86,7 +110,7 @@ Initial image resources:
 | Mask | `R32Float` | Scalar coverage, no color transform |
 | LUT 1D | `R32Float` | Curve interpolation |
 | LUT 3D | `RGBA32Float` | Color transform |
-| Readback preview | `RGBA8UnormSrgb` or encoded bytes | Final display path |
+| Readback preview | `Rgba8Unorm` or encoded bytes | Display transform in shader, then readback |
 
 Shader arithmetic and intermediate storage both use `f32`. The portable base
 profile does not require shader `f16` support.
@@ -100,6 +124,8 @@ A render request is compiled into a plan:
 
 ```text
 validated graph
+  -> definition and execution resolution
+  -> source resampling for previews
   -> cache lookup
   -> pass lowering
   -> resource allocation
@@ -109,6 +135,23 @@ validated graph
   -> statistics/readback
   -> encoding
 ```
+
+Graph definition resolution and render execution resolution are separate. A
+graph records source and node dimensions; a render request may choose a smaller
+execution size from `long_edge`. For a decoded source, the engine first applies a
+GPU area-average box filter in scene-linear RGBA to produce the execution-sized
+source, then evaluates the reachable graph at that size. Procedural test-pattern
+sources are generated directly at execution size. The final output pass only
+applies the display transform and encoding; it never performs a preview resize.
+
+The area-average policy weights each source pixel by the exact overlap between
+its unit footprint and the destination pixel footprint, including fractional
+edge coverage. It preserves mean value and avoids the point-sampling aliasing of
+the removed final-image bilinear shrink.
+
+Render diagnostics report the graph definition dimensions, execution dimensions,
+and selected policy: `none`, `area-average`, `procedural`, or `mixed` when both
+decoded and procedural sources are reachable.
 
 The plan may reuse:
 
@@ -168,6 +211,11 @@ available to tests as the equivalence reference.
 Nodes with neighborhood operations declare their halo requirements. The graph
 compiler uses that information to calculate tile overlap.
 
+Capability gating is not tiling. B01 rejects a whole image that exceeds the
+adapter texture limit instead of silently reducing it or allocating a partial
+result. Tile-local source upload and stitching belong to the tiled-execution
+batch.
+
 ## 8. CPU/GPU boundaries
 
 CPU work:
@@ -222,9 +270,11 @@ Eviction policy considers:
 A cache miss must never trigger a silent precision or color-space downgrade.
 
 The initial implementation keeps one GPU texture for the most recently rendered
-decoded source. This removes the full-resolution upload from repeated previews
-while bounding the cache to one source image. Intermediate-node and multi-image
-LRU caches remain implementation work for a later phase.
+decoded source. Preview downsampling is a separate execution-sized texture and
+does not replace or mutate that cached source. This removes the full-resolution
+upload from repeated previews while bounding the cache to one source image.
+Intermediate-node and multi-image LRU caches remain implementation work for a
+later phase.
 
 ## 11. Performance targets
 
@@ -261,6 +311,12 @@ The engine distinguishes:
 - Device lost.
 - Validation error caused by an engine bug.
 - Unsupported output format or readback.
+
+The Python SDK maps missing required adapter features to `CapabilityError` and
+an image or dispatch extent beyond the current device limit to
+`ImageTooLargeError`, a subclass of `CapabilityError`. Messages include the
+requested extent, the adapter limit, and the fact that tiled execution is not yet
+available.
 
 Device loss invalidates GPU caches. CPU-side source data and serialized graphs
 remain valid. Recovery may recreate the device and replay the graph, but only

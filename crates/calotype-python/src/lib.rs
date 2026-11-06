@@ -7,18 +7,33 @@ use std::sync::{Arc, Mutex, OnceLock};
 use calotype_core::{
     BlackWhitePointSettings, BrushMaskSettings, BrushStroke as CoreBrushStroke,
     ColorRangeMaskSettings, ColorSpace, ColorWheelSettings, Engine as CoreEngine, Frame,
-    FrameStats, Graph as CoreGraph, LinearGradientMaskSettings, LuminanceRangeMaskSettings,
-    MaskBlurSettings, MaskCombineOp, MaskId, NodeId, Photo as CorePhoto, RadialMaskSettings,
+    FrameStats, GpuCapabilities, Graph as CoreGraph, LinearGradientMaskSettings,
+    LuminanceRangeMaskSettings, MaskBlurSettings, MaskCombineOp, MaskId, NodeId,
+    Photo as CorePhoto, RadialMaskSettings, RenderDiagnostics as CoreRenderDiagnostics,
     SelectiveColorSettings, ThreeWayGradeSettings,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyByteArray, PyString};
 
+pyo3::create_exception!(
+    _native,
+    CapabilityError,
+    PyRuntimeError,
+    "The selected GPU adapter lacks a required execution capability."
+);
+pyo3::create_exception!(
+    _native,
+    ImageTooLargeError,
+    CapabilityError,
+    "The source image exceeds the current GPU execution limit."
+);
+
 #[pyclass(module = "calotype._native")]
 struct Engine {
     inner: Option<CoreEngine>,
     adapter_info: BTreeMap<String, String>,
+    capabilities: GpuCapabilities,
 }
 
 #[pymethods]
@@ -27,6 +42,7 @@ impl Engine {
     fn new() -> PyResult<Self> {
         let engine = CoreEngine::new().map_err(to_runtime_error)?;
         let info = engine.adapter_info();
+        let capabilities = *engine.capabilities();
         let adapter_info = BTreeMap::from([
             ("name".to_string(), info.name.clone()),
             ("backend".to_string(), info.backend.clone()),
@@ -36,6 +52,7 @@ impl Engine {
         Ok(Self {
             inner: Some(engine),
             adapter_info,
+            capabilities,
         })
     }
 
@@ -60,6 +77,13 @@ impl Engine {
     #[getter]
     fn adapter_info(&self) -> BTreeMap<String, String> {
         self.adapter_info.clone()
+    }
+
+    #[getter]
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            inner: self.capabilities,
+        }
     }
 
     fn open(&self, py: Python<'_>, path: PathBuf) -> PyResult<Photo> {
@@ -96,6 +120,76 @@ impl Engine {
             inner: frame,
             stats: OnceLock::new(),
         })
+    }
+}
+
+#[pyclass(module = "calotype._native")]
+struct Capabilities {
+    inner: GpuCapabilities,
+}
+
+#[pymethods]
+impl Capabilities {
+    #[getter]
+    fn max_texture_dimension_2d(&self) -> u32 {
+        self.inner.max_texture_dimension_2d
+    }
+
+    #[getter]
+    fn max_storage_buffer_binding_size(&self) -> u64 {
+        self.inner.max_storage_buffer_binding_size
+    }
+
+    #[getter]
+    fn max_compute_workgroup_size_x(&self) -> u32 {
+        self.inner.max_compute_workgroup_size_x
+    }
+
+    #[getter]
+    fn max_compute_workgroup_size_y(&self) -> u32 {
+        self.inner.max_compute_workgroup_size_y
+    }
+
+    #[getter]
+    fn max_compute_workgroup_size_z(&self) -> u32 {
+        self.inner.max_compute_workgroup_size_z
+    }
+
+    #[getter]
+    fn max_compute_invocations_per_workgroup(&self) -> u32 {
+        self.inner.max_compute_invocations_per_workgroup
+    }
+
+    #[getter]
+    fn max_compute_workgroups_per_dimension(&self) -> u32 {
+        self.inner.max_compute_workgroups_per_dimension
+    }
+
+    #[getter]
+    fn rgba32float_storage(&self) -> bool {
+        self.inner.rgba32float_storage
+    }
+
+    #[getter]
+    fn r32float_storage(&self) -> bool {
+        self.inner.r32float_storage
+    }
+
+    #[getter]
+    fn rgba8unorm_storage(&self) -> bool {
+        self.inner.rgba8unorm_storage
+    }
+
+    #[getter]
+    fn rgba32float_filterable(&self) -> bool {
+        self.inner.rgba32float_filterable
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "<calotype.Capabilities max_texture_dimension_2d={} max_compute_workgroups_per_dimension={}>",
+            self.inner.max_texture_dimension_2d, self.inner.max_compute_workgroups_per_dimension
+        )
     }
 }
 
@@ -741,6 +835,50 @@ impl Mask {
 }
 
 #[pyclass(module = "calotype._native")]
+struct RenderDiagnostics {
+    inner: CoreRenderDiagnostics,
+}
+
+#[pymethods]
+impl RenderDiagnostics {
+    #[getter]
+    fn definition_width(&self) -> u32 {
+        self.inner.definition_width
+    }
+
+    #[getter]
+    fn definition_height(&self) -> u32 {
+        self.inner.definition_height
+    }
+
+    #[getter]
+    fn execution_width(&self) -> u32 {
+        self.inner.execution_width
+    }
+
+    #[getter]
+    fn execution_height(&self) -> u32 {
+        self.inner.execution_height
+    }
+
+    #[getter]
+    fn resampling_policy(&self) -> &'static str {
+        self.inner.resampling_policy.name()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "<calotype.RenderDiagnostics definition={}x{} execution={}x{} resampling={}>",
+            self.inner.definition_width,
+            self.inner.definition_height,
+            self.inner.execution_width,
+            self.inner.execution_height,
+            self.inner.resampling_policy.name()
+        )
+    }
+}
+
+#[pyclass(module = "calotype._native")]
 struct RenderResult {
     inner: Frame,
     stats: OnceLock<FrameStats>,
@@ -766,6 +904,13 @@ impl RenderResult {
     #[getter]
     fn render_time_ms(&self) -> f64 {
         self.inner.render_time_ms()
+    }
+
+    #[getter]
+    fn diagnostics(&self) -> RenderDiagnostics {
+        RenderDiagnostics {
+            inner: self.inner.diagnostics(),
+        }
     }
 
     #[getter]
@@ -864,19 +1009,30 @@ impl Statistics {
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<BrushStroke>()?;
+    module.add_class::<Capabilities>()?;
     module.add_class::<Engine>()?;
     module.add_class::<Graph>()?;
     module.add_class::<Mask>()?;
     module.add_class::<Node>()?;
     module.add_class::<Photo>()?;
+    module.add_class::<RenderDiagnostics>()?;
     module.add_class::<RenderResult>()?;
     module.add_class::<Statistics>()?;
+    module.add("CapabilityError", module.py().get_type::<CapabilityError>())?;
+    module.add(
+        "ImageTooLargeError",
+        module.py().get_type::<ImageTooLargeError>(),
+    )?;
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }
 
 fn to_runtime_error(error: calotype_core::Error) -> PyErr {
-    PyRuntimeError::new_err(error.to_string())
+    match &error {
+        calotype_core::Error::Capability(_) => CapabilityError::new_err(error.to_string()),
+        calotype_core::Error::ImageTooLarge(_) => ImageTooLargeError::new_err(error.to_string()),
+        _ => PyRuntimeError::new_err(error.to_string()),
+    }
 }
 
 fn to_value_error(error: calotype_core::Error) -> PyErr {

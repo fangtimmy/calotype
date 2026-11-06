@@ -15,4 +15,7 @@ pub use graph::{
     ThreeWayGradeSettings,
 };
 pub use raw::Photo;
-pub use render::{AdapterInfo, Engine, Frame, FrameStats, RgbFrame};
+pub use render::{
+    AdapterInfo, Engine, Frame, FrameStats, GpuCapabilities, RenderDiagnostics, ResamplingPolicy,
+    RgbFrame,
+};

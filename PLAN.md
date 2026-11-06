@@ -30,8 +30,8 @@ document may maintain a competing "next steps" list.
 
 | ID | Milestone | Depends on | Status |
 | --- | --- | --- | --- |
-| B01 | Preview resolution and capability errors | baseline | Next |
-| B02 | Linux conformance and wheel build | B01 | Pending |
+| B01 | Preview resolution and capability errors | baseline | Complete |
+| B02 | Linux conformance and wheel build | B01 | Next |
 | B03 | Graph schema and persistence | B02 | Pending |
 | B04 | Inspection and scopes | B03 | Pending |
 | B05 | Cross-render caches and memory budget | B03 | Pending |

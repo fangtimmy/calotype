@@ -270,9 +270,6 @@ impl Graph {
         if width == 0 || height == 0 {
             return Err(Error::graph("synthetic image dimensions must be positive"));
         }
-        if width > 8192 || height > 8192 {
-            return Err(Error::graph("synthetic image exceeds the 8192-pixel limit"));
-        }
         Ok(self.push(Node::Synthetic { width, height }))
     }
 
@@ -280,6 +277,11 @@ impl Graph {
         self.push(Node::Decoded {
             image: photo.image(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decoded_for_test(&mut self, image: Arc<Image>) -> NodeId {
+        self.push(Node::Decoded { image })
     }
 
     pub fn exposure(&mut self, input: NodeId, ev: f32) -> Result<NodeId> {

@@ -99,6 +99,20 @@ engine = ct.Engine(
 Do not expose backend-specific tuning knobs in the first public API. Backend
 selection diagnostics may be available through an inspection object.
 
+The initialized engine reports the selected adapter's actual execution limits:
+
+```python
+capabilities = engine.capabilities
+print(capabilities.max_texture_dimension_2d)
+print(capabilities.rgba32float_storage)
+print(capabilities.rgba32float_filterable)
+```
+
+`Capabilities` includes maximum 2D texture size, storage-buffer and compute
+workgroup limits, storage support for `Rgba32Float`, `R32Float`, and
+`Rgba8Unorm`, and whether `Rgba32Float` supports hardware filtering. These are
+adapter observations, not portable constants.
+
 ## 4. Opening images
 
 ```python
@@ -280,14 +294,36 @@ Common render controls:
 
 | Argument | Meaning |
 | --- | --- |
-| `long_edge` | Limit the longest output side; used for previews |
+| `long_edge` | Choose the preview execution size by limiting the longest side |
 | `region` | Render a crop or inspection region |
 | `output_format` | Encoding request; not graph color semantics |
 | `quality` | Encoder quality where applicable |
 | `metadata` | Preserve, replace, or omit supported metadata |
 
-Render options must not change the graph's color interpretation. Resizing and
-encoding happen at the output boundary.
+The graph keeps its definition resolution. When `long_edge` is smaller than the
+source, the engine resamples the source once on the GPU with a scene-linear
+area-average box filter, then executes the reachable graph at the requested
+dimensions. Synthetic sources are generated directly at execution size. The
+final output pass applies only the color transform and encoding; it does not
+shrink a full-resolution graph result.
+
+Normalized mask coordinates, EXIF-upright geometry, shorter-edge-relative radii,
+blur sigma, and feather widths use the execution dimensions, so their placement
+stays aligned between preview and full-resolution rendering. Render options do
+not change the graph's color interpretation.
+
+Use `result.diagnostics` to inspect the chosen plan:
+
+```python
+diagnostics = result.diagnostics
+print(diagnostics.definition_width, diagnostics.definition_height)
+print(diagnostics.execution_width, diagnostics.execution_height)
+print(diagnostics.resampling_policy)
+```
+
+`resampling_policy` is `none` when no resize is needed, `area-average` for a
+downsampled decoded source, `procedural` for a synthetic source generated at
+preview size, or `mixed` when both source kinds are reachable.
 
 ## 8. Render results
 
@@ -295,6 +331,7 @@ A result contains:
 
 - A preview/export handle.
 - Output dimensions and color space.
+- Definition and execution dimensions plus the chosen resampling policy.
 - Statistics such as clipping, luminance percentiles, and channel ranges.
 - Optional histogram, waveform, or vectorscope data.
 - Diagnostics such as cache hit ratio and render duration.
@@ -354,7 +391,7 @@ path, but they never serialize Python object pointers or closures.
 
 ## 10. Errors
 
-Errors are Python exceptions with a stable base class:
+Errors are Python exceptions with stable, user-actionable categories:
 
 ```python
 try:
@@ -365,6 +402,24 @@ except ct.UnsupportedFormatError as error:
 
 Error categories are defined in [architecture.md](architecture.md#10-error-model).
 Messages should identify the node, port, profile, or decoder involved.
+
+GPU capability failures use stable typed exceptions:
+
+```python
+try:
+    result = engine.render(output, long_edge=2048)
+except ct.ImageTooLargeError as error:
+    print(error)
+except ct.CapabilityError as error:
+    print(error)
+```
+
+`CapabilityError` means the selected adapter lacks a required execution feature,
+such as a storage texture format or minimum compute workgroup capability.
+`ImageTooLargeError` subclasses it and reports an image or dispatch extent beyond
+the current device limit. Until tiled execution is available, preview requests do
+not bypass the full-size source texture requirement. Error messages include the
+requested dimensions and the queried adapter limit where applicable.
 
 ## 11. No implicit fallback
 

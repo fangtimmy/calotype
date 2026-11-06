@@ -7,6 +7,7 @@ output.parent.mkdir(parents=True, exist_ok=True)
 
 with ct.Engine() as engine:
     print(engine.adapter_info)
+    print("max texture dimension:", engine.capabilities.max_texture_dimension_2d)
 
     graph = ct.Graph()
     source = graph.synthetic_pattern(width=1600, height=1000)
@@ -14,6 +15,7 @@ with ct.Engine() as engine:
     result = graph.output(exposed, color_space="display-p3")
 
     preview = engine.render(result, long_edge=1200)
+    print(preview.diagnostics)
     preview.save(output)
 
 print(output)
