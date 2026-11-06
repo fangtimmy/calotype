@@ -100,6 +100,12 @@ def test_invalid_graph_inputs_fail_at_the_boundary() -> None:
     with pytest.raises(ValueError, match="strictly increasing"):
         graph.log_tone_curve(source, points=[(1.0, 1.0), (1.0, 2.0)])
 
+    with pytest.raises(ValueError, match="black point"):
+        graph.black_white_point(source, black_point=-0.1)
+
+    with pytest.raises(ValueError, match="white point"):
+        graph.black_white_point(source, black_point=0.5, white_point=0.5)
+
     with pytest.raises(ValueError, match="hue_range"):
         graph.selective_color(source, hue=120.0, hue_range=400.0)
 
@@ -157,6 +163,27 @@ def test_log_tone_curve_preserves_identity_and_alters_tonality(tmp_path: Path) -
 
         assert identity_path.read_bytes() == neutral_path.read_bytes()
         assert curved_path.read_bytes() != neutral_path.read_bytes()
+
+
+def test_black_white_point_identity_and_endpoint_mapping() -> None:
+    with ct.Engine() as engine:
+        graph = ct.Graph()
+        source = graph.synthetic_pattern(width=320, height=200)
+        neutral = engine.render(graph.output(source))
+        identity = engine.render(graph.output(graph.black_white_point(source)))
+        black_clipped = engine.render(
+            graph.output(graph.black_white_point(source, black_point=0.08))
+        )
+        white_stretched = engine.render(
+            graph.output(graph.black_white_point(source, white_point=0.8))
+        )
+
+        neutral_stats = neutral.stats
+        assert np.array_equal(identity.to_numpy(), neutral.to_numpy())
+        assert black_clipped.stats.mean_luminance < neutral_stats.mean_luminance
+        assert black_clipped.stats.low_clipping_percent > neutral_stats.low_clipping_percent
+        assert white_stretched.stats.mean_luminance > neutral_stats.mean_luminance
+        assert white_stretched.stats.high_clipping_percent > neutral_stats.high_clipping_percent
 
 
 def test_selective_color_preserves_identity_and_alters_selected_hue(tmp_path: Path) -> None:

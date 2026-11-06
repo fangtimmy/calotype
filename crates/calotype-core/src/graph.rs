@@ -18,6 +18,12 @@ pub struct SelectiveColorSettings {
     pub lightness_shift: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct BlackWhitePointSettings {
+    pub black_point: f32,
+    pub white_point: f32,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ColorSpace {
     Srgb,
@@ -68,6 +74,10 @@ pub(crate) enum Node {
         input: NodeId,
         points: Vec<(f32, f32)>,
     },
+    BlackWhitePoint {
+        input: NodeId,
+        settings: BlackWhitePointSettings,
+    },
     SelectiveColor {
         input: NodeId,
         settings: SelectiveColorSettings,
@@ -88,6 +98,7 @@ impl Node {
                 | Self::ColorMatrix { .. }
                 | Self::Contrast { .. }
                 | Self::LogToneCurve { .. }
+                | Self::BlackWhitePoint { .. }
                 | Self::SelectiveColor { .. }
         )
     }
@@ -170,6 +181,16 @@ impl Graph {
         Ok(self.push(Node::LogToneCurve { input, points }))
     }
 
+    pub fn black_white_point(
+        &mut self,
+        input: NodeId,
+        settings: BlackWhitePointSettings,
+    ) -> Result<NodeId> {
+        self.require_image(input)?;
+        validate_black_white_point(settings)?;
+        Ok(self.push(Node::BlackWhitePoint { input, settings }))
+    }
+
     pub fn selective_color(
         &mut self,
         input: NodeId,
@@ -207,6 +228,7 @@ impl Graph {
             | Node::ColorMatrix { input, .. }
             | Node::Contrast { input, .. }
             | Node::LogToneCurve { input, .. }
+            | Node::BlackWhitePoint { input, .. }
             | Node::SelectiveColor { input, .. } => self.image_dimensions(*input),
             Node::Output { .. } => Err(Error::graph(format!(
                 "output node {id} cannot be used as an image input"
@@ -227,6 +249,23 @@ impl Graph {
         self.nodes.push(node);
         id
     }
+}
+
+fn validate_black_white_point(settings: BlackWhitePointSettings) -> Result<()> {
+    if !settings.black_point.is_finite() || !(0.0..1.0).contains(&settings.black_point) {
+        return Err(Error::graph(
+            "black point must be finite and between 0 and 1",
+        ));
+    }
+    if !settings.white_point.is_finite()
+        || settings.white_point <= settings.black_point
+        || settings.white_point > 1.0
+    {
+        return Err(Error::graph(
+            "white point must be finite, greater than black point, and at most 1",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_tone_curve(points: &[(f32, f32)]) -> Result<()> {

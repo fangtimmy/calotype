@@ -8,6 +8,6 @@ mod render;
 mod source;
 
 pub use error::{Error, Result};
-pub use graph::{ColorSpace, Graph, NodeId, SelectiveColorSettings};
+pub use graph::{BlackWhitePointSettings, ColorSpace, Graph, NodeId, SelectiveColorSettings};
 pub use raw::Photo;
 pub use render::{AdapterInfo, Engine, Frame, FrameStats, RgbFrame};

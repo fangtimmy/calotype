@@ -36,8 +36,9 @@ with ct.Engine() as engine:
     base = graph.exposure(balanced, ev=0.3)
     saturated = graph.saturation(base, amount=1.1)
     contrasted = graph.contrast(saturated, amount=0.15)
+    leveled = graph.black_white_point(contrasted, black_point=0.005, white_point=0.95)
     selected = graph.selective_color(
-        contrasted,
+        leveled,
         hue=153,
         hue_range=50,
         feather=12,
@@ -130,6 +131,7 @@ Implemented numerical nodes currently include:
 | `graph.saturation(image, amount=...)` | `0..4`, identity `1` | Rec.2020 luminance-axis mix |
 | `graph.contrast(image, amount=...)` | `-1..1`, identity `0` | Log-luminance contrast around linear middle gray |
 | `graph.log_tone_curve(image, points=...)` | 2–16 finite, strictly increasing EV points | Piecewise-linear luminance curve in stops around middle gray |
+| `graph.black_white_point(image, black_point=..., white_point=...)` | `0 <= black < white <= 1`, identity `0/1` | Scene-linear luminance interval mapping |
 | `graph.selective_color(image, hue=..., ...)` | OKLCh angle in degrees, selectable width/feather, hue/saturation/lightness shifts | Circular hue-band grading in OKLab |
 | `graph.output(image, color_space=...)` | `srgb`, `display-p3` | Display encoding and ICC metadata |
 

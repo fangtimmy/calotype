@@ -86,6 +86,15 @@ highlights. Input and output values are stops, so the identity curve is
 `[(-x, -x), (x, x)]`. The node holds the endpoint output outside the configured
 input range and preserves hue by scaling RGB with the resulting luminance ratio.
 
+The `black_white_point` node maps Rec.2020 luminance through a scene-linear
+interval: luminance at or below `black_point` becomes zero, `white_point` becomes
+one, and values between them are mapped linearly. The default
+`black_point=0, white_point=1` is an exact identity. RGB is scaled by the
+luminance ratio to preserve chromaticity. Values above the white point remain
+above one until a later node or the output transform, so this node does not
+foreclose highlight recovery. `black_point` must be in `0..1`; `white_point` must
+be greater than it and at most one.
+
 The `selective_color` node converts each pixel to OKLab internally and selects an
 OKLCh hue band. `hue` is the band center in degrees. `hue_range` is the full width
 of the fully selected band, while `feather` extends the transition on each side

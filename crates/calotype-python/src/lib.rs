@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use calotype_core::{
-    ColorSpace, Engine as CoreEngine, Frame, FrameStats, Graph as CoreGraph, NodeId,
-    Photo as CorePhoto, SelectiveColorSettings,
+    BlackWhitePointSettings, ColorSpace, Engine as CoreEngine, Frame, FrameStats,
+    Graph as CoreGraph, NodeId, Photo as CorePhoto, SelectiveColorSettings,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -187,6 +187,29 @@ impl Graph {
             .lock()
             .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
             .log_tone_curve(image.id, points)
+            .map_err(to_value_error)?;
+        Ok(self.node(id))
+    }
+
+    #[pyo3(signature = (image, *, black_point=0.0, white_point=1.0))]
+    fn black_white_point(
+        &self,
+        image: &Node,
+        black_point: f32,
+        white_point: f32,
+    ) -> PyResult<Node> {
+        self.ensure_same_graph(image)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .black_white_point(
+                image.id,
+                BlackWhitePointSettings {
+                    black_point,
+                    white_point,
+                },
+            )
             .map_err(to_value_error)?;
         Ok(self.node(id))
     }

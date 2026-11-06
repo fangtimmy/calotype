@@ -225,6 +225,7 @@ struct GpuRenderer {
     color_matrix: Kernel,
     contrast: Kernel,
     log_tone_curve: Kernel,
+    black_white_point: Kernel,
     selective_color: Kernel,
     output: Kernel,
     source_cache: Mutex<Option<(u64, GpuImage)>>,
@@ -269,6 +270,7 @@ impl GpuRenderer {
         let color_matrix = Kernel::color_matrix(&device);
         let contrast = Kernel::contrast(&device);
         let log_tone_curve = Kernel::log_tone_curve(&device);
+        let black_white_point = Kernel::black_white_point(&device);
         let selective_color = Kernel::selective_color(&device);
         let output = Kernel::output(&device);
 
@@ -281,6 +283,7 @@ impl GpuRenderer {
             color_matrix,
             contrast,
             log_tone_curve,
+            black_white_point,
             selective_color,
             output,
             source_cache: Mutex::new(None),
@@ -445,6 +448,10 @@ impl GpuRenderer {
             Node::LogToneCurve { input, points } => {
                 let source = self.evaluate_image(graph, *input)?;
                 self.apply_log_tone_curve(&source, points)
+            }
+            Node::BlackWhitePoint { input, settings } => {
+                let source = self.evaluate_image(graph, *input)?;
+                self.apply_black_white_point(&source, *settings)
             }
             Node::SelectiveColor { input, settings } => {
                 let source = self.evaluate_image(graph, *input)?;
@@ -733,6 +740,59 @@ impl GpuRenderer {
         Ok(destination)
     }
 
+    fn apply_black_white_point(
+        &self,
+        source: &GpuImage,
+        settings: crate::BlackWhitePointSettings,
+    ) -> Result<GpuImage> {
+        let destination =
+            self.create_float_texture(source.width, source.height, "black and white point");
+        let params = BlackWhitePointParams {
+            black_point: settings.black_point,
+            white_point: settings.white_point,
+            _padding: [0.0; 2],
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("black and white point parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let source_view = source
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("black and white point bind group"),
+            layout: &self.black_white_point.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: param_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(
+            &self.black_white_point,
+            &bind_group,
+            source.width,
+            source.height,
+            "black and white point",
+        );
+        Ok(destination)
+    }
+
     fn apply_selective_color(
         &self,
         source: &GpuImage,
@@ -951,6 +1011,24 @@ impl Kernel {
         )
     }
 
+    fn black_white_point(device: &wgpu::Device) -> Self {
+        let label = "black and white point";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                storage_texture_entry(1, wgpu::TextureFormat::Rgba32Float),
+                uniform_entry(2),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            include_str!("shaders/black_white_point.wgsl"),
+            bind_group_layout,
+        )
+    }
+
     fn selective_color(device: &wgpu::Device) -> Self {
         let label = "selective color";
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1066,6 +1144,14 @@ struct ToneCurveParams {
     points: [[f32; 4]; MAX_TONE_CURVE_POINTS],
     count: u32,
     _padding: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct BlackWhitePointParams {
+    black_point: f32,
+    white_point: f32,
+    _padding: [f32; 2],
 }
 
 #[repr(C)]
@@ -1218,8 +1304,8 @@ fn extent(width: u32, height: u32) -> wgpu::Extent3d {
 
 #[cfg(test)]
 mod tests {
-    use super::{Engine, Frame, encode_icc_profile, target_dimensions};
-    use crate::{ColorSpace, Graph, SelectiveColorSettings};
+    use super::{Engine, Frame, encode_icc_profile, srgb_decode, target_dimensions};
+    use crate::{BlackWhitePointSettings, ColorSpace, Graph, SelectiveColorSettings};
 
     #[test]
     fn preview_preserves_aspect_ratio() {
@@ -1323,6 +1409,22 @@ mod tests {
         engine.render(&graph, output, None).unwrap()
     }
 
+    fn render_black_white_point(engine: &Engine, black_point: f32, white_point: f32) -> Frame {
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(600, 400).unwrap();
+        let leveled = graph
+            .black_white_point(
+                source,
+                BlackWhitePointSettings {
+                    black_point,
+                    white_point,
+                },
+            )
+            .unwrap();
+        let output = graph.output(leveled, ColorSpace::Srgb).unwrap();
+        engine.render(&graph, output, None).unwrap()
+    }
+
     fn pixel(frame: &Frame, x: u32, y: u32) -> [u8; 4] {
         let offset = (y as usize * frame.width as usize + x as usize) * 4;
         frame.pixels[offset..offset + 4].try_into().unwrap()
@@ -1336,6 +1438,15 @@ mod tests {
 
     fn channel_sum(pixel: [u8; 4]) -> u16 {
         pixel[..3].iter().map(|value| u16::from(*value)).sum()
+    }
+
+    fn srgb_encode(value: f32) -> u8 {
+        let encoded = if value <= 0.003_130_8 {
+            12.92 * value
+        } else {
+            1.055 * value.powf(1.0 / 2.4) - 0.055
+        };
+        (encoded.clamp(0.0, 1.0) * 255.0).round() as u8
     }
 
     #[test]
@@ -1378,5 +1489,43 @@ mod tests {
         assert_ne!(pixel(&shifted_red, 40, 120), pixel(&neutral, 40, 120));
         assert_eq!(pixel(&shifted_red, 150, 120), pixel(&neutral, 150, 120));
         assert_eq!(pixel(&shifted_red, 250, 120), pixel(&neutral, 250, 120));
+    }
+
+    #[test]
+    fn black_white_point_identity_and_mapping_change_tone_endpoints() {
+        let engine = Engine::new().unwrap();
+        let mut neutral_graph = Graph::new();
+        let neutral_source = neutral_graph.synthetic_pattern(600, 400).unwrap();
+        let neutral_output = neutral_graph
+            .output(neutral_source, ColorSpace::Srgb)
+            .unwrap();
+        let neutral = engine.render(&neutral_graph, neutral_output, None).unwrap();
+        let neutral_stats = neutral.stats();
+
+        let identity = render_black_white_point(&engine, 0.0, 1.0);
+        let black_clipped = render_black_white_point(&engine, 0.08, 1.0);
+        let white_stretched = render_black_white_point(&engine, 0.0, 0.8);
+        let black_stats = black_clipped.stats();
+        let white_stats = white_stretched.stats();
+
+        assert_eq!(identity.pixels, neutral.pixels);
+        assert!(black_stats.mean_luminance < neutral_stats.mean_luminance);
+        assert!(black_stats.low_clipping_percent > neutral_stats.low_clipping_percent);
+        assert!(white_stats.mean_luminance > neutral_stats.mean_luminance);
+        assert!(white_stats.high_clipping_percent > neutral_stats.high_clipping_percent);
+
+        let neutral_gray = pixel(&neutral, 150, 10);
+        let clipped_gray = pixel(&black_clipped, 150, 10);
+        for channel in 0..3 {
+            let source_linear = srgb_decode(neutral_gray[channel]);
+            let expected_linear = (source_linear - 0.08) / (1.0 - 0.08);
+            assert!(
+                clipped_gray[channel].abs_diff(srgb_encode(expected_linear)) <= 1,
+                "channel {channel}: expected {}, got {}",
+                srgb_encode(expected_linear),
+                clipped_gray[channel]
+            );
+        }
+        assert_eq!(pixel(&black_clipped, 20, 10), [0, 0, 0, 255]);
     }
 }

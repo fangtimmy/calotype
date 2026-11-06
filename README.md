@@ -4,8 +4,8 @@
 takes it into linear Rec.2020 with camera balancing and profiling, grades it
 through a Rust graph on `wgpu`, then exports PNG or JPEG. The grading node set is
 still intentionally small, with exposure, white balance, saturation, and contrast
-plus log-luminance tone curve and OKLCh selective-color nodes currently
-available.
+plus scene-linear black/white point, log-luminance tone curve, and OKLCh
+selective-color nodes currently available.
 
 calotype is a local, deterministic, non-destructive image color-grading engine
 designed to be driven by AI-written Python programs.
@@ -28,6 +28,7 @@ with ct.Engine() as engine:
     balanced = graph.white_balance(source, temperature=5200, tint=4)
     exposed = graph.exposure(balanced, ev=0.35)
     graded = graph.saturation(exposed, amount=1.08)
+    graded = graph.black_white_point(graded, black_point=0.004, white_point=0.96)
     graded = graph.contrast(graded, amount=0.12)
     graded = graph.selective_color(
         graded,
