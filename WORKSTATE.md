@@ -2,7 +2,7 @@
 
 Updated: 2026-11-06
 Branch: `rewrite/rust-core`
-Latest feature commit: `1ea387f feat: expose render statistics and diagnostic RGB view`
+Latest feature commit: `c068c64 feat: add scene-linear black and white point node`
 
 ## Objective
 
@@ -20,9 +20,14 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 - The worktree is clean.
 - No code batch is in progress.
 - Implemented: RAW ingestion, white balance, exposure, saturation,
-  log-luminance contrast, log-luminance tone curve, OKLCh selective color,
-  sRGB/Display P3 export, render analysis, a bounded diagnostic RGB view, and a
-  one-image decoded-source cache.
+  scene-linear black/white point, log-luminance contrast, log-luminance tone
+  curve, OKLCh selective color, sRGB/Display P3 export, render analysis, a
+  bounded diagnostic RGB view, and a one-image decoded-source cache.
+- Black/white point maps Rec.2020 luminance through an explicit scene-linear
+  interval. Values below the black point become zero, the white point maps to
+  one, and highlights above it remain above one for later graph nodes. RGB is
+  scaled by the luminance ratio, and `black_point=0, white_point=1` is an exact
+  pass-through.
 - Selective color converts Rec.2020 linear input to OKLab on the GPU, selects a
   circular OKLCh hue band with feathering and near-neutral suppression, and
   applies weighted hue, chroma, and lightness changes. Pixels outside the
@@ -40,13 +45,14 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 
 ## Next Batch
 
-Add scene-linear black and white point controls:
+Add three-way color grading:
 
-1. Define identity, inversion, and out-of-range behavior in scene-linear Rec.2020.
-2. Preserve hue by operating through luminance while leaving unclamped highlights
-   available to later nodes.
-3. Validate synthetic ramps, identity, clipping statistics, graph composition,
-   and a real RAW render.
+1. Define overlapping shadow, midtone, and highlight weights from Rec.2020
+   luminance without introducing fixed stage boundaries.
+2. Apply hue-and-chroma offsets in a perceptual space while preserving neutrals
+   and exact identity at zero.
+3. Validate isolated tonal ranges, overlap behavior, graph composition, and a
+   real RAW render.
 4. Measure preview overhead and update the Python stub and color/API docs.
 
 ## Verification
@@ -65,7 +71,7 @@ uv run pytest -q
 
 Latest batch verification:
 
-- All Rust, Clippy, Ruff, and pytest gates pass: 18 Rust tests, 10 Python tests.
+- All Rust, Clippy, Ruff, and pytest gates pass: 19 Rust tests, 11 Python tests.
 - Release wheel builds for abi3 Python >= 3.10 and declares `numpy>=2.0`.
 - Real RAW: Sony ILCE-7CM2 `DSC00971.ARW`, 3072x4608. Selected green foliage
   shifted toward yellow-green while sky, clouds, and neutral stone stayed stable.
@@ -78,6 +84,10 @@ Latest batch verification:
 - Neutral versus selectively graded full-frame mean luminance changed from
   `0.1372` to `0.1385`; low clipping changed from `0.0022%` to `0.0042%` and
   high clipping from `0.0052%` to `0.0053%`.
+- Black/white point `0.012/0.92` on that full RAW changed mean luminance from
+  `0.1385` to `0.1396`, low clipping from `0.0035%` to `4.48%`, and left high
+  clipping at `0.0075%`. The 2K preview chain median changed from `64.41 ms` to
+  `68.95 ms`, a `4.54 ms` node overhead.
 
 Also render a real RAW sample and validate the exported ICC profile for every
 batch.
