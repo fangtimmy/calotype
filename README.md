@@ -7,7 +7,7 @@ still intentionally small, with exposure, white balance, saturation, and contras
 plus scene-linear black/white point, log-luminance tone curve, and OKLCh
 selective-color plus three-way color-grade nodes currently available. Typed
 luminance, geometric, OKLCh color-range, and freehand brush masks, mask inversion
-and combination, and masked blending support local adjustments.
+and combination, typed mask blur, and masked blending support local adjustments.
 
 calotype is a local, deterministic, non-destructive image color-grading engine
 designed to be driven by AI-written Python programs.

@@ -9,6 +9,7 @@ pub type NodeId = u32;
 pub const MAX_TONE_CURVE_POINTS: usize = 16;
 pub const MAX_BRUSH_STROKES: usize = 256;
 pub const MAX_BRUSH_POINTS: usize = 4096;
+pub const MAX_MASK_BLUR_SIGMA: f32 = 0.02;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MaskId(NodeId);
@@ -97,6 +98,11 @@ pub struct BrushStroke {
 #[derive(Clone, Debug, Default)]
 pub struct BrushMaskSettings {
     pub strokes: Vec<BrushStroke>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MaskBlurSettings {
+    pub sigma: f32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -213,6 +219,10 @@ pub(crate) enum Node {
     BrushMask {
         input: NodeId,
         settings: BrushMaskSettings,
+    },
+    MaskBlur {
+        input: MaskId,
+        settings: MaskBlurSettings,
     },
     MaskInvert {
         input: MaskId,
@@ -397,6 +407,12 @@ impl Graph {
         Ok(MaskId(self.push(Node::BrushMask { input, settings })))
     }
 
+    pub fn blur_mask(&mut self, input: MaskId, settings: MaskBlurSettings) -> Result<MaskId> {
+        self.mask_dimensions(input)?;
+        validate_mask_blur(settings)?;
+        Ok(MaskId(self.push(Node::MaskBlur { input, settings })))
+    }
+
     pub fn invert_mask(&mut self, input: MaskId) -> Result<MaskId> {
         self.mask_dimensions(input)?;
         Ok(MaskId(self.push(Node::MaskInvert { input })))
@@ -486,6 +502,7 @@ impl Graph {
             | Node::RadialMask { .. }
             | Node::ColorRangeMask { .. }
             | Node::BrushMask { .. }
+            | Node::MaskBlur { .. }
             | Node::MaskInvert { .. }
             | Node::MaskCombine { .. } => Err(Error::graph(format!(
                 "mask node {id} cannot be used as an image input"
@@ -503,6 +520,7 @@ impl Graph {
             | Node::RadialMask { input, .. }
             | Node::ColorRangeMask { input, .. }
             | Node::BrushMask { input, .. } => self.image_dimensions(*input),
+            Node::MaskBlur { input, .. } => self.mask_dimensions(*input),
             Node::MaskInvert { input } => self.mask_dimensions(*input),
             Node::MaskCombine { left, .. } => self.mask_dimensions(*left),
             _ => Err(Error::graph(format!(
@@ -686,6 +704,15 @@ fn validate_brush_mask(settings: &BrushMaskSettings) -> Result<()> {
                 "brush stroke {index} flow must be between 0 and 1"
             )));
         }
+    }
+    Ok(())
+}
+
+fn validate_mask_blur(settings: MaskBlurSettings) -> Result<()> {
+    if !settings.sigma.is_finite() || !(0.0..=MAX_MASK_BLUR_SIGMA).contains(&settings.sigma) {
+        return Err(Error::graph(format!(
+            "mask blur sigma must be finite and between 0 and {MAX_MASK_BLUR_SIGMA} short-edge units"
+        )));
     }
     Ok(())
 }

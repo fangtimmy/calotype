@@ -8,8 +8,8 @@ use calotype_core::{
     BlackWhitePointSettings, BrushMaskSettings, BrushStroke as CoreBrushStroke,
     ColorRangeMaskSettings, ColorSpace, ColorWheelSettings, Engine as CoreEngine, Frame,
     FrameStats, Graph as CoreGraph, LinearGradientMaskSettings, LuminanceRangeMaskSettings,
-    MaskCombineOp, MaskId, NodeId, Photo as CorePhoto, RadialMaskSettings, SelectiveColorSettings,
-    ThreeWayGradeSettings,
+    MaskBlurSettings, MaskCombineOp, MaskId, NodeId, Photo as CorePhoto, RadialMaskSettings,
+    SelectiveColorSettings, ThreeWayGradeSettings,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -499,6 +499,18 @@ impl Graph {
             .lock()
             .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
             .invert_mask(mask.id)
+            .map_err(to_value_error)?;
+        Ok(self.mask(id))
+    }
+
+    #[pyo3(signature = (mask, *, sigma=0.01))]
+    fn blur_mask(&self, mask: &Mask, sigma: f32) -> PyResult<Mask> {
+        self.ensure_same_mask(mask)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .blur_mask(mask.id, MaskBlurSettings { sigma })
             .map_err(to_value_error)?;
         Ok(self.mask(id))
     }

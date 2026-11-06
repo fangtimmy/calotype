@@ -154,6 +154,7 @@ Implemented numerical nodes currently include:
 | `graph.radial_mask(image, center_x=..., center_y=..., radius_x=..., radius_y=..., feather=...)` | Normalized center, short-edge-relative radii, feather `0..1` | Typed elliptical radial mask |
 | `graph.color_range_mask(image, hue=..., ...)` | OKLCh hue band, chroma interval, scene-linear EV interval, independent feathers | Typed color qualifier mask |
 | `graph.brush_mask(image, strokes=[...])` | Ordered `BrushStroke` values with normalized polyline points, short-edge-relative radius, hardness, flow, and erase | Typed freehand coverage mask |
+| `graph.blur_mask(mask, sigma=...)` | Gaussian sigma in `0..0.02` shorter-edge units, identity `0` | Typed separable mask blur |
 | `graph.invert_mask(mask)` | One mask | Scalar coverage inversion |
 | `graph.combine_masks(left, right, operation=...)` | Matching masks; `add`, `multiply`, or `subtract` | Clamped coverage composition |
 | `graph.blend(base, adjusted, mask)` | Two matching image branches and one matching mask | Normal blend from base to adjusted |
@@ -250,6 +251,20 @@ Strokes are applied in list order: paint uses source-over coverage and erase
 removes coverage, so overlapping paint strokes accumulate and later erase strokes
 can carve into earlier coverage. Empty stroke lists produce a zero mask. A brush
 mask accepts at most 256 strokes and 4096 total points.
+
+`blur_mask` applies a Gaussian blur to scalar coverage without changing its
+typed mask port or dimensions:
+
+```python
+soft_brush = graph.blur_mask(brush, sigma=0.008)
+soft_selection = graph.combine_masks(soft_brush, upper_frame, operation="multiply")
+```
+
+`sigma` is measured in shorter-image-edge units and must be finite in
+`0..=0.02`. `sigma=0` is an exact identity. The Gaussian uses a radius of
+`ceil(3 * sigma)` pixels and clamps sampling at image edges, so a constant mask
+remains constant through the boundary. Blurred masks can feed inversion,
+combination, and blending like any other typed mask.
 
 ## 7. Rendering
 

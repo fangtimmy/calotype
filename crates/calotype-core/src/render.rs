@@ -13,8 +13,8 @@ use crate::color::{
     rec2020_to_lms_matrix,
 };
 use crate::graph::{
-    BrushMaskSettings, ColorSpace, Graph, MAX_TONE_CURVE_POINTS, MaskCombineOp, MaskId, Node,
-    NodeId,
+    BrushMaskSettings, ColorSpace, Graph, MAX_TONE_CURVE_POINTS, MaskBlurSettings, MaskCombineOp,
+    MaskId, Node, NodeId,
 };
 use crate::source::synthetic_pattern;
 use crate::{Error, Result};
@@ -237,6 +237,7 @@ struct GpuRenderer {
     radial_mask: Kernel,
     color_range_mask: Kernel,
     brush_mask: Kernel,
+    mask_blur: Kernel,
     mask_combine: Kernel,
     blend: Kernel,
     masked_exposure: Kernel,
@@ -291,6 +292,7 @@ impl GpuRenderer {
         let radial_mask = Kernel::radial_mask(&device);
         let color_range_mask = Kernel::color_range_mask(&device);
         let brush_mask = Kernel::brush_mask(&device);
+        let mask_blur = Kernel::mask_blur(&device);
         let mask_combine = Kernel::mask_combine(&device);
         let blend = Kernel::blend(&device);
         let masked_exposure = Kernel::masked_exposure(&device);
@@ -313,6 +315,7 @@ impl GpuRenderer {
             radial_mask,
             color_range_mask,
             brush_mask,
+            mask_blur,
             mask_combine,
             blend,
             masked_exposure,
@@ -521,6 +524,7 @@ impl GpuRenderer {
             | Node::RadialMask { .. }
             | Node::ColorRangeMask { .. }
             | Node::BrushMask { .. }
+            | Node::MaskBlur { .. }
             | Node::MaskInvert { .. }
             | Node::MaskCombine { .. } => {
                 Err(Error::render("mask node cannot be evaluated as an image"))
@@ -561,6 +565,10 @@ impl GpuRenderer {
             Node::BrushMask { settings, .. } => {
                 let (width, height) = context.graph.mask_dimensions(mask)?;
                 self.apply_brush_mask(width, height, settings)
+            }
+            Node::MaskBlur { input, settings } => {
+                let (input, invert_input) = self.evaluate_mask_operand(context, *input)?;
+                self.apply_mask_blur(&input, *settings, invert_input)
             }
             Node::MaskInvert { .. } => {
                 return Err(Error::render(
@@ -1288,6 +1296,125 @@ impl GpuRenderer {
         destination
     }
 
+    fn apply_mask_blur(
+        &self,
+        source: &GpuMask,
+        settings: MaskBlurSettings,
+        invert_input: bool,
+    ) -> GpuMask {
+        if settings.sigma == 0.0 && !invert_input {
+            return source.clone();
+        }
+
+        let sigma_pixels = settings.sigma * source.width.min(source.height) as f32;
+        let (radius, weights) = gaussian_mask_kernel(sigma_pixels);
+        let weight_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("mask blur kernel"),
+                contents: bytemuck::cast_slice(&weights),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+
+        if radius == 0 {
+            let destination = self.create_mask_texture(source.width, source.height, "mask blur");
+            self.apply_mask_blur_pass(
+                source,
+                &destination,
+                [0, 0],
+                invert_input,
+                radius,
+                &weight_buffer,
+                "mask blur identity",
+            );
+            return destination;
+        }
+
+        let intermediate =
+            self.create_mask_texture(source.width, source.height, "mask blur horizontal");
+        self.apply_mask_blur_pass(
+            source,
+            &intermediate,
+            [1, 0],
+            false,
+            radius,
+            &weight_buffer,
+            "mask blur horizontal",
+        );
+        let destination =
+            self.create_mask_texture(source.width, source.height, "mask blur vertical");
+        self.apply_mask_blur_pass(
+            &intermediate,
+            &destination,
+            [0, 1],
+            invert_input,
+            radius,
+            &weight_buffer,
+            "mask blur vertical",
+        );
+        destination
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_mask_blur_pass(
+        &self,
+        source: &GpuMask,
+        destination: &GpuMask,
+        step: [i32; 2],
+        invert_mask: bool,
+        radius: u32,
+        weight_buffer: &wgpu::Buffer,
+        label: &str,
+    ) {
+        let params = MaskBlurParams {
+            radius,
+            invert_mask: u32::from(invert_mask),
+            step,
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("mask blur parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let source_view = source
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mask blur bind group"),
+            layout: &self.mask_blur.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: weight_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: param_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(
+            &self.mask_blur,
+            &bind_group,
+            source.width,
+            source.height,
+            label,
+        );
+    }
+
     fn apply_mask_combine(
         &self,
         left: &GpuMask,
@@ -1688,6 +1815,9 @@ fn count_node_references(
         | Node::BrushMask { input, .. } => {
             count_node_references(graph, *input, counts)?;
         }
+        Node::MaskBlur { input, .. } => {
+            count_node_references(graph, input.node_id(), counts)?;
+        }
         Node::MaskInvert { input } => {
             count_node_references(graph, input.node_id(), counts)?;
         }
@@ -1935,6 +2065,25 @@ impl Kernel {
             device,
             label,
             include_str!("shaders/brush_mask.wgsl"),
+            bind_group_layout,
+        )
+    }
+
+    fn mask_blur(device: &wgpu::Device) -> Self {
+        let label = "mask blur";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                storage_texture_entry(1, wgpu::TextureFormat::R32Float),
+                storage_buffer_entry(2),
+                uniform_entry(3),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            include_str!("shaders/mask_blur.wgsl"),
             bind_group_layout,
         )
     }
@@ -2196,6 +2345,14 @@ struct BrushStrokeData {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct MaskBlurParams {
+    radius: u32,
+    invert_mask: u32,
+    step: [i32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct MaskCombineParams {
     operation: u32,
     invert_left: u32,
@@ -2358,6 +2515,27 @@ fn workgroups(width: u32, height: u32, workgroup_x: u32, workgroup_y: u32) -> (u
     (width.div_ceil(workgroup_x), height.div_ceil(workgroup_y))
 }
 
+fn gaussian_mask_kernel(sigma_pixels: f32) -> (u32, Vec<f32>) {
+    if sigma_pixels == 0.0 {
+        return (0, vec![1.0]);
+    }
+
+    let radius = (3.0 * sigma_pixels).ceil().max(1.0) as u32;
+    let denominator = 2.0 * sigma_pixels * sigma_pixels;
+    let mut weights = Vec::with_capacity(radius as usize + 1);
+    weights.push(1.0);
+    let mut sum = 1.0;
+    for offset in 1..=radius {
+        let weight = (-((offset * offset) as f32) / denominator).exp();
+        sum += 2.0 * weight;
+        weights.push(weight);
+    }
+    for weight in &mut weights {
+        *weight /= sum;
+    }
+    (radius, weights)
+}
+
 fn extent(width: u32, height: u32) -> wgpu::Extent3d {
     wgpu::Extent3d {
         width,
@@ -2372,8 +2550,8 @@ mod tests {
     use crate::{
         BlackWhitePointSettings, BrushMaskSettings, BrushStroke, ColorRangeMaskSettings,
         ColorSpace, ColorWheelSettings, Graph, LinearGradientMaskSettings,
-        LuminanceRangeMaskSettings, MaskCombineOp, RadialMaskSettings, SelectiveColorSettings,
-        ThreeWayGradeSettings,
+        LuminanceRangeMaskSettings, MaskBlurSettings, MaskCombineOp, RadialMaskSettings,
+        SelectiveColorSettings, ThreeWayGradeSettings,
     };
 
     #[test]
@@ -2515,6 +2693,39 @@ mod tests {
 
     fn channel_sum(pixel: [u8; 4]) -> u16 {
         pixel[..3].iter().map(|value| u16::from(*value)).sum()
+    }
+
+    fn max_channel_difference(left: &Frame, right: &Frame) -> u8 {
+        left.pixels
+            .chunks_exact(4)
+            .zip(right.pixels.chunks_exact(4))
+            .flat_map(|(left, right)| {
+                (0..3).map(move |channel| left[channel].abs_diff(right[channel]))
+            })
+            .max()
+            .unwrap()
+    }
+
+    fn blend_coverage(base: &Frame, adjusted: &Frame, output: &Frame, x: u32, y: u32) -> f32 {
+        let base = pixel(base, x, y);
+        let adjusted = pixel(adjusted, x, y);
+        let output = pixel(output, x, y);
+        let channel = (0..3)
+            .max_by(|&left, &right| {
+                let left_available =
+                    srgb_decode(adjusted[left]) < 0.999 && srgb_decode(output[left]) < 0.999;
+                let right_available =
+                    srgb_decode(adjusted[right]) < 0.999 && srgb_decode(output[right]) < 0.999;
+                left_available.cmp(&right_available).then_with(|| {
+                    (srgb_decode(adjusted[left]) - srgb_decode(base[left]))
+                        .abs()
+                        .total_cmp(&(srgb_decode(adjusted[right]) - srgb_decode(base[right])).abs())
+                })
+            })
+            .unwrap();
+        let base = srgb_decode(base[channel]);
+        let adjusted = srgb_decode(adjusted[channel]);
+        ((srgb_decode(output[channel]) - base) / (adjusted - base)).clamp(0.0, 1.0)
     }
 
     fn srgb_encode(value: f32) -> u8 {
@@ -2909,6 +3120,34 @@ mod tests {
     }
 
     #[test]
+    fn mask_blur_rejects_invalid_sigma_and_preserves_dimensions() {
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(32, 24).unwrap();
+        let mask = graph
+            .radial_mask(
+                source,
+                RadialMaskSettings {
+                    center_x: 0.5,
+                    center_y: 0.5,
+                    radius_x: 0.25,
+                    radius_y: 0.25,
+                    feather: 0.0,
+                },
+            )
+            .unwrap();
+        for sigma in [-0.1, 0.021, f32::NAN] {
+            assert!(graph.blur_mask(mask, MaskBlurSettings { sigma }).is_err());
+        }
+        let blurred = graph
+            .blur_mask(mask, MaskBlurSettings { sigma: 0.01 })
+            .unwrap();
+        assert_eq!(
+            graph.mask_dimensions(blurred).unwrap(),
+            graph.mask_dimensions(mask).unwrap()
+        );
+    }
+
+    #[test]
     fn geometric_masks_follow_image_geometry_and_feather() {
         let engine = Engine::new().unwrap();
         let mut graph = Graph::new();
@@ -3223,6 +3462,186 @@ mod tests {
         let brush = engine.render(&graph, brush_output, None).unwrap();
         let radial = engine.render(&graph, radial_output, None).unwrap();
         assert_eq!(brush.pixels, radial.pixels);
+    }
+
+    #[test]
+    fn mask_blur_identity_constant_field_and_symmetry() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(600, 400).unwrap();
+        let adjusted = graph.exposure(source, 1.0).unwrap();
+        let circle = graph
+            .brush_mask(
+                source,
+                BrushMaskSettings {
+                    strokes: vec![BrushStroke {
+                        points: vec![[0.5, 0.5]],
+                        radius: 0.12,
+                        hardness: 1.0,
+                        flow: 1.0,
+                        erase: false,
+                    }],
+                },
+            )
+            .unwrap();
+        let zero_sigma = graph
+            .blur_mask(circle, MaskBlurSettings { sigma: 0.0 })
+            .unwrap();
+        let blurred = graph
+            .blur_mask(circle, MaskBlurSettings { sigma: 0.02 })
+            .unwrap();
+        let impulse = graph
+            .brush_mask(
+                source,
+                BrushMaskSettings {
+                    strokes: vec![BrushStroke {
+                        points: vec![[0.5, 0.5]],
+                        radius: 0.012,
+                        hardness: 1.0,
+                        flow: 1.0,
+                        erase: false,
+                    }],
+                },
+            )
+            .unwrap();
+        let blurred_impulse = graph
+            .blur_mask(impulse, MaskBlurSettings { sigma: 0.02 })
+            .unwrap();
+        let full = graph
+            .brush_mask(
+                source,
+                BrushMaskSettings {
+                    strokes: vec![BrushStroke {
+                        points: vec![[0.5, 0.5]],
+                        radius: 4.0,
+                        hardness: 1.0,
+                        flow: 1.0,
+                        erase: false,
+                    }],
+                },
+            )
+            .unwrap();
+        let blurred_full = graph
+            .blur_mask(full, MaskBlurSettings { sigma: 0.02 })
+            .unwrap();
+        let empty = graph
+            .brush_mask(
+                source,
+                BrushMaskSettings {
+                    strokes: Vec::new(),
+                },
+            )
+            .unwrap();
+        let blurred_empty = graph
+            .blur_mask(empty, MaskBlurSettings { sigma: 0.02 })
+            .unwrap();
+
+        let neutral_output = graph.output(source, ColorSpace::Srgb).unwrap();
+        let adjusted_output = graph.output(adjusted, ColorSpace::Srgb).unwrap();
+        let direct_blend = graph.blend(source, adjusted, circle).unwrap();
+        let direct_output = graph.output(direct_blend, ColorSpace::Srgb).unwrap();
+        let zero_blend = graph.blend(source, adjusted, zero_sigma).unwrap();
+        let zero_output = graph.output(zero_blend, ColorSpace::Srgb).unwrap();
+        let blurred_blend = graph.blend(source, adjusted, blurred).unwrap();
+        let blurred_output = graph.output(blurred_blend, ColorSpace::Srgb).unwrap();
+        let impulse_blend = graph.blend(source, adjusted, impulse).unwrap();
+        let impulse_output = graph.output(impulse_blend, ColorSpace::Srgb).unwrap();
+        let blurred_impulse_blend = graph.blend(source, adjusted, blurred_impulse).unwrap();
+        let blurred_impulse_output = graph
+            .output(blurred_impulse_blend, ColorSpace::Srgb)
+            .unwrap();
+        let blurred_full_blend = graph.blend(source, adjusted, blurred_full).unwrap();
+        let blurred_full_output = graph.output(blurred_full_blend, ColorSpace::Srgb).unwrap();
+        let blurred_empty_blend = graph.blend(source, adjusted, blurred_empty).unwrap();
+        let blurred_empty_output = graph.output(blurred_empty_blend, ColorSpace::Srgb).unwrap();
+
+        let neutral = engine.render(&graph, neutral_output, None).unwrap();
+        let adjusted = engine.render(&graph, adjusted_output, None).unwrap();
+        let direct = engine.render(&graph, direct_output, None).unwrap();
+        let zero = engine.render(&graph, zero_output, None).unwrap();
+        let blurred = engine.render(&graph, blurred_output, None).unwrap();
+        let impulse = engine.render(&graph, impulse_output, None).unwrap();
+        let blurred_impulse = engine.render(&graph, blurred_impulse_output, None).unwrap();
+        let blurred_full = engine.render(&graph, blurred_full_output, None).unwrap();
+        let blurred_empty = engine.render(&graph, blurred_empty_output, None).unwrap();
+
+        assert_eq!(zero.pixels, direct.pixels);
+        assert!(max_channel_difference(&blurred_full, &adjusted) <= 1);
+        assert!(max_channel_difference(&blurred_empty, &neutral) <= 1);
+        let left_coverage = blend_coverage(&neutral, &adjusted, &blurred, 254, 200);
+        let right_coverage = blend_coverage(&neutral, &adjusted, &blurred, 345, 200);
+        assert!(
+            (left_coverage - right_coverage).abs() < 0.01,
+            "{left_coverage} {right_coverage}"
+        );
+        assert_ne!(pixel(&blurred, 345, 200), pixel(&direct, 345, 200));
+        assert_ne!(pixel(&blurred, 365, 200), pixel(&direct, 365, 200));
+        assert!(
+            blend_coverage(&neutral, &adjusted, &blurred_impulse, 300, 200)
+                < blend_coverage(&neutral, &adjusted, &impulse, 300, 200)
+        );
+        assert!(
+            blend_coverage(&neutral, &adjusted, &blurred_impulse, 306, 200)
+                > blend_coverage(&neutral, &adjusted, &impulse, 306, 200)
+        );
+    }
+
+    #[test]
+    fn mask_blur_preserves_inversion_and_composes() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(600, 400).unwrap();
+        let adjusted = graph.exposure(source, 1.0).unwrap();
+        let circle = graph
+            .brush_mask(
+                source,
+                BrushMaskSettings {
+                    strokes: vec![BrushStroke {
+                        points: vec![[0.45, 0.5]],
+                        radius: 0.16,
+                        hardness: 0.6,
+                        flow: 0.8,
+                        erase: false,
+                    }],
+                },
+            )
+            .unwrap();
+        let settings = MaskBlurSettings { sigma: 0.015 };
+        let blurred = graph.blur_mask(circle, settings).unwrap();
+        let inverted = graph.invert_mask(circle).unwrap();
+        let blurred_inverted = graph.blur_mask(inverted, settings).unwrap();
+        let inverted_blurred = graph.invert_mask(blurred).unwrap();
+        let radial = graph
+            .radial_mask(
+                source,
+                RadialMaskSettings {
+                    center_x: 0.5,
+                    center_y: 0.5,
+                    radius_x: 0.4,
+                    radius_y: 0.4,
+                    feather: 0.3,
+                },
+            )
+            .unwrap();
+        let composed = graph
+            .combine_masks(blurred, radial, MaskCombineOp::Multiply)
+            .unwrap();
+
+        let neutral_output = graph.output(source, ColorSpace::Srgb).unwrap();
+        let first_blend = graph.blend(source, adjusted, blurred_inverted).unwrap();
+        let first_output = graph.output(first_blend, ColorSpace::Srgb).unwrap();
+        let second_blend = graph.blend(source, adjusted, inverted_blurred).unwrap();
+        let second_output = graph.output(second_blend, ColorSpace::Srgb).unwrap();
+        let composed_blend = graph.blend(source, adjusted, composed).unwrap();
+        let composed_output = graph.output(composed_blend, ColorSpace::Srgb).unwrap();
+
+        let neutral = engine.render(&graph, neutral_output, None).unwrap();
+        let first = engine.render(&graph, first_output, None).unwrap();
+        let second = engine.render(&graph, second_output, None).unwrap();
+        let composed = engine.render(&graph, composed_output, None).unwrap();
+
+        assert_eq!(first.pixels, second.pixels);
+        assert_ne!(pixel(&composed, 300, 200), pixel(&neutral, 300, 200));
     }
 
     #[test]

@@ -125,6 +125,15 @@ These lowerings preserve the graph's clamp, inversion, alpha, and mix semantics.
 Brush-mask stroke metadata and points are uploaded as compact read-only storage
 buffers; WGSL evaluates their ordered coverage without a CPU mask texture.
 
+`blur_mask` lowers to two `R32Float` compute passes, horizontal then vertical.
+The normalized Gaussian weights live in a read-only storage buffer, and the
+shader clamps out-of-image samples to the nearest edge. Inversion of the blur
+input is fused into the final vertical pass, avoiding an extra mask texture.
+For future tiled execution, mask blur requires a halo of
+`ceil(3 * sigma_pixels)` pixels on every side of a tile. Fetching only the tile
+without that halo would darken edges and would not be equivalent to full-frame
+rendering.
+
 Resource aliasing and buffer/texture reuse are allowed only when lifetimes are
 proven disjoint.
 

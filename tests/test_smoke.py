@@ -157,8 +157,17 @@ def test_invalid_graph_inputs_fail_at_the_boundary() -> None:
             strokes=[ct.BrushStroke(points=[(0.5, 0.5)], flow=-0.1)],
         )
 
-    mismatched = graph.synthetic_pattern(width=16, height=12)
     mask = graph.luminance_range_mask(source)
+    with pytest.raises(ValueError, match="sigma"):
+        graph.blur_mask(mask, sigma=-0.01)
+
+    with pytest.raises(ValueError, match="sigma"):
+        graph.blur_mask(mask, sigma=0.021)
+
+    with pytest.raises(ValueError, match="sigma"):
+        graph.blur_mask(mask, sigma=float("nan"))
+
+    mismatched = graph.synthetic_pattern(width=16, height=12)
     with pytest.raises(ValueError, match="dimensions"):
         graph.blend(source, mismatched, mask)
 
@@ -449,6 +458,44 @@ def test_brush_mask_paints_erases_and_composes() -> None:
         assert np.array_equal(erased_rgb[20, 20], neutral[20, 20])
         assert np.array_equal(combined_rgb[100, 160], bright[100, 160])
         assert np.array_equal(combined_rgb[20, 20], neutral[20, 20])
+
+
+def test_mask_blur_feathers_composes_and_has_exact_identity() -> None:
+    with ct.Engine() as engine:
+        graph = ct.Graph()
+        source = graph.synthetic_pattern(width=320, height=200)
+        adjusted = graph.exposure(source, ev=1.0)
+        paint = ct.BrushStroke(points=[(0.5, 0.5)], radius=0.08, hardness=1.0)
+        painted = graph.brush_mask(source, strokes=[paint])
+        identity = graph.blur_mask(painted, sigma=0.0)
+        blurred = graph.blur_mask(painted, sigma=0.02)
+        radial = graph.radial_mask(
+            source,
+            center_x=0.5,
+            center_y=0.5,
+            radius_x=0.35,
+            radius_y=0.35,
+            feather=0.1,
+        )
+        composed = graph.combine_masks(blurred, radial, operation="multiply")
+
+        neutral = engine.render(graph.output(source)).to_numpy()
+        bright = engine.render(graph.output(adjusted)).to_numpy()
+        painted_rgb = engine.render(graph.output(graph.blend(source, adjusted, painted))).to_numpy()
+        identity_rgb = engine.render(
+            graph.output(graph.blend(source, adjusted, identity))
+        ).to_numpy()
+        blurred_rgb = engine.render(graph.output(graph.blend(source, adjusted, blurred))).to_numpy()
+        composed_rgb = engine.render(
+            graph.output(graph.blend(source, adjusted, composed))
+        ).to_numpy()
+
+        assert np.array_equal(identity_rgb, painted_rgb)
+        assert np.array_equal(blurred_rgb[100, 160], bright[100, 160])
+        assert np.array_equal(painted_rgb[100, 180], neutral[100, 180])
+        assert not np.array_equal(blurred_rgb[100, 180], neutral[100, 180])
+        assert np.array_equal(composed_rgb[100, 160], bright[100, 160])
+        assert np.array_equal(composed_rgb[20, 20], neutral[20, 20])
 
 
 def test_selective_color_preserves_identity_and_alters_selected_hue(tmp_path: Path) -> None:

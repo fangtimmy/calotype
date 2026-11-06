@@ -40,6 +40,8 @@ Cover:
 - Node parameter validation.
 - Mask coordinate mapping.
 - Brush stroke geometry, feathering, overlap, and erase order.
+- Mask blur identity, impulse response, constant-field preservation, and edge
+  behavior.
 - Tile halo calculations.
 - Serialization and canonical hashing.
 - Error classification.

@@ -11,7 +11,7 @@ pub use error::{Error, Result};
 pub use graph::{
     BlackWhitePointSettings, BrushMaskSettings, BrushStroke, ColorRangeMaskSettings, ColorSpace,
     ColorWheelSettings, Graph, LinearGradientMaskSettings, LuminanceRangeMaskSettings,
-    MaskCombineOp, MaskId, NodeId, RadialMaskSettings, SelectiveColorSettings,
+    MaskBlurSettings, MaskCombineOp, MaskId, NodeId, RadialMaskSettings, SelectiveColorSettings,
     ThreeWayGradeSettings,
 };
 pub use raw::Photo;

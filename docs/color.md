@@ -235,6 +235,16 @@ constant along the centerline and falls smoothly to zero at the radius. Strokes
 compose in order with source-over paint and destination-out erase, so overlap and
 erasure are deterministic. An empty stroke list produces zero coverage.
 
+`blur_mask` applies an isotropic Gaussian filter to scalar coverage. `sigma` is
+expressed in shorter-image-edge units, so the visual feather width is stable
+across aspect ratios and preview scales. The renderer converts sigma to pixels,
+uses a normalized radius of `ceil(3 * sigma_pixels)`, and evaluates separate
+horizontal and vertical passes. Sampling clamps to the nearest image edge rather
+than treating outside pixels as zero, preserving constant full and empty masks
+at boundaries. `sigma=0` is an exact pass-through. Because the normalized
+Gaussian is linear, blurring an inverted mask is equivalent to inverting the
+blurred mask: `blur(1 - m) = 1 - blur(m)`.
+
 `invert_mask` converts typed coverage `m` to `1 - m`. It remains a typed graph
 node, but its renderer lowering folds inversion into the consuming mask
 combination or blend instead of storing a separate inverted mask texture.
