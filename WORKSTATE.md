@@ -2,7 +2,7 @@
 
 Updated: 2026-11-06
 Branch: `rewrite/rust-core`
-Latest feature commit: `97c19a9 feat: add typed brush masks`
+Latest feature commit: `6dc32a2 feat: add typed mask blur`
 
 ## Objective
 
@@ -17,14 +17,14 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 
 ## Current State
 
-- The worktree is clean.
+- The implementation worktree is clean after the companion documentation commit.
 - No code batch is in progress.
 - Implemented: RAW ingestion, white balance, exposure, saturation,
   scene-linear black/white point, log-luminance contrast, log-luminance tone
   curve, OKLCh selective color, three-way color grading, typed luminance,
-  geometric, OKLCh color-range and freehand brush masks, typed mask inversion and
-  combination, masked blending, sRGB/Display P3 export, render analysis, a
-  bounded diagnostic RGB view, and a one-image decoded-source cache.
+  geometric, OKLCh color-range and freehand brush masks, typed mask blur,
+  inversion and combination, masked blending, sRGB/Display P3 export, render
+  analysis, a bounded diagnostic RGB view, and a one-image decoded-source cache.
 - Black/white point maps Rec.2020 luminance through an explicit scene-linear
   interval. Values below the black point become zero, the white point maps to
   one, and highlights above it remain above one for later graph nodes. RGB is
@@ -62,6 +62,13 @@ Iterate toward a general, cross-platform professional RAW grading engine:
   use read-only GPU storage buffers with per-stroke bounds for early rejection.
   A mask supports up to 256 strokes and 4096 total points, and an empty stroke
   list is a zero mask.
+- `blur_mask` is a typed mask-to-mask Gaussian filter. Sigma is expressed in
+  shorter-image-edge units and is limited to `0..=0.02`; zero sigma is an exact
+  pass-through. The renderer uses a normalized radius of `ceil(3 * sigma)` and
+  evaluates horizontal then vertical `R32Float` compute passes. Sampling clamps
+  to the image edge, preserving constant full and empty masks at boundaries.
+  Input inversion is fused into the final pass, so
+  `blur(1 - coverage) = 1 - blur(coverage)` without an extra texture.
 - `invert_mask` is a typed one-input mask node computing `1 - coverage`. It can
   feed mask combination or blending. Renderer lowering folds inversion into the
   consuming operation, cancels consecutive inversions, and avoids materializing
@@ -88,18 +95,16 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 
 ## Next Batch
 
-Add a typed mask blur/feather node and establish the first neighborhood-filter
-lowering:
+Turn the neighborhood-filter contract into execution infrastructure:
 
-1. Define a `R32Float` mask-to-mask blur node with sigma expressed relative to
-   the shorter image edge and an exact zero-radius identity.
-2. Lower it to a separable horizontal/vertical Gaussian with explicit edge
-   handling, keeping generated data on the Rust/wgpu path.
-3. Preserve existing typed mask composition, inversion, dimensions, caching, and
-   blend behavior, with impulse, constant-region, boundary, and composition
-   tests.
-4. Document the tile-halo requirement for future tiled rendering, then validate
-   on real RAW and paired 2K performance before accepting the feature.
+1. Represent a mask-blur halo of `ceil(3 * sigma_pixels)` explicitly in render
+   planning rather than only in documentation.
+2. Add a tiled mask execution path that fetches overlapping source regions and
+   writes non-overlapping output tiles.
+3. Prove full-frame/tiled equivalence for constant fields, impulses, image
+   boundaries, inversion, and mask composition.
+4. Validate a tiled large-image path on real RAW and paired 2K performance before
+   accepting the scheduler.
 
 ## Verification
 
@@ -117,28 +122,29 @@ uv run pytest -q
 
 Latest batch verification:
 
-- All Rust, Clippy, Ruff, and pytest gates pass: 34 Rust tests, 16 Python tests.
+- All Rust, Clippy, Ruff, and pytest gates pass: 37 Rust tests, 17 Python tests.
 - Release wheel builds for abi3 Python >= 3.10 and declares `numpy>=2.0`.
 - Real RAW: Sony ILCE-7CM2 `DSC00971.ARW`, 3072x4608. The base used
   `5600 K / +4` white balance, `+0.7 EV` exposure, black/white point, contrast,
-  and saturation. A 16-stroke, 512-point brush mask used radius
-  `0.075..0.087`, hardness `0.35`, and flow `0.72` for `-0.3 EV` local
-  adjustment.
-- A single-point hard brush and equivalent circular radial mask produced exactly
-  the same full-resolution Display P3 output: ImageMagick `AE 0`, `PAE 0`,
-  `RMSE 0`.
-- Full-resolution mean output luminance changed from `0.1870` to `0.1720`; low
-  clipping remained at `0.02%`, and high clipping changed from `0.02%` to
-  `0.01%`.
-- Apple M4 Pro / Metal, warm decoded-source cache, 21 paired 2K-long-edge
-  samples: base median `50.40 ms`, brush-local median `72.10 ms`, and measured
-  overhead `21.70 ms`.
-- Exported Display P3 JPEGs contain an ICC profile identified as `Display P3`.
+  and saturation. A five-point brush mask used radius `0.085`, hardness `0.55`,
+  and flow `0.85` for a `-0.65 EV` local adjustment; its blur used sigma `0.006`,
+  or about `18.4 px` on the 3072-pixel short edge.
+- At full resolution, `sigma=0` matched the unblurred brush output exactly:
+  identical SHA-256 and ImageMagick `AE 0`, `PAE 0`, `RMSE 0`.
+- The blurred output changed only the mask transition and had global
+  blurred-vs-direct `RMSE 70.685` (`0.00107858` normalized). Full-resolution mean
+  luminance was `0.1821425` direct and `0.1821476` blurred; low/high output
+  clipping remained `0.0151%` / `0.0195%`.
+- The exported JPEG contains an ICC profile identified as `Display P3`.
+- Apple M4 Pro / Metal, warm decoded-source cache, 21 interleaved paired samples
+  at 2K long edge: base `49.50 ms`, brush-only `59.57 ms`, brush plus blur
+  `86.93 ms`, and blur plus combine plus blend `87.85 ms`.
 - Comparison artifacts (gitignored):
-  `artifacts/brush-mask/base-display-p3.jpg`,
-  `artifacts/brush-mask/local-brush-display-p3.jpg`,
-  `artifacts/brush-mask/radial-equivalent-brush-display-p3.jpg`, and
-  `artifacts/brush-mask/radial-equivalent-reference-display-p3.jpg`.
+  `artifacts/mask-blur/direct-display-p3.jpg`,
+  `artifacts/mask-blur/identity-sigma-zero-display-p3.jpg`,
+  `artifacts/mask-blur/blurred-display-p3.jpg`,
+  `artifacts/mask-blur/difference-auto-level.jpg`, and
+  `artifacts/mask-blur/direct-vs-blurred-crop.jpg`.
 
 Also render a real RAW sample and validate the exported ICC profile for every
 batch.
