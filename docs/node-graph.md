@@ -238,11 +238,11 @@ branch must not invalidate an unrelated output branch.
 
 The current GPU cache is process-local and memory-budgeted. It keys decoded
 sources without execution dimensions, and keys Image, Mask, and encoded Output
-resources with the typed kind, execution dimensions, mask tile schedule, shader
-manifest, and recursive node hash. Sources, common upstream branches, and
-sibling branches therefore survive parameter changes outside their dependency
-path. Cache bypass executes the same rendering path and only removes lookup and
-insertion.
+resources with the typed kind, execution dimensions, render schedule, tile
+region, shader manifest, and recursive node hash. Sources, common upstream
+branches, and sibling branches therefore survive parameter changes outside their
+dependency path. Cache bypass executes the same rendering path and only removes
+lookup and insertion.
 
 ## 11. Serialization
 

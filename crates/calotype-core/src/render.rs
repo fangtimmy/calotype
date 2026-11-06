@@ -15,18 +15,18 @@ use crate::color::{
     rec2020_to_lms_matrix,
 };
 use crate::graph::{
-    BrushMaskSettings, ColorSpace, Graph, MAX_TONE_CURVE_POINTS, MaskBlurSettings, MaskCombineOp,
-    MaskId, Node, NodeId,
+    BrushMaskSettings, ColorSpace, Graph, HaloSemantics, MAX_TONE_CURVE_POINTS, MaskBlurSettings,
+    MaskCombineOp, MaskId, Node, NodeId,
 };
-use crate::source::synthetic_pattern;
+use crate::source::synthetic_pattern_region;
 use crate::{Error, Result};
 
 const COPY_ROW_ALIGNMENT: u32 = 256;
-const DEFAULT_MASK_TILE_SIZE: u32 = 1024;
+const DEFAULT_TILE_SIZE: u32 = 1024;
 const WORKGROUP_X: u32 = 8;
 const WORKGROUP_Y: u32 = 8;
-const CACHE_SCHEMA_VERSION: u32 = 1;
-const SHADER_MANIFEST: &str = "calotype-shaders-v1";
+const CACHE_SCHEMA_VERSION: u32 = 2;
+const SHADER_MANIFEST: &str = "calotype-shaders-v2";
 pub const DEFAULT_MEMORY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_ANALYSIS_BINS: u32 = 256;
 pub const DEFAULT_WAVEFORM_WIDTH: u32 = 256;
@@ -94,11 +94,159 @@ pub struct RenderDiagnostics {
     pub cache_used_bytes: u64,
     pub cache_budget_bytes: u64,
     pub cache_bypassed: bool,
+    pub execution_mode: ExecutionMode,
+    pub tile_width: u32,
+    pub tile_height: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExecutionMode {
+    FullFrame,
+    Tiled,
+}
+
+impl ExecutionMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::FullFrame => "full-frame",
+            Self::Tiled => "tiled",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct PixelRegion {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+impl PixelRegion {
+    #[cfg(test)]
+    fn full(width: u32, height: u32) -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
+
+    fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn right(self) -> u32 {
+        self.x + self.width
+    }
+
+    fn bottom(self) -> u32 {
+        self.y + self.height
+    }
+
+    fn expand(self, halo: u32, canvas: (u32, u32)) -> Self {
+        let x = self.x.saturating_sub(halo);
+        let y = self.y.saturating_sub(halo);
+        let right = self.right().saturating_add(halo).min(canvas.0);
+        let bottom = self.bottom().saturating_add(halo).min(canvas.1);
+        Self::new(x, y, right - x, bottom - y)
+    }
+
+    fn origin(self) -> [u32; 2] {
+        [self.x, self.y]
+    }
+}
+
+fn maximum_expanded_tile_extent(
+    tile_width: u32,
+    tile_height: u32,
+    halo: u32,
+    canvas: (u32, u32),
+) -> (u32, u32) {
+    (
+        tile_width
+            .saturating_add(halo.saturating_mul(2))
+            .min(canvas.0),
+        tile_height
+            .saturating_add(halo.saturating_mul(2))
+            .min(canvas.1),
+    )
+}
+
+fn maximum_source_window_extent(
+    source: (u32, u32),
+    target: (u32, u32),
+    target_extent: (u32, u32),
+) -> (u32, u32) {
+    if source == target {
+        return target_extent;
+    }
+
+    // The mapped window can shift by less than one source pixel depending on
+    // where a tile starts. Add that phase allowance to the extent upper bound.
+    let width = (u64::from(target_extent.0) * u64::from(source.0))
+        .div_ceil(u64::from(target.0))
+        .saturating_add(1)
+        .min(u64::from(source.0)) as u32;
+    let height = (u64::from(target_extent.1) * u64::from(source.1))
+        .div_ceil(u64::from(target.1))
+        .saturating_add(1)
+        .min(u64::from(source.1)) as u32;
+    (width, height)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RenderSchedule {
+    FullFrame,
+    Tiled { tile_width: u32, tile_height: u32 },
+}
+
+impl RenderSchedule {
+    fn mode(self) -> ExecutionMode {
+        match self {
+            Self::FullFrame => ExecutionMode::FullFrame,
+            Self::Tiled { .. } => ExecutionMode::Tiled,
+        }
+    }
+
+    fn tile_size(self, execution: (u32, u32)) -> (u32, u32) {
+        match self {
+            Self::FullFrame => execution,
+            Self::Tiled {
+                tile_width,
+                tile_height,
+            } => (tile_width, tile_height),
+        }
+    }
+
+    fn regions(self, execution: (u32, u32)) -> Vec<PixelRegion> {
+        let (tile_width, tile_height) = self.tile_size(execution);
+        let mut regions = Vec::new();
+        let mut y = 0;
+        while y < execution.1 {
+            let height = tile_height.min(execution.1 - y);
+            let mut x = 0;
+            while x < execution.0 {
+                let width = tile_width.min(execution.0 - x);
+                regions.push(PixelRegion::new(x, y, width, height));
+                x += tile_width;
+            }
+            y += tile_height;
+        }
+        regions
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 struct RenderPlan {
     execution: (u32, u32),
+    schedule: RenderSchedule,
     diagnostics: RenderDiagnostics,
 }
 
@@ -108,13 +256,24 @@ impl RenderPlan {
         root: NodeId,
         long_edge: Option<u32>,
         capabilities: &GpuCapabilities,
+        memory_budget_bytes: u64,
     ) -> Result<Self> {
         let definition = graph.image_dimensions(root)?;
         let execution = target_dimensions(definition.0, definition.1, long_edge)?;
-        capabilities.validate_render_dimensions(definition, execution)?;
+        validate_render_dimensions(definition, execution)?;
         let resampling_policy = source_resampling_policy(graph, root, definition, execution)?;
+        let schedule = choose_schedule(
+            graph,
+            root,
+            definition,
+            execution,
+            capabilities,
+            memory_budget_bytes,
+        )?;
+        let (tile_width, tile_height) = schedule.tile_size(execution);
         Ok(Self {
             execution,
+            schedule,
             diagnostics: RenderDiagnostics {
                 definition_width: definition.0,
                 definition_height: definition.1,
@@ -127,8 +286,15 @@ impl RenderPlan {
                 cache_used_bytes: 0,
                 cache_budget_bytes: 0,
                 cache_bypassed: false,
+                execution_mode: schedule.mode(),
+                tile_width,
+                tile_height,
             },
         })
+    }
+
+    fn regions(self) -> Vec<PixelRegion> {
+        self.schedule.regions(self.execution)
     }
 }
 
@@ -140,6 +306,7 @@ struct ImageAnalysisPlan {
     definition: (u32, u32),
     execution: (u32, u32),
     resampling_policy: ResamplingPolicy,
+    schedule: RenderSchedule,
 }
 
 impl ImageAnalysisPlan {
@@ -148,6 +315,7 @@ impl ImageAnalysisPlan {
         node: NodeId,
         long_edge: Option<u32>,
         capabilities: &GpuCapabilities,
+        memory_budget_bytes: u64,
     ) -> Result<Self> {
         let (root, target_kind, color_space, encoded) = match graph.node(node)? {
             Node::Output { input, color_space } => (*input, "output", Some(*color_space), true),
@@ -158,30 +326,18 @@ impl ImageAnalysisPlan {
                 )));
             }
         };
-        Self::from_root(
-            graph,
-            root,
-            target_kind,
-            color_space,
-            encoded,
-            long_edge,
-            capabilities,
-        )
-    }
-
-    fn from_root(
-        graph: &Graph,
-        root: NodeId,
-        target_kind: &'static str,
-        color_space: Option<ColorSpace>,
-        encoded: bool,
-        long_edge: Option<u32>,
-        capabilities: &GpuCapabilities,
-    ) -> Result<Self> {
         let definition = graph.image_dimensions(root)?;
         let execution = analysis_target_dimensions(definition, long_edge)?;
-        capabilities.validate_render_dimensions(definition, execution)?;
+        validate_render_dimensions(definition, execution)?;
         let resampling_policy = source_resampling_policy(graph, root, definition, execution)?;
+        let schedule = choose_schedule(
+            graph,
+            root,
+            definition,
+            execution,
+            capabilities,
+            memory_budget_bytes,
+        )?;
         Ok(Self {
             root,
             target_kind,
@@ -190,6 +346,7 @@ impl ImageAnalysisPlan {
             definition,
             execution,
             resampling_policy,
+            schedule,
         })
     }
 
@@ -214,6 +371,7 @@ struct MaskAnalysisPlan {
     definition: (u32, u32),
     execution: (u32, u32),
     resampling_policy: ResamplingPolicy,
+    schedule: RenderSchedule,
 }
 
 impl MaskAnalysisPlan {
@@ -222,18 +380,28 @@ impl MaskAnalysisPlan {
         mask: MaskId,
         long_edge: Option<u32>,
         capabilities: &GpuCapabilities,
+        memory_budget_bytes: u64,
     ) -> Result<Self> {
         let root = mask.node_id();
         let definition = graph.mask_dimensions(mask)?;
         let execution = analysis_target_dimensions(definition, long_edge)?;
-        capabilities.validate_render_dimensions(definition, execution)?;
+        validate_render_dimensions(definition, execution)?;
         let resampling_policy = source_resampling_policy(graph, root, definition, execution)?;
+        let schedule = choose_schedule(
+            graph,
+            root,
+            definition,
+            execution,
+            capabilities,
+            memory_budget_bytes,
+        )?;
         Ok(Self {
             root,
             mask,
             definition,
             execution,
             resampling_policy,
+            schedule,
         })
     }
 
@@ -384,12 +552,12 @@ fn patch_pixel_bounds(patch: &AnalysisPatch, width: u32, height: u32) -> [u32; 4
     [min_x, min_y, max_x, max_y]
 }
 
-fn percentile_values(histogram: &[u32], pixel_count: u64, bins: u32) -> [f64; 3] {
+fn percentile_values(histogram: &[u64], pixel_count: u64, bins: u32) -> [f64; 3] {
     ANALYSIS_PERCENTILES.map(|percentile| {
         let target = percentile * pixel_count as f64;
         let mut cumulative = 0_u64;
         for (index, count) in histogram.iter().enumerate() {
-            cumulative += u64::from(*count);
+            cumulative += *count;
             if cumulative as f64 >= target {
                 return (index as f64 + 0.5) / f64::from(bins);
             }
@@ -747,6 +915,79 @@ impl RgbFrame {
     }
 }
 
+#[derive(Clone)]
+struct PatchAccumulator {
+    count: u64,
+    sum: [f64; 4],
+    minimum: [f64; 4],
+    maximum: [f64; 4],
+}
+
+impl Default for PatchAccumulator {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            sum: [0.0; 4],
+            minimum: [f64::INFINITY; 4],
+            maximum: [f64::NEG_INFINITY; 4],
+        }
+    }
+}
+
+impl PatchAccumulator {
+    const STRIDE: usize = 13;
+
+    fn add_partials(&mut self, partials: &[u32]) {
+        for partial in partials.chunks_exact(Self::STRIDE) {
+            let sample_count = u64::from(partial[0]);
+            if sample_count == 0 {
+                continue;
+            }
+            self.count += sample_count;
+            for value in 0..4 {
+                self.sum[value] += f64::from(f32::from_bits(partial[value + 1]));
+                self.minimum[value] =
+                    self.minimum[value].min(f64::from(f32::from_bits(partial[value + 5])));
+                self.maximum[value] =
+                    self.maximum[value].max(f64::from(f32::from_bits(partial[value + 9])));
+            }
+        }
+    }
+
+    fn finish(self, index: usize, patch: &AnalysisPatch) -> Result<PatchStatistics> {
+        if self.count == 0 {
+            return Err(Error::analysis(format!(
+                "analysis patch {index} selected no pixels"
+            )));
+        }
+        Ok(PatchStatistics {
+            x: patch.x,
+            y: patch.y,
+            width: patch.width,
+            height: patch.height,
+            pixel_count: self.count,
+            rgb_mean: [
+                self.sum[0] / self.count as f64,
+                self.sum[1] / self.count as f64,
+                self.sum[2] / self.count as f64,
+            ],
+            rgb_min: [self.minimum[0], self.minimum[1], self.minimum[2]],
+            rgb_max: [self.maximum[0], self.maximum[1], self.maximum[2]],
+            luminance_mean: self.sum[3] / self.count as f64,
+            luminance_min: self.minimum[3],
+            luminance_max: self.maximum[3],
+        })
+    }
+}
+
+struct MaskTileTotals {
+    count: u64,
+    sum: f64,
+    minimum: f64,
+    maximum: f64,
+    histogram: Vec<u32>,
+}
+
 struct GpuRenderer {
     _instance: wgpu::Instance,
     device: wgpu::Device,
@@ -878,31 +1119,14 @@ impl GpuCapabilities {
         Ok(())
     }
 
-    fn validate_render_dimensions(
-        &self,
-        definition: (u32, u32),
-        execution: (u32, u32),
-    ) -> Result<()> {
-        for (label, (width, height)) in [("source", definition), ("render execution", execution)] {
-            if width > self.max_texture_dimension_2d || height > self.max_texture_dimension_2d {
-                return Err(Error::image_too_large(format!(
-                    "{label} dimensions {width}x{height} exceed the adapter maximum texture dimension {}; use an image within that limit until tiled execution is available",
-                    self.max_texture_dimension_2d
-                )));
-            }
-        }
+    fn dispatch_fits(&self, width: u32, height: u32) -> bool {
+        let (dispatch_x, dispatch_y) = workgroups(width, height, WORKGROUP_X, WORKGROUP_Y);
+        dispatch_x <= self.max_compute_workgroups_per_dimension
+            && dispatch_y <= self.max_compute_workgroups_per_dimension
+    }
 
-        let (dispatch_x, dispatch_y) =
-            workgroups(execution.0, execution.1, WORKGROUP_X, WORKGROUP_Y);
-        if dispatch_x > self.max_compute_workgroups_per_dimension
-            || dispatch_y > self.max_compute_workgroups_per_dimension
-        {
-            return Err(Error::image_too_large(format!(
-                "render execution dimensions {}x{} require {dispatch_x}x{dispatch_y} compute workgroups, above the adapter limit {}",
-                execution.0, execution.1, self.max_compute_workgroups_per_dimension
-            )));
-        }
-        Ok(())
+    fn texture_fits(&self, width: u32, height: u32) -> bool {
+        width <= self.max_texture_dimension_2d && height <= self.max_texture_dimension_2d
     }
 }
 
@@ -1031,93 +1255,140 @@ impl GpuRenderer {
         long_edge: Option<u32>,
         cache_enabled: bool,
     ) -> Result<Frame> {
-        self.render_with_mask_tile_size_and_cache(
-            graph,
-            output,
-            long_edge,
-            Some(DEFAULT_MASK_TILE_SIZE),
-            cache_enabled,
-        )
-    }
-
-    #[cfg(test)]
-    fn render_with_mask_tile_size(
-        &self,
-        graph: &Graph,
-        output: NodeId,
-        long_edge: Option<u32>,
-        mask_tile_size: Option<u32>,
-    ) -> Result<Frame> {
-        self.render_with_mask_tile_size_and_cache(graph, output, long_edge, mask_tile_size, true)
-    }
-
-    fn render_with_mask_tile_size_and_cache(
-        &self,
-        graph: &Graph,
-        output: NodeId,
-        long_edge: Option<u32>,
-        mask_tile_size: Option<u32>,
-        cache_enabled: bool,
-    ) -> Result<Frame> {
         let started = Instant::now();
         let (input, color_space) = graph.output_node(output)?;
-        let plan = RenderPlan::new(graph, input, long_edge, &self.capabilities)?;
-        let (width, height) = plan.execution;
-
-        let mut context = RenderContext::new(
+        let memory_budget_bytes = self
+            .cache
+            .lock()
+            .map_err(|_| Error::render("render cache lock is poisoned"))?
+            .budget_bytes;
+        let plan = RenderPlan::new(
             graph,
             input,
-            plan.execution,
-            &self.cache,
-            cache_enabled,
-            mask_tile_size,
+            long_edge,
+            &self.capabilities,
+            memory_budget_bytes,
         )?;
-        let output_image = match context.lookup(output, CacheKind::Encoded)? {
-            Some(CachedResource::Encoded(image)) => image,
-            Some(_) => {
-                return Err(Error::render(
-                    "encoded output cache returned a non-encoded resource",
-                ));
-            }
-            None => {
-                let input_image = self.evaluate_image(&mut context, input)?;
-                if (input_image.width, input_image.height) != plan.execution {
-                    return Err(Error::render(format!(
-                        "graph produced {}x{}; expected planned execution size {}x{}",
-                        input_image.width, input_image.height, width, height
-                    )));
-                }
-                let image = self.encode_output(&input_image, color_space, "encoded output")?;
-                let key = context.cache_key(output, CacheKind::Encoded)?;
-                context.store(
-                    &key,
-                    CachedResource::Encoded(image.clone()),
-                    texture_bytes(width, height, 4)?,
-                )?;
-                image
-            }
-        };
+        let (width, height) = plan.execution;
+        let mut pixels = vec![0_u8; width as usize * height as usize * 4];
+        let mut cache_hits = 0_u32;
+        let mut cache_misses = 0_u32;
+        let mut cache_evictions = 0_u64;
+        let mut cache_diagnostics = None;
 
-        let padded_bytes_per_row = width
+        for region in plan.regions() {
+            let mut context = RenderContext::new(
+                graph,
+                input,
+                plan.execution,
+                region,
+                plan.schedule,
+                &self.cache,
+                cache_enabled,
+            )?;
+            let output_image = match context.lookup(output, CacheKind::Encoded, region)? {
+                Some(CachedResource::Encoded(image)) => image,
+                Some(_) => {
+                    return Err(Error::render(
+                        "encoded output cache returned a non-encoded resource",
+                    ));
+                }
+                None => {
+                    let input_image = self.evaluate_image(&mut context, input, region)?;
+                    if (input_image.origin, input_image.width, input_image.height)
+                        != (region.origin(), region.width, region.height)
+                    {
+                        return Err(Error::render(format!(
+                            "graph produced origin {:?} at {}x{}; expected origin {:?} at {}x{}",
+                            input_image.origin,
+                            input_image.width,
+                            input_image.height,
+                            region.origin(),
+                            region.width,
+                            region.height
+                        )));
+                    }
+                    let image = self.encode_output(&input_image, color_space, "encoded output")?;
+                    let key = context.cache_key(output, CacheKind::Encoded, region)?;
+                    context.store(
+                        &key,
+                        CachedResource::Encoded(image.clone()),
+                        texture_bytes(region.width, region.height, 4)?,
+                    )?;
+                    image
+                }
+            };
+
+            self.read_encoded_tile(&output_image, region, width, &mut pixels)?;
+            let diagnostics = context.cache_diagnostics();
+            cache_hits = cache_hits.saturating_add(diagnostics.cache_hits);
+            cache_misses = cache_misses.saturating_add(diagnostics.cache_misses);
+            cache_evictions = cache_evictions.saturating_add(diagnostics.cache_evictions);
+            cache_diagnostics = Some(diagnostics);
+        }
+
+        let cache_diagnostics = cache_diagnostics.ok_or_else(|| {
+            Error::render("render plan produced no tiles for a positive-size image")
+        })?;
+        let diagnostics = plan.diagnostics.with_cache(CacheDiagnostics {
+            cache_hits,
+            cache_misses,
+            cache_evictions,
+            cache_used_bytes: cache_diagnostics.cache_used_bytes,
+            cache_budget_bytes: cache_diagnostics.cache_budget_bytes,
+            cache_bypassed: cache_diagnostics.cache_bypassed,
+        });
+
+        Ok(Frame {
+            width,
+            height,
+            color_space,
+            pixels,
+            render_time_ms: started.elapsed().as_secs_f64() * 1000.0,
+            diagnostics,
+        })
+    }
+
+    fn read_encoded_tile(
+        &self,
+        image: &GpuImage,
+        region: PixelRegion,
+        frame_width: u32,
+        pixels: &mut [u8],
+    ) -> Result<()> {
+        if (image.origin, image.width, image.height)
+            != (region.origin(), region.width, region.height)
+        {
+            return Err(Error::render(format!(
+                "encoded output tile has origin {:?} at {}x{}; expected origin {:?} at {}x{}",
+                image.origin,
+                image.width,
+                image.height,
+                region.origin(),
+                region.width,
+                region.height
+            )));
+        }
+        let padded_bytes_per_row = region
+            .width
             .checked_mul(4)
             .map(|row| row.div_ceil(COPY_ROW_ALIGNMENT) * COPY_ROW_ALIGNMENT)
             .ok_or_else(|| Error::render("output row size overflow"))?;
-        let buffer_size = padded_bytes_per_row as u64 * height as u64;
+        let buffer_size = u64::from(padded_bytes_per_row) * u64::from(region.height);
         let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("output readback"),
+            label: Some("output tile readback"),
             size: buffer_size,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("output readback"),
+                label: Some("output tile readback"),
             });
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &output_image.texture,
+                texture: &image.texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -1127,14 +1398,10 @@ impl GpuRenderer {
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(padded_bytes_per_row),
-                    rows_per_image: Some(height),
+                    rows_per_image: Some(region.height),
                 },
             },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
+            extent(region.width, region.height),
         );
         let submission = self.queue.submit(Some(encoder.finish()));
         #[cfg(test)]
@@ -1155,27 +1422,20 @@ impl GpuRenderer {
             .recv()
             .map_err(|error| Error::render(format!("GPU readback callback failed: {error}")))?
             .map_err(|error| Error::render(format!("GPU buffer mapping failed: {error}")))?;
-
         let mapped = slice
             .get_mapped_range()
             .map_err(|error| Error::render(format!("mapped range unavailable: {error}")))?;
-        let row_bytes = width as usize * 4;
-        let mut pixels = Vec::with_capacity(row_bytes * height as usize);
-        for row in 0..height as usize {
-            let start = row * padded_bytes_per_row as usize;
-            pixels.extend_from_slice(&mapped[start..start + row_bytes]);
+        let tile_row_bytes = region.width as usize * 4;
+        let frame_row_bytes = frame_width as usize * 4;
+        for row in 0..region.height as usize {
+            let source_start = row * padded_bytes_per_row as usize;
+            let target_start = (region.y as usize + row) * frame_row_bytes + region.x as usize * 4;
+            pixels[target_start..target_start + tile_row_bytes]
+                .copy_from_slice(&mapped[source_start..source_start + tile_row_bytes]);
         }
         drop(mapped);
         readback.unmap();
-
-        Ok(Frame {
-            width,
-            height,
-            color_space,
-            pixels,
-            render_time_ms: started.elapsed().as_secs_f64() * 1000.0,
-            diagnostics: plan.diagnostics.with_cache(context.cache_diagnostics()),
-        })
+        Ok(())
     }
 
     fn analyze_image(
@@ -1187,37 +1447,21 @@ impl GpuRenderer {
     ) -> Result<ImageAnalysis> {
         let started = Instant::now();
         validate_analysis_options(options)?;
-        let plan = ImageAnalysisPlan::new(graph, node, long_edge, &self.capabilities)?;
+        let memory_budget_bytes = self
+            .cache
+            .lock()
+            .map_err(|_| Error::render("render cache lock is poisoned"))?
+            .budget_bytes;
+        let plan = ImageAnalysisPlan::new(
+            graph,
+            node,
+            long_edge,
+            &self.capabilities,
+            memory_budget_bytes,
+        )?;
         let (width, height) = plan.execution;
         validate_analysis_pixel_count(plan.execution)?;
         self.validate_analysis_buffers(options)?;
-
-        let mut context = RenderContext::new(
-            graph,
-            plan.root,
-            plan.execution,
-            &self.cache,
-            true,
-            Some(DEFAULT_MASK_TILE_SIZE),
-        )?;
-        let image = self.evaluate_image(&mut context, plan.root)?;
-        if (image.width, image.height) != plan.execution {
-            return Err(Error::render(format!(
-                "analysis produced {}x{}; expected {}x{}",
-                image.width, image.height, width, height
-            )));
-        }
-
-        // The storage conversion is the output quantization contract.
-        let analysis_image = if plan.encoded {
-            self.encode_output(
-                &image,
-                plan.color_space.expect("encoded plans carry a color space"),
-                "analysis output encoding",
-            )?
-        } else {
-            image
-        };
         let luma_weights = if plan.encoded {
             encoded_luminance_weights(plan.color_space.expect("encoded plans carry a color space"))
         } else {
@@ -1228,73 +1472,84 @@ impl GpuRenderer {
             1.0 / (2.0 * (1.0 - luma_weights[0])),
         ];
         let layout = ScopeLayout::new(options);
-        let params = AnalysisParams {
-            bins: options.bins,
-            waveform_width: options.waveform_width,
-            waveform_levels: options.waveform_levels,
-            vectorscope_size: options.vectorscope_size,
-            width,
-            height,
-            encoded: u32::from(plan.encoded),
-            patch_index: 0,
-            luma: [luma_weights[0], luma_weights[1], luma_weights[2], 0.0],
-            chroma_scale: [chroma_scale[0], chroma_scale[1], 0.0, 0.0],
-            rect_min: [0, 0],
-            rect_max: [0, 0],
-            rect_groups_x: 0,
-            _padding: [0; 3],
-        };
-        let param_buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("analysis parameters"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-        let counters = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("scope counters"),
-                contents: &vec![0_u8; layout.total * size_of::<u32>()],
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            });
-        let source_view = analysis_image
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("scope bind group"),
-            layout: &self.scope.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&source_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: param_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: counters.as_entire_binding(),
-                },
-            ],
-        });
-        self.dispatch(&self.scope, &bind_group, width, height, "scope reduction");
-        let counters = self.read_buffer_u32(&counters, layout.total as u64, "scope counters")?;
-        let non_finite = u64::from(counters[layout.non_finite]);
+        let mut counters = vec![0_u64; layout.total];
+        let mut patch_totals = vec![PatchAccumulator::default(); options.patches.len()];
+        for region in plan.schedule.regions(plan.execution) {
+            let mut context = RenderContext::new(
+                graph,
+                plan.root,
+                plan.execution,
+                region,
+                plan.schedule,
+                &self.cache,
+                true,
+            )?;
+            let image = self.evaluate_image(&mut context, plan.root, region)?;
+            if (image.origin, image.width, image.height)
+                != (region.origin(), region.width, region.height)
+            {
+                return Err(Error::render(format!(
+                    "analysis tile produced origin {:?} at {}x{}; expected origin {:?} at {}x{}",
+                    image.origin,
+                    image.width,
+                    image.height,
+                    region.origin(),
+                    region.width,
+                    region.height
+                )));
+            }
+
+            // The storage conversion is the output quantization contract.
+            let analysis_image = if plan.encoded {
+                self.encode_output(
+                    &image,
+                    plan.color_space.expect("encoded plans carry a color space"),
+                    "analysis output encoding",
+                )?
+            } else {
+                image
+            };
+            let params = AnalysisParams {
+                bins: options.bins,
+                waveform_width: options.waveform_width,
+                waveform_levels: options.waveform_levels,
+                vectorscope_size: options.vectorscope_size,
+                width,
+                height,
+                encoded: u32::from(plan.encoded),
+                patch_index: 0,
+                luma: [luma_weights[0], luma_weights[1], luma_weights[2], 0.0],
+                chroma_scale: [chroma_scale[0], chroma_scale[1], 0.0, 0.0],
+                rect_min: [0, 0],
+                rect_max: [0, 0],
+                rect_groups_x: 0,
+                _padding: [0; 3],
+                tile_origin: region.origin(),
+                _trailing_padding: [0; 2],
+            };
+            let tile_counters = self.reduce_scope_tile(&analysis_image, &params, layout.total)?;
+            for (total, value) in counters.iter_mut().zip(tile_counters) {
+                *total += u64::from(value);
+            }
+            self.accumulate_patch_tile(
+                &analysis_image,
+                options,
+                &params,
+                region,
+                &mut patch_totals,
+            )?;
+        }
+        let non_finite = counters[layout.non_finite];
         if non_finite != 0 {
             return Err(Error::analysis(format!(
                 "image-node analysis encountered {non_finite} non-finite scene-linear samples; use an Output node to inspect deterministic clamped output storage"
             )));
         }
-
-        let patches = self.analyze_patches(
-            &analysis_image,
-            options,
-            &params,
-            &luma_weights,
-            plan.encoded,
-        )?;
+        let patches = patch_totals
+            .into_iter()
+            .enumerate()
+            .map(|(index, totals)| totals.finish(index, &options.patches[index]))
+            .collect::<Result<Vec<_>>>()?;
 
         let histogram_start = layout.rgb_histogram;
         let luminance_start = layout.luminance_histogram;
@@ -1302,27 +1557,21 @@ impl GpuRenderer {
         let vectorscope_start = layout.vectorscope;
         let clipping_start = layout.clipping;
         let bins = options.bins as usize;
-        let rgb_histogram = counters[histogram_start..histogram_start + 3 * bins]
-            .iter()
-            .map(|value| u64::from(*value))
-            .collect();
-        let luminance_histogram = counters[luminance_start..luminance_start + bins]
-            .iter()
-            .map(|value| u64::from(*value))
-            .collect::<Vec<_>>();
+        let rgb_histogram = counters[histogram_start..histogram_start + 3 * bins].to_vec();
+        let luminance_histogram = counters[luminance_start..luminance_start + bins].to_vec();
         let pixel_count = u64::from(width) * u64::from(height);
-        let low_clipping_counts =
-            std::array::from_fn(|channel| u64::from(counters[clipping_start + channel]));
+        let low_clipping_counts = std::array::from_fn(|channel| counters[clipping_start + channel]);
         let high_clipping_counts =
-            std::array::from_fn(|channel| u64::from(counters[clipping_start + 3 + channel]));
+            std::array::from_fn(|channel| counters[clipping_start + 3 + channel]);
         let low_clipping_percent =
             low_clipping_counts.map(|count| count as f64 / pixel_count as f64 * 100.0);
         let high_clipping_percent =
             high_clipping_counts.map(|count| count as f64 / pixel_count as f64 * 100.0);
         let rgb_percentiles = std::array::from_fn(|channel| {
-            let histogram =
-                &counters[histogram_start + channel * bins..histogram_start + (channel + 1) * bins];
-            percentile_values(histogram, pixel_count, options.bins)
+            let histogram = counters
+                [histogram_start + channel * bins..histogram_start + (channel + 1) * bins]
+                .to_vec();
+            percentile_values(&histogram, pixel_count, options.bins)
         });
         let luminance_percentiles = percentile_values(
             &counters[luminance_start..luminance_start + bins],
@@ -1346,15 +1595,10 @@ impl GpuRenderer {
             luminance_percentiles,
             waveform_width: options.waveform_width,
             waveform_levels: options.waveform_levels,
-            waveform: counters[waveform_start..waveform_start + layout.waveform_len]
-                .iter()
-                .map(|value| u64::from(*value))
-                .collect(),
+            waveform: counters[waveform_start..waveform_start + layout.waveform_len].to_vec(),
             vectorscope_size: options.vectorscope_size,
             vectorscope: counters[vectorscope_start..vectorscope_start + layout.vectorscope_len]
-                .iter()
-                .map(|value| u64::from(*value))
-                .collect(),
+                .to_vec(),
             patches,
             analysis_time_ms: started.elapsed().as_secs_f64() * 1000.0,
         })
@@ -1374,29 +1618,87 @@ impl GpuRenderer {
                 "patch analysis is only available for image and output nodes",
             ));
         }
-        let plan = MaskAnalysisPlan::new(graph, mask, long_edge, &self.capabilities)?;
+        let memory_budget_bytes = self
+            .cache
+            .lock()
+            .map_err(|_| Error::render("render cache lock is poisoned"))?
+            .budget_bytes;
+        let plan = MaskAnalysisPlan::new(
+            graph,
+            mask,
+            long_edge,
+            &self.capabilities,
+            memory_budget_bytes,
+        )?;
         let (width, height) = plan.execution;
         validate_analysis_pixel_count(plan.execution)?;
         self.validate_analysis_buffers(options)?;
-
-        let mut context = RenderContext::new(
-            graph,
-            plan.root,
-            plan.execution,
-            &self.cache,
-            true,
-            Some(DEFAULT_MASK_TILE_SIZE),
-        )?;
-        let (mask_image, invert) = self.evaluate_mask_operand(&mut context, plan.mask)?;
-        if (mask_image.width, mask_image.height) != plan.execution {
+        let bins = options.bins;
+        let pixel_count = u64::from(width) * u64::from(height);
+        let mut histogram = vec![0_u64; bins as usize];
+        let mut count = 0_u64;
+        let mut sum = 0.0_f64;
+        let mut minimum = f64::INFINITY;
+        let mut maximum = f64::NEG_INFINITY;
+        for region in plan.schedule.regions(plan.execution) {
+            let mut context = RenderContext::new(
+                graph,
+                plan.root,
+                plan.execution,
+                region,
+                plan.schedule,
+                &self.cache,
+                true,
+            )?;
+            let (mask_image, invert) =
+                self.evaluate_mask_operand(&mut context, plan.mask, region)?;
+            if (mask_image.origin, mask_image.width, mask_image.height)
+                != (region.origin(), region.width, region.height)
+            {
+                return Err(Error::render(format!(
+                    "mask analysis tile produced origin {:?} at {}x{}; expected origin {:?} at {}x{}",
+                    mask_image.origin,
+                    mask_image.width,
+                    mask_image.height,
+                    region.origin(),
+                    region.width,
+                    region.height
+                )));
+            }
+            let tile = self.reduce_mask_tile(&mask_image, bins, invert)?;
+            count += tile.count;
+            sum += tile.sum;
+            minimum = minimum.min(tile.minimum);
+            maximum = maximum.max(tile.maximum);
+            for (total, value) in histogram.iter_mut().zip(tile.histogram) {
+                *total += u64::from(value);
+            }
+        }
+        if count != pixel_count {
             return Err(Error::render(format!(
-                "mask analysis produced {}x{}; expected {}x{}",
-                mask_image.width, mask_image.height, width, height
+                "mask coverage reduction counted {count} pixels; expected {pixel_count}"
             )));
         }
 
-        let bins = options.bins;
-        let (groups_x, groups_y) = workgroups(width, height, 64, 64);
+        Ok(MaskAnalysis {
+            diagnostics: plan.diagnostics(),
+            bins,
+            pixel_count,
+            coverage_min: minimum,
+            coverage_max: maximum,
+            coverage_mean: sum / pixel_count as f64,
+            coverage_histogram: histogram,
+            analysis_time_ms: started.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    fn reduce_mask_tile(
+        &self,
+        mask_image: &GpuMask,
+        bins: u32,
+        invert: bool,
+    ) -> Result<MaskTileTotals> {
+        let (groups_x, groups_y) = workgroups(mask_image.width, mask_image.height, 64, 64);
         let partial_count = u64::from(groups_x) * u64::from(groups_y);
         let partial_elements = partial_count
             .checked_mul(4)
@@ -1476,10 +1778,10 @@ impl GpuRenderer {
             pass.dispatch_workgroups(groups_x, groups_y, 1);
         }
         self.queue.submit(Some(encoder.finish()));
-        let counters = self.read_buffer_u32(&counters, bins as u64, "mask coverage counters")?;
+        let histogram =
+            self.read_buffer_u32(&counters, u64::from(bins), "mask coverage counters")?;
         let partials =
             self.read_buffer_u32(&partials, partial_elements, "mask coverage partials")?;
-        let pixel_count = u64::from(width) * u64::from(height);
         let mut count = 0_u64;
         let mut sum = 0.0_f64;
         let mut minimum = f64::INFINITY;
@@ -1494,48 +1796,93 @@ impl GpuRenderer {
             minimum = minimum.min(f64::from(f32::from_bits(partial[2])));
             maximum = maximum.max(f64::from(f32::from_bits(partial[3])));
         }
-        if count != pixel_count {
-            return Err(Error::render(format!(
-                "mask coverage reduction counted {count} pixels; expected {pixel_count}"
-            )));
-        }
-
-        Ok(MaskAnalysis {
-            diagnostics: plan.diagnostics(),
-            bins,
-            pixel_count,
-            coverage_min: minimum,
-            coverage_max: maximum,
-            coverage_mean: sum / pixel_count as f64,
-            coverage_histogram: counters[..bins as usize]
-                .iter()
-                .map(|value| u64::from(*value))
-                .collect(),
-            analysis_time_ms: started.elapsed().as_secs_f64() * 1000.0,
+        Ok(MaskTileTotals {
+            count,
+            sum,
+            minimum,
+            maximum,
+            histogram,
         })
     }
 
-    fn analyze_patches(
+    fn reduce_scope_tile(
+        &self,
+        image: &GpuImage,
+        params: &AnalysisParams,
+        counter_count: usize,
+    ) -> Result<Vec<u32>> {
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("analysis parameters"),
+                contents: bytemuck::bytes_of(params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let counters = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("scope counters"),
+                contents: &vec![0_u8; counter_count * size_of::<u32>()],
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            });
+        let source_view = image
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scope bind group"),
+            layout: &self.scope.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: param_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: counters.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(
+            &self.scope,
+            &bind_group,
+            image.width,
+            image.height,
+            "scope reduction",
+        );
+        self.read_buffer_u32(&counters, counter_count as u64, "scope counters")
+    }
+
+    fn accumulate_patch_tile(
         &self,
         image: &GpuImage,
         options: &AnalysisOptions,
         base_params: &AnalysisParams,
-        luma_weights: &[f32; 3],
-        encoded: bool,
-    ) -> Result<Vec<PatchStatistics>> {
+        region: PixelRegion,
+        totals: &mut [PatchAccumulator],
+    ) -> Result<()> {
         if options.patches.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
-        const STRIDE: usize = 13;
         let source_view = image
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let mut patches = Vec::with_capacity(options.patches.len());
         for (index, patch) in options.patches.iter().enumerate() {
-            let [min_x, min_y, max_x, max_y] = patch_pixel_bounds(patch, image.width, image.height);
+            let [min_x, min_y, max_x, max_y] =
+                patch_pixel_bounds(patch, base_params.width, base_params.height);
+            let min_x = min_x.max(region.x);
+            let min_y = min_y.max(region.y);
+            let max_x = max_x.min(region.right());
+            let max_y = max_y.min(region.bottom());
+            if min_x >= max_x || min_y >= max_y {
+                continue;
+            }
             let (groups_x, groups_y) = workgroups(max_x - min_x, max_y - min_y, 64, 64);
             let partial_count = u64::from(groups_x) * u64::from(groups_y);
-            let partial_elements = partial_count * STRIDE as u64;
+            let partial_elements = partial_count * PatchAccumulator::STRIDE as u64;
             let partial_bytes = partial_elements * size_of::<u32>() as u64;
             if partial_bytes > self.capabilities.max_storage_buffer_binding_size {
                 return Err(Error::capability(format!(
@@ -1548,18 +1895,12 @@ impl GpuRenderer {
             params.rect_min = [min_x, min_y];
             params.rect_max = [max_x, max_y];
             params.rect_groups_x = groups_x;
-            params.luma = [luma_weights[0], luma_weights[1], luma_weights[2], 0.0];
-            params.encoded = u32::from(encoded);
             let partial_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("patch statistics partials"),
                 size: partial_bytes,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
-            let mut count = 0_u64;
-            let mut sum = [0.0_f64; 4];
-            let mut minimum = [f64::INFINITY; 4];
-            let mut maximum = [f64::NEG_INFINITY; 4];
             let param_buffer = self
                 .device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1605,44 +1946,9 @@ impl GpuRenderer {
                 partial_elements,
                 "patch statistics partials",
             )?;
-            for partial in partials.chunks_exact(STRIDE) {
-                let partial_samples = u64::from(partial[0]);
-                if partial_samples == 0 {
-                    continue;
-                }
-                count += partial_samples;
-                for value in 0..4 {
-                    sum[value] += f64::from(f32::from_bits(partial[value + 1]));
-                    minimum[value] =
-                        minimum[value].min(f64::from(f32::from_bits(partial[value + 5])));
-                    maximum[value] =
-                        maximum[value].max(f64::from(f32::from_bits(partial[value + 9])));
-                }
-            }
-            if count == 0 {
-                return Err(Error::analysis(format!(
-                    "analysis patch {index} selected no pixels"
-                )));
-            }
-            patches.push(PatchStatistics {
-                x: patch.x,
-                y: patch.y,
-                width: patch.width,
-                height: patch.height,
-                pixel_count: count,
-                rgb_mean: [
-                    sum[0] / count as f64,
-                    sum[1] / count as f64,
-                    sum[2] / count as f64,
-                ],
-                rgb_min: [minimum[0], minimum[1], minimum[2]],
-                rgb_max: [maximum[0], maximum[1], maximum[2]],
-                luminance_mean: sum[3] / count as f64,
-                luminance_min: minimum[3],
-                luminance_max: maximum[3],
-            });
+            totals[index].add_partials(&partials);
         }
-        Ok(patches)
+        Ok(())
     }
 
     fn validate_analysis_buffers(&self, options: &AnalysisOptions) -> Result<()> {
@@ -1707,8 +2013,13 @@ impl GpuRenderer {
         Ok(values)
     }
 
-    fn evaluate_image(&self, context: &mut RenderContext<'_>, node: NodeId) -> Result<GpuImage> {
-        if let Some(cached) = context.image_cache.get(&node) {
+    fn evaluate_image(
+        &self,
+        context: &mut RenderContext<'_>,
+        node: NodeId,
+        region: PixelRegion,
+    ) -> Result<GpuImage> {
+        if let Some(cached) = context.image_cache.get(&(node, region)) {
             return Ok(cached.clone());
         }
 
@@ -1718,8 +2029,11 @@ impl GpuRenderer {
             _ => false,
         };
         if !source_at_execution {
-            match context.lookup(node, CacheKind::Image)? {
-                Some(CachedResource::Image(image)) => return Ok(image),
+            match context.lookup(node, CacheKind::Image, region)? {
+                Some(CachedResource::Image(image)) => {
+                    context.image_cache.insert((node, region), image.clone());
+                    return Ok(image);
+                }
                 Some(_) => {
                     return Err(Error::render(
                         "image node cache returned an incompatible resource",
@@ -1731,20 +2045,31 @@ impl GpuRenderer {
 
         let image = match graph.node(node)? {
             Node::Synthetic { .. } => {
-                let (width, height) = context.execution;
-                let pixels = synthetic_pattern(width, height);
-                self.upload_source(width, height, &pixels)
+                let pixels = synthetic_pattern_region(
+                    context.execution.0,
+                    context.execution.1,
+                    region.x,
+                    region.y,
+                    region.width,
+                    region.height,
+                );
+                self.upload_source(region, context.execution, &pixels)
             }
             Node::Decoded { image, .. } => {
-                let source = self.evaluate_decoded_source(context, node, image)?;
-                if (source.width, source.height) == context.execution {
+                let source_region = source_region_for_target(
+                    (image.width(), image.height()),
+                    context.execution,
+                    region,
+                );
+                let source = self.evaluate_decoded_source(context, node, image, source_region)?;
+                if (image.width(), image.height()) == context.execution {
                     Ok(source)
                 } else {
-                    self.apply_area_downsample(&source, context.execution)
+                    self.apply_area_downsample(&source, region, context.execution)
                 }
             }
             Node::Exposure { input, ev } => {
-                let source = self.evaluate_image(context, *input)?;
+                let source = self.evaluate_image(context, *input, region)?;
                 self.apply_exposure(&source, *ev)
             }
             Node::WhiteBalance {
@@ -1752,30 +2077,30 @@ impl GpuRenderer {
                 temperature,
                 tint,
             } => {
-                let source = self.evaluate_image(context, *input)?;
+                let source = self.evaluate_image(context, *input, region)?;
                 self.apply_color_matrix(
                     &source,
                     crate::color::white_balance_matrix(*temperature, *tint),
                 )
             }
             Node::Saturation { input, amount } => {
-                let source = self.evaluate_image(context, *input)?;
+                let source = self.evaluate_image(context, *input, region)?;
                 self.apply_color_matrix(&source, crate::color::saturation_matrix(*amount))
             }
             Node::Contrast { input, amount } => {
-                let source = self.evaluate_image(context, *input)?;
+                let source = self.evaluate_image(context, *input, region)?;
                 self.apply_contrast(&source, *amount)
             }
             Node::LogToneCurve { input, points } => {
-                let source = self.evaluate_image(context, *input)?;
+                let source = self.evaluate_image(context, *input, region)?;
                 self.apply_log_tone_curve(&source, points)
             }
             Node::BlackWhitePoint { input, settings } => {
-                let source = self.evaluate_image(context, *input)?;
+                let source = self.evaluate_image(context, *input, region)?;
                 self.apply_black_white_point(&source, *settings)
             }
             Node::ThreeWayGrade { input, settings } => {
-                let source = self.evaluate_image(context, *input)?;
+                let source = self.evaluate_image(context, *input, region)?;
                 self.apply_three_way_grade(&source, *settings)
             }
             Node::Blend {
@@ -1786,18 +2111,20 @@ impl GpuRenderer {
                 if let Node::Exposure { input, ev } = graph.node(*adjusted)?
                     && *input == *base
                 {
-                    let base_image = self.evaluate_image(context, *base)?;
-                    let (mask_image, invert_mask) = self.evaluate_mask_operand(context, *mask)?;
+                    let base_image = self.evaluate_image(context, *base, region)?;
+                    let (mask_image, invert_mask) =
+                        self.evaluate_mask_operand(context, *mask, region)?;
                     self.apply_masked_exposure(&base_image, &mask_image, *ev, invert_mask)
                 } else {
-                    let base_image = self.evaluate_image(context, *base)?;
-                    let adjusted_image = self.evaluate_image(context, *adjusted)?;
-                    let (mask_image, invert_mask) = self.evaluate_mask_operand(context, *mask)?;
+                    let base_image = self.evaluate_image(context, *base, region)?;
+                    let adjusted_image = self.evaluate_image(context, *adjusted, region)?;
+                    let (mask_image, invert_mask) =
+                        self.evaluate_mask_operand(context, *mask, region)?;
                     self.apply_blend(&base_image, &adjusted_image, &mask_image, invert_mask)
                 }
             }
             Node::SelectiveColor { input, settings } => {
-                let source = self.evaluate_image(context, *input)?;
+                let source = self.evaluate_image(context, *input, region)?;
                 self.apply_selective_color(&source, *settings)
             }
             Node::LuminanceRangeMask { .. }
@@ -1815,13 +2142,11 @@ impl GpuRenderer {
             }
         }?;
 
-        if context.shared.contains(&node) {
-            context.image_cache.insert(node, image.clone());
-        }
+        context.image_cache.insert((node, region), image.clone());
         // At native size the source entry already owns this texture. Avoid
         // counting the same GPU allocation twice under different cache keys.
         if !source_at_execution {
-            let key = context.cache_key(node, CacheKind::Image)?;
+            let key = context.cache_key(node, CacheKind::Image, region)?;
             context.store(
                 &key,
                 CachedResource::Image(image.clone()),
@@ -1836,13 +2161,16 @@ impl GpuRenderer {
         context: &mut RenderContext<'_>,
         node: NodeId,
         image: &std::sync::Arc<crate::source::Image>,
+        source_region: PixelRegion,
     ) -> Result<GpuImage> {
-        if let Some(cached) = context.source_cache.get(&node) {
+        if let Some(cached) = context.source_cache.get(&(node, source_region)) {
             return Ok(cached.clone());
         }
-        match context.lookup(node, CacheKind::Source)? {
+        match context.lookup(node, CacheKind::Source, source_region)? {
             Some(CachedResource::Source(source)) => {
-                context.source_cache.insert(node, source.clone());
+                context
+                    .source_cache
+                    .insert((node, source_region), source.clone());
                 return Ok(source);
             }
             Some(_) => {
@@ -1853,14 +2181,11 @@ impl GpuRenderer {
             None => {}
         }
 
-        let source = self.upload_float(
-            image.width(),
-            image.height(),
-            image.pixels(),
-            "decoded source",
-        )?;
-        context.source_cache.insert(node, source.clone());
-        let key = context.cache_key_for(node, CacheKind::Source, None)?;
+        let source = self.upload_decoded_source_region(image, source_region)?;
+        context
+            .source_cache
+            .insert((node, source_region), source.clone());
+        let key = context.cache_key(node, CacheKind::Source, source_region)?;
         context.store(
             &key,
             CachedResource::Source(source.clone()),
@@ -1869,13 +2194,21 @@ impl GpuRenderer {
         Ok(source)
     }
 
-    fn evaluate_mask(&self, context: &mut RenderContext<'_>, mask: MaskId) -> Result<GpuMask> {
+    fn evaluate_mask(
+        &self,
+        context: &mut RenderContext<'_>,
+        mask: MaskId,
+        region: PixelRegion,
+    ) -> Result<GpuMask> {
         let node = mask.node_id();
-        if let Some(cached) = context.mask_cache.get(&node) {
+        if let Some(cached) = context.mask_cache.get(&(node, region)) {
             return Ok(cached.clone());
         }
-        match context.lookup(node, CacheKind::Mask)? {
-            Some(CachedResource::Mask(mask)) => return Ok(mask),
+        match context.lookup(node, CacheKind::Mask, region)? {
+            Some(CachedResource::Mask(mask)) => {
+                context.mask_cache.insert((node, region), mask.clone());
+                return Ok(mask);
+            }
             Some(_) => {
                 return Err(Error::render(
                     "mask node cache returned an incompatible resource",
@@ -1885,34 +2218,39 @@ impl GpuRenderer {
         }
         let image = match context.graph.node(node)? {
             Node::LuminanceRangeMask { input, settings } => {
-                let source = self.evaluate_image(context, *input)?;
+                let source = self.evaluate_image(context, *input, region)?;
                 self.apply_luminance_range_mask(&source, *settings)?
             }
             Node::LinearGradientMask { settings, .. } => {
-                let (width, height) = context.execution;
-                self.apply_linear_gradient_mask(width, height, *settings)
+                self.apply_linear_gradient_mask(region, context.execution, *settings)
             }
             Node::RadialMask { settings, .. } => {
-                let (width, height) = context.execution;
-                self.apply_radial_mask(width, height, *settings)
+                self.apply_radial_mask(region, context.execution, *settings)
             }
             Node::ColorRangeMask { input, settings } => {
-                let source = self.evaluate_image(context, *input)?;
+                let source = self.evaluate_image(context, *input, region)?;
                 self.apply_color_range_mask(&source, *settings)
             }
             Node::BrushMask { settings, .. } => {
-                let (width, height) = context.execution;
-                self.apply_brush_mask(width, height, settings)
+                self.apply_brush_mask(region, context.execution, settings)
             }
             Node::MaskBlur { input, settings } => {
-                let (input, invert_input) = self.evaluate_mask_operand(context, *input)?;
-                let output =
-                    self.apply_mask_blur(&input, *settings, invert_input, context.mask_tile_size);
-                if settings.sigma == 0.0 && !invert_input {
-                    // The upstream cache entry owns this texture.
-                    return Ok(output);
+                let radius = settings.radius(context.execution);
+                if radius == 0 {
+                    let (input, invert_input) =
+                        self.evaluate_mask_operand(context, *input, region)?;
+                    if !invert_input {
+                        context.mask_cache.insert((node, region), input.clone());
+                        // The upstream cache entry owns this texture.
+                        return Ok(input);
+                    }
+                    self.apply_mask_blur(&input, *settings, invert_input, region, context.execution)
+                } else {
+                    let input_region = region.expand(radius, context.execution);
+                    let (input, invert_input) =
+                        self.evaluate_mask_operand(context, *input, input_region)?;
+                    self.apply_mask_blur(&input, *settings, invert_input, region, context.execution)
                 }
-                output
             }
             Node::MaskInvert { .. } => {
                 return Err(Error::render(
@@ -1924,16 +2262,14 @@ impl GpuRenderer {
                 right,
                 operation,
             } => {
-                let (left, invert_left) = self.evaluate_mask_operand(context, *left)?;
-                let (right, invert_right) = self.evaluate_mask_operand(context, *right)?;
+                let (left, invert_left) = self.evaluate_mask_operand(context, *left, region)?;
+                let (right, invert_right) = self.evaluate_mask_operand(context, *right, region)?;
                 self.apply_mask_combine(&left, &right, *operation, invert_left, invert_right)
             }
             _ => return Err(Error::render("node is not a mask node")),
         };
-        if context.shared.contains(&node) {
-            context.mask_cache.insert(node, image.clone());
-        }
-        let key = context.cache_key(node, CacheKind::Mask)?;
+        context.mask_cache.insert((node, region), image.clone());
+        let key = context.cache_key(node, CacheKind::Mask, region)?;
         context.store(
             &key,
             CachedResource::Mask(image.clone()),
@@ -1946,6 +2282,7 @@ impl GpuRenderer {
         &self,
         context: &mut RenderContext<'_>,
         mask: MaskId,
+        region: PixelRegion,
     ) -> Result<(GpuMask, bool)> {
         let mut mask = mask;
         let mut inverted = false;
@@ -1953,36 +2290,42 @@ impl GpuRenderer {
             mask = *input;
             inverted = !inverted;
         }
-        Ok((self.evaluate_mask(context, mask)?, inverted))
+        Ok((self.evaluate_mask(context, mask, region)?, inverted))
     }
 
-    fn upload_source(&self, width: u32, height: u32, pixels: &[u16]) -> Result<GpuImage> {
+    fn upload_source(
+        &self,
+        region: PixelRegion,
+        canvas: (u32, u32),
+        pixels: &[u16],
+    ) -> Result<GpuImage> {
         let pixels: Vec<f32> = pixels
             .iter()
             .map(|value| *value as f32 / u16::MAX as f32)
             .collect();
-        self.upload_float(width, height, &pixels, "synthetic source")
+        self.upload_float_tile(canvas, region, &pixels, "synthetic source")
     }
 
-    fn upload_float(
+    fn upload_float_tile(
         &self,
-        width: u32,
-        height: u32,
+        canvas: (u32, u32),
+        region: PixelRegion,
         pixels: &[f32],
         label: &str,
     ) -> Result<GpuImage> {
         #[cfg(test)]
-        self.record_allocation(label, width, height);
-        let row_bytes = width
+        self.record_allocation(label, region.width, region.height);
+        let row_bytes = region
+            .width
             .checked_mul(16)
             .ok_or_else(|| Error::render("source row size overflow"))?;
         let padded_row_bytes = row_bytes.div_ceil(COPY_ROW_ALIGNMENT) * COPY_ROW_ALIGNMENT;
         let upload_data = if padded_row_bytes == row_bytes {
             Cow::Borrowed(bytemuck::cast_slice(pixels))
         } else {
-            let mut padded = vec![0_u8; padded_row_bytes as usize * height as usize];
+            let mut padded = vec![0_u8; padded_row_bytes as usize * region.height as usize];
             let source = bytemuck::cast_slice::<f32, u8>(pixels);
-            for row in 0..height as usize {
+            for row in 0..region.height as usize {
                 let source_start = row * row_bytes as usize;
                 let target_start = row * padded_row_bytes as usize;
                 padded[target_start..target_start + row_bytes as usize]
@@ -1992,7 +2335,7 @@ impl GpuRenderer {
         };
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
-            size: extent(width, height),
+            size: extent(region.width, region.height),
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -2011,19 +2354,95 @@ impl GpuRenderer {
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(padded_row_bytes),
-                rows_per_image: Some(height),
+                rows_per_image: Some(region.height),
             },
-            extent(width, height),
+            extent(region.width, region.height),
         );
         Ok(GpuImage {
             texture,
-            width,
-            height,
+            width: region.width,
+            height: region.height,
+            origin: region.origin(),
+            canvas,
         })
     }
 
-    fn apply_area_downsample(&self, source: &GpuImage, target: (u32, u32)) -> Result<GpuImage> {
-        let destination = self.create_float_texture(target.0, target.1, "preview downsample");
+    fn upload_decoded_source_region(
+        &self,
+        image: &crate::source::Image,
+        region: PixelRegion,
+    ) -> Result<GpuImage> {
+        #[cfg(test)]
+        self.record_allocation("decoded source", region.width, region.height);
+        let canvas = (image.width(), image.height());
+        let row_bytes = region
+            .width
+            .checked_mul(16)
+            .ok_or_else(|| Error::render("source row size overflow"))?;
+        let padded_row_bytes = row_bytes.div_ceil(COPY_ROW_ALIGNMENT) * COPY_ROW_ALIGNMENT;
+        let mut padded = vec![0_u8; padded_row_bytes as usize * region.height as usize];
+        let source = bytemuck::cast_slice::<f32, u8>(image.pixels());
+        for row in 0..region.height as usize {
+            let source_start =
+                ((region.y as usize + row) * canvas.0 as usize + region.x as usize) * 16;
+            let target_start = row * padded_row_bytes as usize;
+            padded[target_start..target_start + row_bytes as usize]
+                .copy_from_slice(&source[source_start..source_start + row_bytes as usize]);
+        }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("decoded source"),
+            size: extent(region.width, region.height),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &padded,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row_bytes),
+                rows_per_image: Some(region.height),
+            },
+            extent(region.width, region.height),
+        );
+        Ok(GpuImage {
+            texture,
+            width: region.width,
+            height: region.height,
+            origin: region.origin(),
+            canvas,
+        })
+    }
+
+    fn apply_area_downsample(
+        &self,
+        source: &GpuImage,
+        target: PixelRegion,
+        target_canvas: (u32, u32),
+    ) -> Result<GpuImage> {
+        let destination = self.create_float_texture(target, target_canvas, "preview downsample");
+        let params = DownsampleParams {
+            source_origin: source.origin,
+            source_size: [source.canvas.0, source.canvas.1],
+            target_origin: target.origin(),
+            target_size: [target_canvas.0, target_canvas.1],
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("preview downsample parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
         let source_view = source
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -2042,20 +2461,24 @@ impl GpuRenderer {
                     binding: 1,
                     resource: wgpu::BindingResource::TextureView(&destination_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: param_buffer.as_entire_binding(),
+                },
             ],
         });
         self.dispatch(
             &self.downsample,
             &bind_group,
-            target.0,
-            target.1,
+            target.width,
+            target.height,
             "preview downsample",
         );
         Ok(destination)
     }
 
     fn apply_exposure(&self, source: &GpuImage, ev: f32) -> Result<GpuImage> {
-        let destination = self.create_float_texture(source.width, source.height, "exposure");
+        let destination = self.create_float_like(source, "exposure");
         let params = ExposureParams {
             ev,
             _padding: [0.0; 3],
@@ -2102,7 +2525,7 @@ impl GpuRenderer {
     }
 
     fn apply_color_matrix(&self, source: &GpuImage, matrix: [[f32; 3]; 3]) -> Result<GpuImage> {
-        let destination = self.create_float_texture(source.width, source.height, "color matrix");
+        let destination = self.create_float_like(source, "color matrix");
         let params = ColorMatrixParams {
             row_0: [matrix[0][0], matrix[0][1], matrix[0][2], 0.0],
             row_1: [matrix[1][0], matrix[1][1], matrix[1][2], 0.0],
@@ -2150,7 +2573,7 @@ impl GpuRenderer {
     }
 
     fn apply_contrast(&self, source: &GpuImage, amount: f32) -> Result<GpuImage> {
-        let destination = self.create_float_texture(source.width, source.height, "contrast");
+        let destination = self.create_float_like(source, "contrast");
         let params = ContrastParams {
             amount,
             _padding: [0.0; 3],
@@ -2197,7 +2620,7 @@ impl GpuRenderer {
     }
 
     fn apply_log_tone_curve(&self, source: &GpuImage, points: &[(f32, f32)]) -> Result<GpuImage> {
-        let destination = self.create_float_texture(source.width, source.height, "log tone curve");
+        let destination = self.create_float_like(source, "log tone curve");
         let mut params = ToneCurveParams {
             points: [[0.0; 4]; MAX_TONE_CURVE_POINTS],
             count: points.len() as u32,
@@ -2252,8 +2675,7 @@ impl GpuRenderer {
         source: &GpuImage,
         settings: crate::BlackWhitePointSettings,
     ) -> Result<GpuImage> {
-        let destination =
-            self.create_float_texture(source.width, source.height, "black and white point");
+        let destination = self.create_float_like(source, "black and white point");
         let params = BlackWhitePointParams {
             black_point: settings.black_point,
             white_point: settings.white_point,
@@ -2305,7 +2727,7 @@ impl GpuRenderer {
         source: &GpuImage,
         settings: crate::ThreeWayGradeSettings,
     ) -> Result<GpuImage> {
-        let destination = self.create_float_texture(source.width, source.height, "three-way grade");
+        let destination = self.create_float_like(source, "three-way grade");
         let params = ThreeWayGradeParams {
             to_lms: matrix_rows(rec2020_to_lms_matrix()),
             oklab_to_lms: matrix_rows(oklab_to_lms_matrix()),
@@ -2365,7 +2787,7 @@ impl GpuRenderer {
         settings: crate::LuminanceRangeMaskSettings,
     ) -> Result<GpuMask> {
         let destination =
-            self.create_mask_texture(source.width, source.height, "luminance range mask");
+            self.create_mask_like(source.region(), source.canvas, "luminance range mask");
         let params = LuminanceRangeMaskParams {
             low_ev: settings.low_ev,
             high_ev: settings.high_ev,
@@ -2415,14 +2837,16 @@ impl GpuRenderer {
 
     fn apply_linear_gradient_mask(
         &self,
-        width: u32,
-        height: u32,
+        region: PixelRegion,
+        canvas: (u32, u32),
         settings: crate::LinearGradientMaskSettings,
     ) -> GpuMask {
-        let destination = self.create_mask_texture(width, height, "linear gradient mask");
+        let destination = self.create_mask_texture(region, canvas, "linear gradient mask");
         let params = LinearGradientMaskParams {
             start: [settings.start_x, settings.start_y],
             end: [settings.end_x, settings.end_y],
+            origin: region.origin(),
+            canvas_size: [canvas.0, canvas.1],
         };
         let param_buffer = self
             .device
@@ -2451,8 +2875,8 @@ impl GpuRenderer {
         self.dispatch(
             &self.linear_gradient_mask,
             &bind_group,
-            width,
-            height,
+            region.width,
+            region.height,
             "linear gradient mask",
         );
         destination
@@ -2460,16 +2884,19 @@ impl GpuRenderer {
 
     fn apply_radial_mask(
         &self,
-        width: u32,
-        height: u32,
+        region: PixelRegion,
+        canvas: (u32, u32),
         settings: crate::RadialMaskSettings,
     ) -> GpuMask {
-        let destination = self.create_mask_texture(width, height, "radial mask");
+        let destination = self.create_mask_texture(region, canvas, "radial mask");
         let params = RadialMaskParams {
             center: [settings.center_x, settings.center_y],
             radii: [settings.radius_x, settings.radius_y],
             feather: settings.feather,
-            _padding: [0.0; 3],
+            _alignment: 0.0,
+            origin: region.origin(),
+            canvas_size: [canvas.0, canvas.1],
+            _padding: [0.0; 2],
         };
         let param_buffer = self
             .device
@@ -2495,7 +2922,13 @@ impl GpuRenderer {
                 },
             ],
         });
-        self.dispatch(&self.radial_mask, &bind_group, width, height, "radial mask");
+        self.dispatch(
+            &self.radial_mask,
+            &bind_group,
+            region.width,
+            region.height,
+            "radial mask",
+        );
         destination
     }
 
@@ -2504,7 +2937,7 @@ impl GpuRenderer {
         source: &GpuImage,
         settings: crate::ColorRangeMaskSettings,
     ) -> GpuMask {
-        let destination = self.create_mask_texture(source.width, source.height, "color range mask");
+        let destination = self.create_mask_like(source.region(), source.canvas, "color range mask");
         let params = ColorRangeMaskParams {
             to_lms: matrix_rows(rec2020_to_lms_matrix()),
             hue_center_degrees: settings.hue,
@@ -2559,11 +2992,16 @@ impl GpuRenderer {
         destination
     }
 
-    fn apply_brush_mask(&self, width: u32, height: u32, settings: &BrushMaskSettings) -> GpuMask {
-        let destination = self.create_mask_texture(width, height, "brush mask");
-        let min_dimension = width.min(height) as f32;
-        let x_scale = width as f32 / min_dimension;
-        let y_scale = height as f32 / min_dimension;
+    fn apply_brush_mask(
+        &self,
+        region: PixelRegion,
+        canvas: (u32, u32),
+        settings: &BrushMaskSettings,
+    ) -> GpuMask {
+        let destination = self.create_mask_texture(region, canvas, "brush mask");
+        let min_dimension = canvas.0.min(canvas.1) as f32;
+        let x_scale = canvas.0 as f32 / min_dimension;
+        let y_scale = canvas.1 as f32 / min_dimension;
         let mut gpu_points = Vec::new();
         let mut gpu_strokes = Vec::with_capacity(settings.strokes.len());
 
@@ -2598,6 +3036,8 @@ impl GpuRenderer {
         let params = BrushMaskParams {
             stroke_count: gpu_strokes.len() as u32,
             min_dimension,
+            origin: region.origin(),
+            canvas_size: [canvas.0, canvas.1],
             _padding: [0; 2],
         };
         let param_buffer = self
@@ -2656,7 +3096,13 @@ impl GpuRenderer {
                 },
             ],
         });
-        self.dispatch(&self.brush_mask, &bind_group, width, height, "brush mask");
+        self.dispatch(
+            &self.brush_mask,
+            &bind_group,
+            region.width,
+            region.height,
+            "brush mask",
+        );
         destination
     }
 
@@ -2665,13 +3111,10 @@ impl GpuRenderer {
         source: &GpuMask,
         settings: MaskBlurSettings,
         invert_input: bool,
-        tile_size: Option<u32>,
+        output_region: PixelRegion,
+        canvas: (u32, u32),
     ) -> GpuMask {
-        if settings.sigma == 0.0 && !invert_input {
-            return source.clone();
-        }
-
-        let sigma_pixels = settings.sigma * source.width.min(source.height) as f32;
+        let sigma_pixels = settings.sigma * canvas.0.min(canvas.1) as f32;
         let (radius, weights) = gaussian_mask_kernel(sigma_pixels);
         let weight_buffer = self
             .device
@@ -2682,7 +3125,7 @@ impl GpuRenderer {
             });
 
         if radius == 0 {
-            let destination = self.create_mask_texture(source.width, source.height, "mask blur");
+            let destination = self.create_mask_texture(output_region, canvas, "mask blur");
             self.apply_mask_blur_pass(
                 source,
                 &destination,
@@ -2690,14 +3133,21 @@ impl GpuRenderer {
                 invert_input,
                 radius,
                 &weight_buffer,
-                tile_size,
                 "mask blur identity",
             );
             return destination;
         }
 
+        let horizontal_y = output_region.y.saturating_sub(radius);
+        let horizontal_bottom = output_region.bottom().saturating_add(radius).min(canvas.1);
+        let horizontal_region = PixelRegion::new(
+            output_region.x,
+            horizontal_y,
+            output_region.width,
+            horizontal_bottom - horizontal_y,
+        );
         let intermediate =
-            self.create_mask_texture(source.width, source.height, "mask blur horizontal");
+            self.create_mask_texture(horizontal_region, canvas, "mask blur horizontal");
         self.apply_mask_blur_pass(
             source,
             &intermediate,
@@ -2705,11 +3155,9 @@ impl GpuRenderer {
             false,
             radius,
             &weight_buffer,
-            tile_size,
             "mask blur horizontal",
         );
-        let destination =
-            self.create_mask_texture(source.width, source.height, "mask blur vertical");
+        let destination = self.create_mask_texture(output_region, canvas, "mask blur vertical");
         self.apply_mask_blur_pass(
             &intermediate,
             &destination,
@@ -2717,7 +3165,6 @@ impl GpuRenderer {
             invert_input,
             radius,
             &weight_buffer,
-            tile_size,
             "mask blur vertical",
         );
         destination
@@ -2732,7 +3179,6 @@ impl GpuRenderer {
         invert_mask: bool,
         radius: u32,
         weight_buffer: &wgpu::Buffer,
-        tile_size: Option<u32>,
         label: &str,
     ) {
         let source_view = source
@@ -2741,77 +3187,63 @@ impl GpuRenderer {
         let destination_view = destination
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let tiles = mask_blur_tiles(
-            source.width,
-            source.height,
+        let params = MaskBlurParams {
             radius,
-            tile_size.unwrap_or(u32::MAX),
-        );
+            invert_mask: u32::from(invert_mask),
+            step,
+            source_origin: source.origin,
+            destination_origin: destination.origin,
+            destination_size: [destination.width, destination.height],
+            canvas_size: [destination.canvas.0, destination.canvas.1],
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("mask blur parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mask blur bind group"),
+            layout: &self.mask_blur.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: weight_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: param_buffer.as_entire_binding(),
+                },
+            ],
+        });
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
-        let mut param_buffers = Vec::with_capacity(tiles.len());
-        let mut bind_groups = Vec::with_capacity(tiles.len());
-        for tile in tiles {
-            let params = MaskBlurParams {
-                radius,
-                invert_mask: u32::from(invert_mask),
-                step,
-                tile_origin: tile.output_origin,
-                tile_size: tile.output_size,
-                source_min: tile.source_min,
-                source_max: tile.source_max,
-            };
-            let param_buffer = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("mask blur parameters"),
-                    contents: bytemuck::bytes_of(&params),
-                    usage: wgpu::BufferUsages::UNIFORM,
-                });
-            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("mask blur bind group"),
-                layout: &self.mask_blur.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&source_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&destination_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: weight_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: param_buffer.as_entire_binding(),
-                    },
-                ],
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(label),
+                timestamp_writes: None,
             });
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some(label),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.mask_blur.pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
-                let (x, y) = workgroups(
-                    tile.output_size[0],
-                    tile.output_size[1],
-                    WORKGROUP_X,
-                    WORKGROUP_Y,
-                );
-                pass.dispatch_workgroups(x, y, 1);
-            }
-            param_buffers.push(param_buffer);
-            bind_groups.push(bind_group);
+            pass.set_pipeline(&self.mask_blur.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            let (x, y) = workgroups(
+                destination.width,
+                destination.height,
+                WORKGROUP_X,
+                WORKGROUP_Y,
+            );
+            pass.dispatch_workgroups(x, y, 1);
         }
         self.queue.submit(Some(encoder.finish()));
-        drop(bind_groups);
-        drop(param_buffers);
     }
 
     fn apply_mask_combine(
@@ -2822,7 +3254,7 @@ impl GpuRenderer {
         invert_left: bool,
         invert_right: bool,
     ) -> GpuMask {
-        let destination = self.create_mask_texture(left.width, left.height, "mask combine");
+        let destination = self.create_mask_like(left.region(), left.canvas, "mask combine");
         let params = MaskCombineParams {
             operation: operation.shader_id(),
             invert_left: u32::from(invert_left),
@@ -2884,7 +3316,7 @@ impl GpuRenderer {
         mask: &GpuMask,
         invert_mask: bool,
     ) -> Result<GpuImage> {
-        let destination = self.create_float_texture(base.width, base.height, "masked blend");
+        let destination = self.create_float_like(base, "masked blend");
         let params = BlendParams {
             invert_mask: u32::from(invert_mask),
             _padding: [0; 3],
@@ -2951,7 +3383,7 @@ impl GpuRenderer {
         ev: f32,
         invert_mask: bool,
     ) -> Result<GpuImage> {
-        let destination = self.create_float_texture(source.width, source.height, "masked exposure");
+        let destination = self.create_float_like(source, "masked exposure");
         let params = MaskedExposureParams {
             ev,
             invert_mask: u32::from(invert_mask),
@@ -3010,7 +3442,7 @@ impl GpuRenderer {
         source: &GpuImage,
         settings: crate::SelectiveColorSettings,
     ) -> Result<GpuImage> {
-        let destination = self.create_float_texture(source.width, source.height, "selective color");
+        let destination = self.create_float_like(source, "selective color");
         let params = SelectiveColorUniform {
             to_lms: matrix_rows(rec2020_to_lms_matrix()),
             oklab_to_lms: matrix_rows(oklab_to_lms_matrix()),
@@ -3088,12 +3520,17 @@ impl GpuRenderer {
         self.queue.submit(Some(encoder.finish()));
     }
 
-    fn create_float_texture(&self, width: u32, height: u32, label: &str) -> GpuImage {
+    fn create_float_texture(
+        &self,
+        region: PixelRegion,
+        canvas: (u32, u32),
+        label: &str,
+    ) -> GpuImage {
         #[cfg(test)]
-        self.record_allocation(label, width, height);
+        self.record_allocation(label, region.width, region.height);
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
-            size: extent(width, height),
+            size: extent(region.width, region.height),
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -3103,17 +3540,23 @@ impl GpuRenderer {
         });
         GpuImage {
             texture,
-            width,
-            height,
+            width: region.width,
+            height: region.height,
+            origin: region.origin(),
+            canvas,
         }
     }
 
-    fn create_mask_texture(&self, width: u32, height: u32, label: &str) -> GpuMask {
+    fn create_float_like(&self, source: &GpuImage, label: &str) -> GpuImage {
+        self.create_float_texture(source.region(), source.canvas, label)
+    }
+
+    fn create_mask_texture(&self, region: PixelRegion, canvas: (u32, u32), label: &str) -> GpuMask {
         #[cfg(test)]
-        self.record_allocation(label, width, height);
+        self.record_allocation(label, region.width, region.height);
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
-            size: extent(width, height),
+            size: extent(region.width, region.height),
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -3123,9 +3566,15 @@ impl GpuRenderer {
         });
         GpuMask {
             texture,
-            width,
-            height,
+            width: region.width,
+            height: region.height,
+            origin: region.origin(),
+            canvas,
         }
+    }
+
+    fn create_mask_like(&self, region: PixelRegion, canvas: (u32, u32), label: &str) -> GpuMask {
+        self.create_mask_texture(region, canvas, label)
     }
 
     fn encode_output(
@@ -3134,7 +3583,7 @@ impl GpuRenderer {
         color_space: ColorSpace,
         label: &str,
     ) -> Result<GpuImage> {
-        let destination = self.create_output_texture(source.width, source.height, label);
+        let destination = self.create_output_texture(source.region(), source.canvas, label);
         let destination_view = destination
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -3182,12 +3631,17 @@ impl GpuRenderer {
         Ok(destination)
     }
 
-    fn create_output_texture(&self, width: u32, height: u32, label: &str) -> GpuImage {
+    fn create_output_texture(
+        &self,
+        region: PixelRegion,
+        canvas: (u32, u32),
+        label: &str,
+    ) -> GpuImage {
         #[cfg(test)]
-        self.record_allocation(label, width, height);
+        self.record_allocation(label, region.width, region.height);
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
-            size: extent(width, height),
+            size: extent(region.width, region.height),
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -3199,8 +3653,10 @@ impl GpuRenderer {
         });
         GpuImage {
             texture,
-            width,
-            height,
+            width: region.width,
+            height: region.height,
+            origin: region.origin(),
+            canvas,
         }
     }
 
@@ -3253,6 +3709,14 @@ struct GpuImage {
     texture: wgpu::Texture,
     width: u32,
     height: u32,
+    origin: [u32; 2],
+    canvas: (u32, u32),
+}
+
+impl GpuImage {
+    fn region(&self) -> PixelRegion {
+        PixelRegion::new(self.origin[0], self.origin[1], self.width, self.height)
+    }
 }
 
 #[derive(Clone)]
@@ -3260,6 +3724,14 @@ struct GpuMask {
     texture: wgpu::Texture,
     width: u32,
     height: u32,
+    origin: [u32; 2],
+    canvas: (u32, u32),
+}
+
+impl GpuMask {
+    fn region(&self) -> PixelRegion {
+        PixelRegion::new(self.origin[0], self.origin[1], self.width, self.height)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3414,10 +3886,10 @@ impl RenderCache {
 struct RenderContext<'a> {
     graph: &'a Graph,
     execution: (u32, u32),
-    shared: HashSet<NodeId>,
-    source_cache: HashMap<NodeId, GpuImage>,
-    image_cache: HashMap<NodeId, GpuImage>,
-    mask_cache: HashMap<NodeId, GpuMask>,
+    schedule: RenderSchedule,
+    source_cache: HashMap<(NodeId, PixelRegion), GpuImage>,
+    image_cache: HashMap<(NodeId, PixelRegion), GpuImage>,
+    mask_cache: HashMap<(NodeId, PixelRegion), GpuMask>,
     node_keys: HashMap<NodeId, String>,
     render_cache: &'a Mutex<RenderCache>,
     shader_manifest: &'static str,
@@ -3426,28 +3898,22 @@ struct RenderContext<'a> {
     cache_hits: u32,
     cache_misses: u32,
     cache_evictions: u64,
-    mask_tile_size: Option<u32>,
 }
 
 impl<'a> RenderContext<'a> {
     fn new(
         graph: &'a Graph,
-        root: NodeId,
+        _root: NodeId,
         execution: (u32, u32),
+        _region: PixelRegion,
+        schedule: RenderSchedule,
         render_cache: &'a Mutex<RenderCache>,
         cache_enabled: bool,
-        mask_tile_size: Option<u32>,
     ) -> Result<Self> {
-        let mut counts = HashMap::new();
-        count_node_references(graph, root, &mut counts)?;
-        let shared = counts
-            .into_iter()
-            .filter_map(|(node, count)| (count > 1).then_some(node))
-            .collect();
         Ok(Self {
             graph,
             execution,
-            shared,
+            schedule,
             source_cache: HashMap::new(),
             image_cache: HashMap::new(),
             mask_cache: HashMap::new(),
@@ -3459,20 +3925,10 @@ impl<'a> RenderContext<'a> {
             cache_hits: 0,
             cache_misses: 0,
             cache_evictions: 0,
-            mask_tile_size,
         })
     }
 
-    fn cache_key(&mut self, node: NodeId, kind: CacheKind) -> Result<String> {
-        self.cache_key_for(node, kind, Some(self.execution))
-    }
-
-    fn cache_key_for(
-        &mut self,
-        node: NodeId,
-        kind: CacheKind,
-        execution: Option<(u32, u32)>,
-    ) -> Result<String> {
+    fn cache_key(&mut self, node: NodeId, kind: CacheKind, region: PixelRegion) -> Result<String> {
         let node_hash = if let Some(hash) = self.node_keys.get(&node) {
             hash.clone()
         } else {
@@ -3480,21 +3936,57 @@ impl<'a> RenderContext<'a> {
             self.node_keys.insert(node, hash.clone());
             hash
         };
+        let (execution, canvas, mode, tile_width, tile_height) = if kind == CacheKind::Source {
+            let Node::Decoded { image, .. } = self.graph.node(node)? else {
+                return Err(Error::render(
+                    "source cache key requested for a non-source node",
+                ));
+            };
+            let canvas = (image.width(), image.height());
+            match self.schedule {
+                RenderSchedule::FullFrame => {
+                    (None, canvas, ExecutionMode::FullFrame, canvas.0, canvas.1)
+                }
+                RenderSchedule::Tiled {
+                    tile_width,
+                    tile_height,
+                } => (None, canvas, ExecutionMode::Tiled, tile_width, tile_height),
+            }
+        } else {
+            let (tile_width, tile_height) = self.schedule.tile_size(self.execution);
+            (
+                Some(self.execution),
+                self.execution,
+                self.schedule.mode(),
+                tile_width,
+                tile_height,
+            )
+        };
         Ok(cache_key(
             kind,
             &node_hash,
             execution,
             self.shader_manifest,
-            self.mask_tile_size,
+            TilingContract {
+                mode,
+                tile_width,
+                tile_height,
+                canvas,
+                region,
+            },
         ))
     }
 
-    fn lookup(&mut self, node: NodeId, kind: CacheKind) -> Result<Option<CachedResource>> {
+    fn lookup(
+        &mut self,
+        node: NodeId,
+        kind: CacheKind,
+        region: PixelRegion,
+    ) -> Result<Option<CachedResource>> {
         if !self.cache_enabled {
             return Ok(None);
         }
-        let execution = (kind != CacheKind::Source).then_some(self.execution);
-        let key = self.cache_key_for(node, kind, execution)?;
+        let key = self.cache_key(node, kind, region)?;
         let mut cache = self
             .render_cache
             .lock()
@@ -3585,7 +4077,7 @@ fn cache_key(
     node_hash: &str,
     execution: Option<(u32, u32)>,
     shader_manifest: &str,
-    mask_tile_size: Option<u32>,
+    tiling: TilingContract,
 ) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"calotype render cache\0");
@@ -3601,9 +4093,26 @@ fn cache_key(
     } else {
         hasher.update(b"dimensionless\0");
     }
-    hasher.update(mask_tile_size.unwrap_or(0).to_le_bytes());
+    hasher.update(tiling.mode.name().as_bytes());
+    hasher.update(tiling.tile_width.to_le_bytes());
+    hasher.update(tiling.tile_height.to_le_bytes());
+    hasher.update(tiling.canvas.0.to_le_bytes());
+    hasher.update(tiling.canvas.1.to_le_bytes());
+    hasher.update(tiling.region.x.to_le_bytes());
+    hasher.update(tiling.region.y.to_le_bytes());
+    hasher.update(tiling.region.width.to_le_bytes());
+    hasher.update(tiling.region.height.to_le_bytes());
     hasher.update(shader_manifest.as_bytes());
     format!("sha256:{:x}", hasher.finalize())
+}
+
+#[derive(Clone, Copy)]
+struct TilingContract {
+    mode: ExecutionMode,
+    tile_width: u32,
+    tile_height: u32,
+    canvas: (u32, u32),
+    region: PixelRegion,
 }
 
 fn texture_bytes(width: u32, height: u32, bytes_per_pixel: u64) -> Result<u64> {
@@ -3613,10 +4122,456 @@ fn texture_bytes(width: u32, height: u32, bytes_per_pixel: u64) -> Result<u64> {
         .ok_or_else(|| Error::render("render cache texture size overflow"))
 }
 
+fn validate_render_dimensions(definition: (u32, u32), execution: (u32, u32)) -> Result<()> {
+    for (label, (width, height)) in [("source", definition), ("render execution", execution)] {
+        if width == 0 || height == 0 {
+            return Err(Error::render(format!(
+                "{label} dimensions must be positive, got {width}x{height}"
+            )));
+        }
+        let bytes = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| Error::render(format!("{label} dimensions overflow")))?;
+        if bytes > usize::MAX as u64 {
+            return Err(Error::image_too_large(format!(
+                "{label} dimensions {width}x{height} exceed the host address space"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn choose_schedule(
+    graph: &Graph,
+    root: NodeId,
+    definition: (u32, u32),
+    execution: (u32, u32),
+    capabilities: &GpuCapabilities,
+    memory_budget_bytes: u64,
+) -> Result<RenderSchedule> {
+    let halo = cumulative_halo(graph, root, execution)?;
+    let full_texture_fits = capabilities.texture_fits(definition.0, definition.1)
+        && capabilities.texture_fits(execution.0, execution.1);
+    let full_dispatch_fits = capabilities.dispatch_fits(execution.0, execution.1);
+    let full_estimate =
+        estimate_full_frame_bytes(graph, root, definition, execution, capabilities)?;
+    if full_texture_fits && full_dispatch_fits && full_estimate <= memory_budget_bytes {
+        return Ok(RenderSchedule::FullFrame);
+    }
+
+    let max_workgroup_span = capabilities
+        .max_compute_workgroups_per_dimension
+        .saturating_mul(WORKGROUP_X);
+    let texture_core_width = capabilities
+        .max_texture_dimension_2d
+        .saturating_sub(halo.saturating_mul(2));
+    let texture_core_height = capabilities
+        .max_texture_dimension_2d
+        .saturating_sub(halo.saturating_mul(2));
+    if texture_core_width == 0 || texture_core_height == 0 {
+        return Err(Error::image_too_large(format!(
+            "mask blur halo {halo} leaves no usable tile within the adapter maximum texture dimension {}",
+            capabilities.max_texture_dimension_2d
+        )));
+    }
+
+    let mut tile_width = DEFAULT_TILE_SIZE
+        .min(execution.0)
+        .min(texture_core_width)
+        .min(max_workgroup_span.max(WORKGROUP_X));
+    let mut tile_height = DEFAULT_TILE_SIZE
+        .min(execution.1)
+        .min(texture_core_height)
+        .min(max_workgroup_span.max(WORKGROUP_Y));
+
+    while tile_width > 0 && tile_height > 0 {
+        let tile_extent = (tile_width, tile_height);
+        let expanded_extent =
+            maximum_expanded_tile_extent(tile_width, tile_height, halo, execution);
+        let textures_fit = capabilities.texture_fits(expanded_extent.0, expanded_extent.1)
+            && capabilities.dispatch_fits(expanded_extent.0, expanded_extent.1);
+        let sources_fit = decoded_sources_fit_tile(
+            graph,
+            root,
+            definition,
+            execution,
+            expanded_extent,
+            capabilities.max_texture_dimension_2d,
+        )?;
+        let estimate = estimate_tiled_bytes(
+            graph,
+            root,
+            definition,
+            execution,
+            tile_extent,
+            expanded_extent,
+        )?;
+        if textures_fit && sources_fit && estimate <= memory_budget_bytes {
+            return Ok(RenderSchedule::Tiled {
+                tile_width,
+                tile_height,
+            });
+        }
+
+        let dispatch_fits = capabilities.dispatch_fits(expanded_extent.0, expanded_extent.1);
+        let width_violates = expanded_extent.0 > capabilities.max_texture_dimension_2d
+            || !dispatch_fits
+            || !sources_fit
+            || estimate > memory_budget_bytes;
+        let height_violates = expanded_extent.1 > capabilities.max_texture_dimension_2d
+            || !dispatch_fits
+            || !sources_fit
+            || estimate > memory_budget_bytes;
+        let next_width = if width_violates {
+            (tile_width / 2).max(1)
+        } else {
+            tile_width
+        };
+        let next_height = if height_violates {
+            (tile_height / 2).max(1)
+        } else {
+            tile_height
+        };
+        if next_width == tile_width && next_height == tile_height {
+            break;
+        }
+        if width_violates {
+            tile_width = next_width;
+        }
+        if height_violates {
+            tile_height = next_height;
+        }
+    }
+
+    let expanded_extent = maximum_expanded_tile_extent(1, 1, halo, execution);
+    let estimate =
+        estimate_tiled_bytes(graph, root, definition, execution, (1, 1), expanded_extent)?;
+    Err(Error::render(format!(
+        "the {memory_budget_bytes}-byte memory budget or adapter limits cannot hold a 1x1 tile with its {expanded_extent:?} expanded working set estimated at {estimate} bytes"
+    )))
+}
+
+fn cumulative_halo(graph: &Graph, node: NodeId, execution: (u32, u32)) -> Result<u32> {
+    let value = graph.node(node)?;
+    if value.resolution_semantics() == crate::graph::ResolutionSemantics::OutputEncoding {
+        return Err(Error::render(
+            "render plans must be rooted at an image or mask node, not an output encoder",
+        ));
+    }
+    let own = match value.halo_semantics(execution) {
+        HaloSemantics::None => 0,
+        HaloSemantics::Pixels(radius) => radius,
+    };
+    let mut child_halo = 0;
+    match graph.node(node)? {
+        Node::Synthetic { .. } | Node::Decoded { .. } | Node::Output { .. } => {}
+        Node::Exposure { input, .. }
+        | Node::WhiteBalance { input, .. }
+        | Node::Saturation { input, .. }
+        | Node::Contrast { input, .. }
+        | Node::LogToneCurve { input, .. }
+        | Node::BlackWhitePoint { input, .. }
+        | Node::ThreeWayGrade { input, .. }
+        | Node::SelectiveColor { input, .. }
+        | Node::LuminanceRangeMask { input, .. }
+        | Node::LinearGradientMask { input, .. }
+        | Node::RadialMask { input, .. }
+        | Node::ColorRangeMask { input, .. }
+        | Node::BrushMask { input, .. } => {
+            child_halo = cumulative_halo(graph, *input, execution)?;
+        }
+        Node::Blend {
+            base,
+            adjusted,
+            mask,
+        } => {
+            child_halo = cumulative_halo(graph, *base, execution)?
+                .max(cumulative_halo(graph, *adjusted, execution)?)
+                .max(cumulative_halo(graph, mask.node_id(), execution)?);
+        }
+        Node::MaskBlur { input, .. } => {
+            child_halo = cumulative_halo(graph, input.node_id(), execution)?;
+        }
+        Node::MaskInvert { input } => {
+            child_halo = cumulative_halo(graph, input.node_id(), execution)?;
+        }
+        Node::MaskCombine { left, right, .. } => {
+            child_halo = cumulative_halo(graph, left.node_id(), execution)?.max(cumulative_halo(
+                graph,
+                right.node_id(),
+                execution,
+            )?);
+        }
+    }
+    Ok(own.saturating_add(child_halo))
+}
+
+fn collect_working_set_counts(
+    graph: &Graph,
+    node: NodeId,
+    visited: &mut HashSet<NodeId>,
+    image_nodes: &mut u64,
+    mask_nodes: &mut u64,
+    decoded_sources: &mut Vec<(u32, u32)>,
+    has_mask_blur: &mut bool,
+) -> Result<()> {
+    if !visited.insert(node) {
+        return Ok(());
+    }
+    match graph.node(node)? {
+        Node::Synthetic { .. } => *image_nodes += 1,
+        Node::Decoded { image, .. } => {
+            *image_nodes += 1;
+            decoded_sources.push((image.width(), image.height()));
+        }
+        Node::Exposure { input, .. }
+        | Node::WhiteBalance { input, .. }
+        | Node::Saturation { input, .. }
+        | Node::Contrast { input, .. }
+        | Node::LogToneCurve { input, .. }
+        | Node::BlackWhitePoint { input, .. }
+        | Node::ThreeWayGrade { input, .. }
+        | Node::SelectiveColor { input, .. } => {
+            *image_nodes += 1;
+            collect_working_set_counts(
+                graph,
+                *input,
+                visited,
+                image_nodes,
+                mask_nodes,
+                decoded_sources,
+                has_mask_blur,
+            )?;
+        }
+        Node::Blend {
+            base,
+            adjusted,
+            mask,
+        } => {
+            *image_nodes += 1;
+            for input in [*base, *adjusted, mask.node_id()] {
+                collect_working_set_counts(
+                    graph,
+                    input,
+                    visited,
+                    image_nodes,
+                    mask_nodes,
+                    decoded_sources,
+                    has_mask_blur,
+                )?;
+            }
+        }
+        Node::LuminanceRangeMask { input, .. } | Node::ColorRangeMask { input, .. } => {
+            *mask_nodes += 1;
+            collect_working_set_counts(
+                graph,
+                *input,
+                visited,
+                image_nodes,
+                mask_nodes,
+                decoded_sources,
+                has_mask_blur,
+            )?;
+        }
+        Node::LinearGradientMask { .. } | Node::RadialMask { .. } | Node::BrushMask { .. } => {
+            *mask_nodes += 1;
+        }
+        Node::MaskBlur { input, .. } => {
+            *mask_nodes += 1;
+            *has_mask_blur = true;
+            collect_working_set_counts(
+                graph,
+                input.node_id(),
+                visited,
+                image_nodes,
+                mask_nodes,
+                decoded_sources,
+                has_mask_blur,
+            )?;
+        }
+        Node::MaskInvert { input } => {
+            *mask_nodes += 1;
+            collect_working_set_counts(
+                graph,
+                input.node_id(),
+                visited,
+                image_nodes,
+                mask_nodes,
+                decoded_sources,
+                has_mask_blur,
+            )?;
+        }
+        Node::MaskCombine { left, right, .. } => {
+            *mask_nodes += 1;
+            for input in [left.node_id(), right.node_id()] {
+                collect_working_set_counts(
+                    graph,
+                    input,
+                    visited,
+                    image_nodes,
+                    mask_nodes,
+                    decoded_sources,
+                    has_mask_blur,
+                )?;
+            }
+        }
+        Node::Output { .. } => {}
+    }
+    Ok(())
+}
+
+fn estimate_full_frame_bytes(
+    graph: &Graph,
+    root: NodeId,
+    definition: (u32, u32),
+    execution: (u32, u32),
+    capabilities: &GpuCapabilities,
+) -> Result<u64> {
+    let mut image_nodes = 0;
+    let mut mask_nodes = 0;
+    let mut decoded_sources = Vec::new();
+    let mut has_mask_blur = false;
+    collect_working_set_counts(
+        graph,
+        root,
+        &mut HashSet::new(),
+        &mut image_nodes,
+        &mut mask_nodes,
+        &mut decoded_sources,
+        &mut has_mask_blur,
+    )?;
+    let native_decoded_sources = decoded_sources
+        .iter()
+        .filter(|dimensions| **dimensions == execution)
+        .count() as u64;
+    image_nodes = image_nodes.saturating_sub(native_decoded_sources);
+    let area = u64::from(execution.0) * u64::from(execution.1);
+    let mut bytes = image_nodes
+        .saturating_mul(area)
+        .saturating_mul(16)
+        .saturating_add(mask_nodes.saturating_mul(area).saturating_mul(4));
+    if has_mask_blur {
+        bytes = bytes.saturating_add(area.saturating_mul(4));
+    }
+    bytes = bytes.saturating_add(area.saturating_mul(4));
+    for (width, height) in decoded_sources {
+        if capabilities.texture_fits(width, height) {
+            bytes = bytes.saturating_add(texture_bytes(width, height, 16)?);
+        } else {
+            return Ok(u64::MAX);
+        }
+    }
+    if !capabilities.texture_fits(definition.0, definition.1)
+        && graph_has_decoded_source(graph, root)?
+    {
+        return Ok(u64::MAX);
+    }
+    Ok(bytes)
+}
+
+fn graph_has_decoded_source(graph: &Graph, node: NodeId) -> Result<bool> {
+    let mut kinds = SourceKinds::default();
+    collect_source_kinds(graph, node, &mut kinds)?;
+    Ok(kinds.decoded)
+}
+
+fn estimate_tiled_bytes(
+    graph: &Graph,
+    root: NodeId,
+    definition: (u32, u32),
+    execution: (u32, u32),
+    tile_extent: (u32, u32),
+    expanded_extent: (u32, u32),
+) -> Result<u64> {
+    let mut image_nodes = 0;
+    let mut mask_nodes = 0;
+    let mut decoded_sources = Vec::new();
+    let mut has_mask_blur = false;
+    collect_working_set_counts(
+        graph,
+        root,
+        &mut HashSet::new(),
+        &mut image_nodes,
+        &mut mask_nodes,
+        &mut decoded_sources,
+        &mut has_mask_blur,
+    )?;
+    let native_decoded_sources = decoded_sources
+        .iter()
+        .filter(|dimensions| **dimensions == execution)
+        .count() as u64;
+    image_nodes = image_nodes.saturating_sub(native_decoded_sources);
+    let expanded_area = u64::from(expanded_extent.0) * u64::from(expanded_extent.1);
+    let mut bytes = image_nodes
+        .saturating_mul(expanded_area)
+        .saturating_mul(16)
+        .saturating_add(mask_nodes.saturating_mul(expanded_area).saturating_mul(4));
+    if has_mask_blur {
+        bytes = bytes.saturating_add(expanded_area.saturating_mul(4));
+    }
+    bytes = bytes.saturating_add(
+        u64::from(tile_extent.0)
+            .saturating_mul(u64::from(tile_extent.1))
+            .saturating_mul(4),
+    );
+    for source in decoded_sources {
+        let source_extent = maximum_source_window_extent(source, execution, expanded_extent);
+        bytes = bytes.saturating_add(texture_bytes(source_extent.0, source_extent.1, 16)?);
+    }
+    let _ = definition;
+    Ok(bytes)
+}
+
+fn decoded_sources_fit_tile(
+    graph: &Graph,
+    root: NodeId,
+    definition: (u32, u32),
+    execution: (u32, u32),
+    expanded_extent: (u32, u32),
+    max_texture_dimension: u32,
+) -> Result<bool> {
+    let mut sources = SourceKinds::default();
+    collect_source_kinds(graph, root, &mut sources)?;
+    if execution == definition || !sources.decoded {
+        return Ok(expanded_extent.0 <= max_texture_dimension
+            && expanded_extent.1 <= max_texture_dimension);
+    }
+    Ok(sources.decoded_dimensions.iter().all(|source| {
+        let extent = maximum_source_window_extent(*source, execution, expanded_extent);
+        extent.0 <= max_texture_dimension && extent.1 <= max_texture_dimension
+    }))
+}
+
+fn source_region_for_target(
+    source: (u32, u32),
+    target: (u32, u32),
+    target_region: PixelRegion,
+) -> PixelRegion {
+    if source == target {
+        return target_region;
+    }
+    let x0 = u64::from(target_region.x) * u64::from(source.0) / u64::from(target.0);
+    let y0 = u64::from(target_region.y) * u64::from(source.1) / u64::from(target.1);
+    let x1 = (u64::from(target_region.right()) * u64::from(source.0))
+        .div_ceil(u64::from(target.0))
+        .min(u64::from(source.0));
+    let y1 = (u64::from(target_region.bottom()) * u64::from(source.1))
+        .div_ceil(u64::from(target.1))
+        .min(u64::from(source.1));
+    PixelRegion::new(
+        x0 as u32,
+        y0 as u32,
+        (x1 - x0).max(1) as u32,
+        (y1 - y0).max(1) as u32,
+    )
+}
+
 #[derive(Default)]
 struct SourceKinds {
     decoded: bool,
     synthetic: bool,
+    decoded_dimensions: Vec<(u32, u32)>,
 }
 
 fn source_resampling_policy(
@@ -3642,7 +4597,12 @@ fn source_resampling_policy(
 fn collect_source_kinds(graph: &Graph, node: NodeId, sources: &mut SourceKinds) -> Result<()> {
     match graph.node(node)? {
         Node::Synthetic { .. } => sources.synthetic = true,
-        Node::Decoded { .. } => sources.decoded = true,
+        Node::Decoded { image, .. } => {
+            sources.decoded = true;
+            sources
+                .decoded_dimensions
+                .push((image.width(), image.height()));
+        }
         Node::Exposure { input, .. }
         | Node::WhiteBalance { input, .. }
         | Node::Saturation { input, .. }
@@ -3673,60 +4633,6 @@ fn collect_source_kinds(graph: &Graph, node: NodeId, sources: &mut SourceKinds) 
     Ok(())
 }
 
-fn count_node_references(
-    graph: &Graph,
-    node: NodeId,
-    counts: &mut HashMap<NodeId, u32>,
-) -> Result<()> {
-    let count = counts.entry(node).or_default();
-    *count += 1;
-    if *count > 1 {
-        return Ok(());
-    }
-
-    match graph.node(node)? {
-        Node::Synthetic { .. } | Node::Decoded { .. } => {}
-        Node::Exposure { input, .. }
-        | Node::WhiteBalance { input, .. }
-        | Node::Saturation { input, .. }
-        | Node::Contrast { input, .. }
-        | Node::LogToneCurve { input, .. }
-        | Node::BlackWhitePoint { input, .. }
-        | Node::ThreeWayGrade { input, .. }
-        | Node::SelectiveColor { input, .. } => {
-            count_node_references(graph, *input, counts)?;
-        }
-        Node::Blend {
-            base,
-            adjusted,
-            mask,
-        } => {
-            count_node_references(graph, *base, counts)?;
-            count_node_references(graph, *adjusted, counts)?;
-            count_node_references(graph, mask.node_id(), counts)?;
-        }
-        Node::LuminanceRangeMask { input, .. }
-        | Node::LinearGradientMask { input, .. }
-        | Node::RadialMask { input, .. }
-        | Node::ColorRangeMask { input, .. }
-        | Node::BrushMask { input, .. } => {
-            count_node_references(graph, *input, counts)?;
-        }
-        Node::MaskBlur { input, .. } => {
-            count_node_references(graph, input.node_id(), counts)?;
-        }
-        Node::MaskInvert { input } => {
-            count_node_references(graph, input.node_id(), counts)?;
-        }
-        Node::MaskCombine { left, right, .. } => {
-            count_node_references(graph, left.node_id(), counts)?;
-            count_node_references(graph, right.node_id(), counts)?;
-        }
-        Node::Output { .. } => {}
-    }
-    Ok(())
-}
-
 struct Kernel {
     pipeline: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
@@ -3740,6 +4646,7 @@ impl Kernel {
             entries: &[
                 texture_entry(0, false),
                 storage_texture_entry(1, wgpu::TextureFormat::Rgba32Float),
+                uniform_entry(2),
             ],
         });
         Self::new(
@@ -4231,6 +5138,15 @@ struct ExposureParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct DownsampleParams {
+    source_origin: [u32; 2],
+    source_size: [u32; 2],
+    target_origin: [u32; 2],
+    target_size: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct ColorMatrixParams {
     row_0: [f32; 4],
     row_1: [f32; 4],
@@ -4289,6 +5205,8 @@ struct LuminanceRangeMaskParams {
 struct LinearGradientMaskParams {
     start: [f32; 2],
     end: [f32; 2],
+    origin: [u32; 2],
+    canvas_size: [u32; 2],
 }
 
 #[repr(C)]
@@ -4297,7 +5215,10 @@ struct RadialMaskParams {
     center: [f32; 2],
     radii: [f32; 2],
     feather: f32,
-    _padding: [f32; 3],
+    _alignment: f32,
+    origin: [u32; 2],
+    canvas_size: [u32; 2],
+    _padding: [f32; 2],
 }
 
 #[repr(C)]
@@ -4321,6 +5242,8 @@ struct ColorRangeMaskParams {
 struct BrushMaskParams {
     stroke_count: u32,
     min_dimension: f32,
+    origin: [u32; 2],
+    canvas_size: [u32; 2],
     _padding: [u32; 2],
 }
 
@@ -4343,18 +5266,10 @@ struct MaskBlurParams {
     radius: u32,
     invert_mask: u32,
     step: [i32; 2],
-    tile_origin: [u32; 2],
-    tile_size: [u32; 2],
-    source_min: [i32; 2],
-    source_max: [i32; 2],
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct MaskTile {
-    output_origin: [u32; 2],
-    output_size: [u32; 2],
-    source_min: [i32; 2],
-    source_max: [i32; 2],
+    source_origin: [u32; 2],
+    destination_origin: [u32; 2],
+    destination_size: [u32; 2],
+    canvas_size: [u32; 2],
 }
 
 #[repr(C)]
@@ -4421,6 +5336,8 @@ struct AnalysisParams {
     rect_max: [u32; 2],
     rect_groups_x: u32,
     _padding: [u32; 3],
+    tile_origin: [u32; 2],
+    _trailing_padding: [u32; 2],
 }
 
 #[repr(C)]
@@ -4566,38 +5483,6 @@ fn gaussian_mask_kernel(sigma_pixels: f32) -> (u32, Vec<f32>) {
     (radius, weights)
 }
 
-fn mask_blur_tiles(width: u32, height: u32, radius: u32, tile_size: u32) -> Vec<MaskTile> {
-    assert!(width > 0 && height > 0 && tile_size > 0);
-    let mut tiles = Vec::new();
-    let mut y = 0;
-    while y < height {
-        let tile_height = tile_size.min(height - y);
-        let mut x = 0;
-        while x < width {
-            let tile_width = tile_size.min(width - x);
-            let source_min_x = x.saturating_sub(radius);
-            let source_min_y = y.saturating_sub(radius);
-            let source_max_x = x
-                .saturating_add(tile_width - 1)
-                .saturating_add(radius)
-                .min(width - 1);
-            let source_max_y = y
-                .saturating_add(tile_height - 1)
-                .saturating_add(radius)
-                .min(height - 1);
-            tiles.push(MaskTile {
-                output_origin: [x, y],
-                output_size: [tile_width, tile_height],
-                source_min: [source_min_x as i32, source_min_y as i32],
-                source_max: [source_max_x as i32, source_max_y as i32],
-            });
-            x = x.saturating_add(tile_size);
-        }
-        y = y.saturating_add(tile_size);
-    }
-    tiles
-}
-
 fn extent(width: u32, height: u32) -> wgpu::Extent3d {
     wgpu::Extent3d {
         width,
@@ -4611,9 +5496,12 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        AnalysisOptions, AnalysisPatch, CacheKind, CachedResource, Engine, Frame, GpuCapabilities,
-        GpuImage, RenderCache, RenderDiagnostics, ResamplingPolicy, cache_key, encode_icc_profile,
-        extent, patch_pixel_bounds, require_format_usages, required_rgba8unorm_usages, srgb_decode,
+        AnalysisOptions, AnalysisPatch, CacheKind, CachedResource, Engine, ExecutionMode, Frame,
+        GpuCapabilities, GpuImage, PixelRegion, RenderCache, RenderDiagnostics, RenderSchedule,
+        ResamplingPolicy, TilingContract, cache_key, choose_schedule, cumulative_halo,
+        decoded_sources_fit_tile, encode_icc_profile, estimate_full_frame_bytes,
+        estimate_tiled_bytes, extent, maximum_expanded_tile_extent, patch_pixel_bounds,
+        require_format_usages, required_rgba8unorm_usages, source_region_for_target, srgb_decode,
         target_dimensions, validate_analysis_options,
     };
     use crate::color::rec2020_to;
@@ -4621,7 +5509,7 @@ mod tests {
     use crate::{
         BlackWhitePointSettings, BrushMaskSettings, BrushStroke, ColorRangeMaskSettings,
         ColorSpace, ColorWheelSettings, Error, Graph, LinearGradientMaskSettings,
-        LuminanceRangeMaskSettings, MaskBlurSettings, MaskCombineOp, NodeId, RadialMaskSettings,
+        LuminanceRangeMaskSettings, MaskBlurSettings, MaskCombineOp, RadialMaskSettings,
         SelectiveColorSettings, ThreeWayGradeSettings,
     };
 
@@ -4667,17 +5555,6 @@ mod tests {
     }
 
     #[test]
-    fn capability_gate_rejects_images_above_adapter_texture_limit() {
-        let capabilities = test_capabilities(64);
-        let error = capabilities
-            .validate_render_dimensions((65, 32), (32, 16))
-            .unwrap_err();
-        assert!(
-            matches!(error, Error::ImageTooLarge(message) if message.contains("maximum texture dimension 64"))
-        );
-    }
-
-    #[test]
     fn capability_gate_rejects_missing_storage_formats_and_workgroups() {
         let mut capabilities = test_capabilities(16_384);
         capabilities.rgba32float_storage = false;
@@ -4720,24 +5597,192 @@ mod tests {
     }
 
     #[test]
-    fn capability_gate_rejects_large_images_before_texture_allocation() {
+    fn images_above_adapter_texture_limit_render_as_tiles() {
         let engine = Engine::new().unwrap();
         let limit = engine.capabilities().max_texture_dimension_2d;
+        for (width, height) in [(limit + 1, 2), (2, limit + 1)] {
+            let mut graph = Graph::new();
+            let source = graph.synthetic_pattern(width, height).unwrap();
+            let output = graph.output(source, ColorSpace::Srgb).unwrap();
+
+            engine.renderer.take_allocations();
+            let frame = engine.render(&graph, output, None).unwrap();
+            let allocations = engine.renderer.take_allocations();
+
+            assert_eq!(frame.diagnostics().execution_mode, ExecutionMode::Tiled);
+            assert_eq!((frame.width(), frame.height()), (width, height));
+            assert!(allocations.len() > 1);
+            assert!(
+                allocations
+                    .iter()
+                    .all(|allocation| allocation.width <= limit && allocation.height <= limit),
+                "{allocations:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tiled_schedule_fits_tile_sources_and_memory_budget() {
+        let capabilities = test_capabilities(64);
         let mut graph = Graph::new();
-        let source = graph.synthetic_pattern(limit + 1, 2).unwrap();
-        let output = graph.output(source, ColorSpace::Srgb).unwrap();
-
-        engine.renderer.take_allocations();
-        let error = match engine.render(&graph, output, None) {
-            Ok(_) => panic!("oversized image unexpectedly rendered"),
-            Err(error) => error,
+        let source = graph.decoded_for_test(test_image(200, 100, |x, y| {
+            [x as f32 / 200.0, y as f32 / 100.0, 0.25, 1.0]
+        }));
+        let schedule = choose_schedule(
+            &graph,
+            source,
+            (200, 100),
+            (50, 25),
+            &capabilities,
+            u64::MAX,
+        )
+        .unwrap();
+        let RenderSchedule::Tiled {
+            tile_width,
+            tile_height,
+        } = schedule
+        else {
+            panic!("source larger than the texture limit must tile");
         };
+        assert!(tile_width < 50);
+        assert!(tile_height < 25);
+        for tile in schedule.regions((50, 25)) {
+            let source_region = source_region_for_target((200, 100), (50, 25), tile);
+            assert!(source_region.width <= 64);
+            assert!(source_region.height <= 64);
+        }
 
-        assert!(matches!(
-            error,
-            Error::ImageTooLarge(message) if message.contains("maximum texture dimension")
-        ));
-        assert!(engine.renderer.take_allocations().is_empty());
+        let capabilities = test_capabilities(1024);
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(512, 512).unwrap();
+        let adjusted = graph.exposure(source, 0.6).unwrap();
+        let mask = graph
+            .radial_mask(
+                source,
+                RadialMaskSettings {
+                    center_x: 0.4,
+                    center_y: 0.6,
+                    radius_x: 0.3,
+                    radius_y: 0.25,
+                    feather: 0.2,
+                },
+            )
+            .unwrap();
+        let mask = graph
+            .blur_mask(mask, MaskBlurSettings { sigma: 0.01 })
+            .unwrap();
+        let blended = graph.blend(source, adjusted, mask).unwrap();
+
+        for budget in [512 * 1024, 1024 * 1024, 8 * 1024 * 1024] {
+            let schedule = choose_schedule(
+                &graph,
+                blended,
+                (512, 512),
+                (512, 512),
+                &capabilities,
+                budget,
+            )
+            .unwrap();
+            let halo = cumulative_halo(&graph, blended, (512, 512)).unwrap();
+            let estimate = match schedule {
+                RenderSchedule::FullFrame => estimate_full_frame_bytes(
+                    &graph,
+                    blended,
+                    (512, 512),
+                    (512, 512),
+                    &capabilities,
+                )
+                .unwrap(),
+                RenderSchedule::Tiled {
+                    tile_width,
+                    tile_height,
+                } => {
+                    let expanded_extent =
+                        maximum_expanded_tile_extent(tile_width, tile_height, halo, (512, 512));
+                    estimate_tiled_bytes(
+                        &graph,
+                        blended,
+                        (512, 512),
+                        (512, 512),
+                        (tile_width, tile_height),
+                        expanded_extent,
+                    )
+                    .unwrap()
+                }
+            };
+            assert!(estimate <= budget, "{estimate} > {budget}");
+
+            for tile in schedule.regions((512, 512)) {
+                let expanded = tile.expand(halo, (512, 512));
+                let expanded_extent = (expanded.width, expanded.height);
+                let actual = estimate_tiled_bytes(
+                    &graph,
+                    blended,
+                    (512, 512),
+                    (512, 512),
+                    (tile.width, tile.height),
+                    expanded_extent,
+                )
+                .unwrap();
+                assert!(
+                    actual <= estimate,
+                    "interior tile {tile:?} estimate {actual} exceeds planner bound {estimate}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tiled_planner_accounts_for_halo_on_internal_tiles() {
+        let capabilities = test_capabilities(64);
+        let mut graph = Graph::new();
+        let image = test_image(160, 80, |x, y| {
+            [x as f32 / 160.0, y as f32 / 80.0, 0.5, 1.0]
+        });
+        let source = graph.decoded_for_test(image);
+        let adjusted = graph.exposure(source, 0.5).unwrap();
+        let mask = graph
+            .radial_mask(
+                source,
+                RadialMaskSettings {
+                    center_x: 0.5,
+                    center_y: 0.5,
+                    radius_x: 0.4,
+                    radius_y: 0.4,
+                    feather: 0.2,
+                },
+            )
+            .unwrap();
+        let mask = graph
+            .blur_mask(mask, MaskBlurSettings { sigma: 0.02 })
+            .unwrap();
+        let root = graph.blend(source, adjusted, mask).unwrap();
+
+        let one_pixel_extent = maximum_expanded_tile_extent(1, 1, 1, (8, 4));
+        assert!(
+            decoded_sources_fit_tile(&graph, root, (160, 80), (8, 4), one_pixel_extent, 64)
+                .unwrap()
+        );
+        let schedule =
+            choose_schedule(&graph, root, (160, 80), (8, 4), &capabilities, u64::MAX).unwrap();
+        let RenderSchedule::Tiled {
+            tile_width,
+            tile_height,
+        } = schedule
+        else {
+            panic!("an oversized decoded source must tile");
+        };
+        assert!(tile_width < 8 || tile_height < 4);
+        assert_eq!(cumulative_halo(&graph, root, (8, 4)).unwrap(), 1);
+
+        for tile in schedule.regions((8, 4)) {
+            let expanded = tile.expand(1, (8, 4));
+            let source_region = source_region_for_target((160, 80), (8, 4), expanded);
+            assert!(
+                source_region.width <= 64 && source_region.height <= 64,
+                "tile {tile:?} needs source region {source_region:?}"
+            );
+        }
     }
 
     fn test_image(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [f32; 4]) -> Arc<Image> {
@@ -4909,7 +5954,8 @@ mod tests {
 
     #[test]
     fn preview_supports_branches_and_multiple_outputs() {
-        let engine = Engine::new().unwrap();
+        let full_engine = Engine::new().unwrap();
+        let tiled_engine = Engine::with_memory_budget(200 * 1024).unwrap();
         let source_image = solid_image(80, 120, [0.2, 0.2, 0.2]);
         let mut graph = Graph::new();
         let source = graph.decoded_for_test(source_image);
@@ -4933,8 +5979,8 @@ mod tests {
         let first_output = graph.output(first, ColorSpace::Srgb).unwrap();
         let second_output = graph.output(second, ColorSpace::DisplayP3).unwrap();
 
-        let first = engine.render(&graph, first_output, Some(40)).unwrap();
-        let second = engine.render(&graph, second_output, Some(40)).unwrap();
+        let first = full_engine.render(&graph, first_output, Some(40)).unwrap();
+        let second = full_engine.render(&graph, second_output, Some(40)).unwrap();
 
         assert_eq!((first.width(), first.height()), (27, 40));
         assert_eq!((second.width(), second.height()), (27, 40));
@@ -4943,6 +5989,100 @@ mod tests {
             ResamplingPolicy::AreaAverage
         );
         assert_ne!(first.pixels, second.pixels);
+
+        for output in [first_output, second_output] {
+            let full = full_engine.render(&graph, output, Some(40)).unwrap();
+            let tiled = tiled_engine.render(&graph, output, Some(40)).unwrap();
+            assert_eq!(tiled.diagnostics().execution_mode, ExecutionMode::Tiled);
+            assert_eq!(tiled.pixels, full.pixels);
+        }
+    }
+
+    #[test]
+    fn tiled_decoded_source_upload_and_preview_match_full_frame() {
+        let full_engine = Engine::new().unwrap();
+        let tiled_engine = Engine::with_memory_budget(8 * 1024 * 1024).unwrap();
+        let source_image = test_image(1200, 800, |x, y| {
+            [
+                x as f32 / 1200.0,
+                y as f32 / 800.0,
+                ((x / 7 + y / 5) % 2) as f32,
+                1.0,
+            ]
+        });
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(source_image);
+        let adjusted = graph.saturation(source, 1.2).unwrap();
+        let mask = graph
+            .radial_mask(
+                source,
+                RadialMaskSettings {
+                    center_x: 0.6,
+                    center_y: 0.4,
+                    radius_x: 0.35,
+                    radius_y: 0.3,
+                    feather: 0.15,
+                },
+            )
+            .unwrap();
+        let blended = graph.blend(source, adjusted, mask).unwrap();
+        let output = graph.output(blended, ColorSpace::Srgb).unwrap();
+
+        for long_edge in [None, Some(600)] {
+            tiled_engine.renderer.take_allocations();
+            let full = full_engine.render(&graph, output, long_edge).unwrap();
+            tiled_engine.renderer.take_allocations();
+            let tiled = tiled_engine.render(&graph, output, long_edge).unwrap();
+            let allocations = tiled_engine.renderer.take_allocations();
+
+            assert_eq!(tiled.diagnostics().execution_mode, ExecutionMode::Tiled);
+            assert_eq!(tiled.pixels, full.pixels);
+            let source_allocations: Vec<_> = allocations
+                .iter()
+                .filter(|allocation| allocation.label == "decoded source")
+                .collect();
+            assert!(!source_allocations.is_empty());
+            assert!(
+                source_allocations
+                    .iter()
+                    .all(|allocation| { allocation.width < 1200 || allocation.height < 800 }),
+                "{source_allocations:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tiled_area_downsample_matches_full_frame_at_extreme_scale() {
+        let full_engine = Engine::new().unwrap();
+        let mut tiled_engine = Engine::with_memory_budget(4 * 1024 * 1024).unwrap();
+        tiled_engine.renderer.capabilities.max_texture_dimension_2d = 160;
+        let source_image = test_image(1000, 700, |x, y| {
+            let impulse = if (x * 37 + y * 19) % 211 == 0 {
+                1.0
+            } else {
+                0.0
+            };
+            [x as f32 / 1000.0, y as f32 / 700.0, impulse, 1.0]
+        });
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(source_image);
+        let adjusted = graph.saturation(source, 1.25).unwrap();
+        let output = graph.output(adjusted, ColorSpace::Srgb).unwrap();
+
+        let full = full_engine.render(&graph, output, Some(200)).unwrap();
+        tiled_engine.renderer.take_allocations();
+        let tiled = tiled_engine.render(&graph, output, Some(200)).unwrap();
+        let allocations = tiled_engine.renderer.take_allocations();
+
+        assert_eq!((full.width(), full.height()), (200, 140));
+        assert_eq!(tiled.diagnostics().execution_mode, ExecutionMode::Tiled);
+        assert_eq!(tiled.pixels, full.pixels);
+        assert!(
+            allocations
+                .iter()
+                .all(|allocation| allocation.width <= 160 && allocation.height <= 160),
+            "{allocations:?}"
+        );
     }
 
     #[test]
@@ -5127,6 +6267,105 @@ mod tests {
         assert_eq!(analysis.high_clipping_counts[2], 1);
         assert_eq!(analysis.rgb_histogram[0], 1);
         assert_eq!(analysis.rgb_histogram[3 * 4 - 1], 1);
+    }
+
+    #[test]
+    fn tiled_analysis_matches_full_frame_for_images_outputs_and_masks() {
+        let full_engine = Engine::new().unwrap();
+        let mut tiled_engine = Engine::new().unwrap();
+        tiled_engine.renderer.capabilities.max_texture_dimension_2d = 128;
+
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(300, 180).unwrap();
+        let adjusted = graph.exposure(source, 0.7).unwrap();
+        let mask = graph
+            .radial_mask(
+                source,
+                RadialMaskSettings {
+                    center_x: 0.55,
+                    center_y: 0.45,
+                    radius_x: 0.35,
+                    radius_y: 0.3,
+                    feather: 0.2,
+                },
+            )
+            .unwrap();
+        let blended = graph.blend(source, adjusted, mask).unwrap();
+        let output = graph.output(blended, ColorSpace::DisplayP3).unwrap();
+        let options = AnalysisOptions {
+            bins: 32,
+            waveform_width: 64,
+            waveform_levels: 64,
+            vectorscope_size: 32,
+            patches: vec![
+                AnalysisPatch {
+                    x: 0.2,
+                    y: 0.1,
+                    width: 0.5,
+                    height: 0.7,
+                },
+                AnalysisPatch {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.15,
+                    height: 0.1,
+                },
+            ],
+        };
+
+        tiled_engine.renderer.take_allocations();
+        for node in [blended, output] {
+            let full = full_engine
+                .analyze_image(&graph, node, &options, None)
+                .unwrap();
+            let tiled = tiled_engine
+                .analyze_image(&graph, node, &options, None)
+                .unwrap();
+            assert_eq!(tiled.pixel_count, full.pixel_count);
+            assert_eq!(tiled.rgb_histogram, full.rgb_histogram);
+            assert_eq!(tiled.luminance_histogram, full.luminance_histogram);
+            assert_eq!(tiled.waveform, full.waveform);
+            assert_eq!(tiled.vectorscope, full.vectorscope);
+            assert_eq!(tiled.low_clipping_counts, full.low_clipping_counts);
+            assert_eq!(tiled.high_clipping_counts, full.high_clipping_counts);
+            assert_eq!(tiled.patches.len(), full.patches.len());
+            for (tiled, full) in tiled.patches.iter().zip(&full.patches) {
+                assert_eq!(tiled.pixel_count, full.pixel_count);
+                assert_eq!(tiled.rgb_min, full.rgb_min);
+                assert_eq!(tiled.rgb_max, full.rgb_max);
+                assert_eq!(tiled.luminance_min, full.luminance_min);
+                assert_eq!(tiled.luminance_max, full.luminance_max);
+                for channel in 0..3 {
+                    assert!((tiled.rgb_mean[channel] - full.rgb_mean[channel]).abs() < 2.0e-5);
+                }
+                assert!((tiled.luminance_mean - full.luminance_mean).abs() < 2.0e-5);
+            }
+        }
+
+        let mask_options = AnalysisOptions {
+            patches: Vec::new(),
+            ..options.clone()
+        };
+        let full_mask = full_engine
+            .analyze_mask(&graph, mask, &mask_options, None)
+            .unwrap();
+        let tiled_mask = tiled_engine
+            .analyze_mask(&graph, mask, &mask_options, None)
+            .unwrap();
+        assert_eq!(tiled_mask.pixel_count, full_mask.pixel_count);
+        assert_eq!(tiled_mask.coverage_histogram, full_mask.coverage_histogram);
+        assert_eq!(tiled_mask.coverage_min, full_mask.coverage_min);
+        assert_eq!(tiled_mask.coverage_max, full_mask.coverage_max);
+        assert!((tiled_mask.coverage_mean - full_mask.coverage_mean).abs() < 2.0e-5);
+
+        let allocations = tiled_engine.renderer.take_allocations();
+        assert!(allocations.len() > 1);
+        assert!(
+            allocations
+                .iter()
+                .all(|allocation| allocation.width <= 128 && allocation.height <= 128),
+            "{allocations:?}"
+        );
     }
 
     #[test]
@@ -5794,12 +7033,19 @@ mod tests {
     fn cache_key_is_sensitive_to_every_render_contract_input() {
         let node_hash = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let manifest = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let tiling = TilingContract {
+            mode: ExecutionMode::Tiled,
+            tile_width: 1024,
+            tile_height: 1024,
+            canvas: (320, 200),
+            region: PixelRegion::new(0, 0, 1024, 200),
+        };
         let base = cache_key(
             CacheKind::Image,
             node_hash,
             Some((320, 200)),
             manifest,
-            Some(1024),
+            tiling,
         );
         assert_ne!(
             base,
@@ -5808,7 +7054,7 @@ mod tests {
                 node_hash,
                 Some((320, 200)),
                 manifest,
-                Some(1024),
+                tiling,
             )
         );
         assert_ne!(
@@ -5818,7 +7064,7 @@ mod tests {
                 "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                 Some((320, 200)),
                 manifest,
-                Some(1024),
+                tiling,
             )
         );
         assert_ne!(
@@ -5828,7 +7074,7 @@ mod tests {
                 node_hash,
                 Some((160, 100)),
                 manifest,
-                Some(1024),
+                tiling,
             )
         );
         assert_ne!(
@@ -5838,7 +7084,7 @@ mod tests {
                 node_hash,
                 Some((320, 200)),
                 "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-                Some(1024),
+                tiling,
             )
         );
         assert_ne!(
@@ -5848,17 +7094,49 @@ mod tests {
                 node_hash,
                 Some((320, 200)),
                 manifest,
-                Some(61),
+                TilingContract {
+                    tile_width: 61,
+                    tile_height: 61,
+                    ..tiling
+                },
             )
         );
         assert_ne!(
-            cache_key(CacheKind::Source, node_hash, None, manifest, Some(1024)),
             cache_key(
                 CacheKind::Source,
                 node_hash,
+                None,
+                manifest,
+                TilingContract {
+                    canvas: (640, 400),
+                    ..tiling
+                },
+            ),
+            cache_key(
+                CacheKind::Source,
+                node_hash,
+                None,
+                manifest,
+                TilingContract {
+                    canvas: (640, 400),
+                    region: PixelRegion::new(0, 0, 320, 200),
+                    ..tiling
+                },
+            )
+        );
+        assert_ne!(
+            base,
+            cache_key(
+                CacheKind::Image,
+                node_hash,
                 Some((320, 200)),
                 manifest,
-                Some(1024),
+                TilingContract {
+                    mode: ExecutionMode::FullFrame,
+                    tile_width: 320,
+                    tile_height: 200,
+                    ..tiling
+                },
             )
         );
     }
@@ -6003,7 +7281,13 @@ mod tests {
             &source_hash,
             None,
             super::SHADER_MANIFEST,
-            Some(super::DEFAULT_MASK_TILE_SIZE),
+            TilingContract {
+                mode: ExecutionMode::FullFrame,
+                tile_width: 160,
+                tile_height: 120,
+                canvas: (160, 120),
+                region: PixelRegion::full(160, 120),
+            },
         );
         let expected_source_present = cache.entries.contains_key(&source_key);
         let first_used = cache.used_bytes;
@@ -6082,6 +7366,8 @@ mod tests {
             texture,
             width,
             height,
+            origin: [0, 0],
+            canvas: (width, height),
         })
     }
 
@@ -6208,6 +7494,36 @@ mod tests {
     }
 
     #[test]
+    fn tiled_render_cache_stays_bounded_and_reuses_encoded_tiles() {
+        let mut engine = Engine::new().unwrap();
+        engine.renderer.capabilities.max_texture_dimension_2d = 128;
+        let budget = engine.memory_budget_bytes();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(320, 200).unwrap();
+        let adjusted = graph.exposure(source, 0.4).unwrap();
+        let output = graph.output(adjusted, ColorSpace::Srgb).unwrap();
+
+        engine.renderer.take_allocations();
+        let first = engine.render(&graph, output, None).unwrap();
+        assert_eq!(first.diagnostics().execution_mode, ExecutionMode::Tiled);
+        assert!(first.diagnostics().cache_used_bytes <= budget);
+        assert!(engine.cache_used_bytes() <= budget);
+
+        engine.renderer.take_allocations();
+        let second = engine.render(&graph, output, None).unwrap();
+        let allocations = engine.renderer.take_allocations();
+        assert_eq!(second.pixels, first.pixels);
+        assert!(second.diagnostics().cache_hits > 0);
+        assert!(
+            second.diagnostics().cache_misses < first.diagnostics().cache_misses,
+            "{:?}",
+            second.diagnostics()
+        );
+        assert!(second.diagnostics().cache_used_bytes <= budget);
+        assert!(allocations.is_empty(), "{allocations:?}");
+    }
+
+    #[test]
     fn cache_eviction_prefers_the_least_recently_used_entry() {
         let engine = Engine::new().unwrap();
         let mut cache = RenderCache::new(12);
@@ -6317,6 +7633,9 @@ mod tests {
                 cache_used_bytes: 0,
                 cache_budget_bytes: 0,
                 cache_bypassed: false,
+                execution_mode: ExecutionMode::FullFrame,
+                tile_width: width,
+                tile_height: height,
             },
         }
     }
@@ -6457,18 +7776,6 @@ mod tests {
         let base = srgb_decode(base[channel]);
         let adjusted = srgb_decode(adjusted[channel]);
         ((srgb_decode(output[channel]) - base) / (adjusted - base)).clamp(0.0, 1.0)
-    }
-
-    fn render_with_mask_tile_size(
-        engine: &Engine,
-        graph: &Graph,
-        output: NodeId,
-        mask_tile_size: Option<u32>,
-    ) -> Frame {
-        engine
-            .renderer
-            .render_with_mask_tile_size(graph, output, None, mask_tile_size)
-            .unwrap()
     }
 
     fn srgb_encode(value: f32) -> u8 {
@@ -6891,48 +8198,25 @@ mod tests {
     }
 
     #[test]
-    fn mask_blur_tile_plan_covers_output_without_overlap_and_adds_halo() {
-        let tiles = super::mask_blur_tiles(10, 8, 2, 4);
+    fn tiled_schedule_covers_output_without_overlap_and_adds_halo() {
+        let tiles = RenderSchedule::Tiled {
+            tile_width: 4,
+            tile_height: 4,
+        }
+        .regions((10, 8));
         assert_eq!(tiles.len(), 6);
-        assert_eq!(
-            tiles[0],
-            super::MaskTile {
-                output_origin: [0, 0],
-                output_size: [4, 4],
-                source_min: [0, 0],
-                source_max: [5, 5],
-            }
-        );
-        assert_eq!(
-            tiles[1],
-            super::MaskTile {
-                output_origin: [4, 0],
-                output_size: [4, 4],
-                source_min: [2, 0],
-                source_max: [9, 5],
-            }
-        );
+        assert_eq!(tiles[0], PixelRegion::new(0, 0, 4, 4));
+        assert_eq!(tiles[1], PixelRegion::new(4, 0, 4, 4));
 
         let mut covered = vec![0_u8; 10 * 8];
         for tile in tiles {
-            assert_eq!(
-                tile.source_min[0],
-                (tile.output_origin[0] as i32 - 2).max(0)
-            );
-            assert_eq!(
-                tile.source_min[1],
-                (tile.output_origin[1] as i32 - 2).max(0)
-            );
-            assert_eq!(
-                tile.source_max[0],
-                (tile.output_origin[0] + tile.output_size[0] + 1).min(9) as i32
-            );
-            assert_eq!(
-                tile.source_max[1],
-                (tile.output_origin[1] + tile.output_size[1] + 1).min(7) as i32
-            );
-            for y in tile.output_origin[1]..tile.output_origin[1] + tile.output_size[1] {
-                for x in tile.output_origin[0]..tile.output_origin[0] + tile.output_size[0] {
+            let expanded = tile.expand(2, (10, 8));
+            assert_eq!(expanded.x, tile.x.saturating_sub(2));
+            assert_eq!(expanded.y, tile.y.saturating_sub(2));
+            assert_eq!(expanded.right(), (tile.right() + 2).min(10));
+            assert_eq!(expanded.bottom(), (tile.bottom() + 2).min(8));
+            for y in tile.y..tile.bottom() {
+                for x in tile.x..tile.right() {
                     let index = y as usize * 10 + x as usize;
                     assert_eq!(covered[index], 0);
                     covered[index] = 1;
@@ -7383,7 +8667,8 @@ mod tests {
 
     #[test]
     fn mask_blur_tiled_matches_full_frame_at_boundaries_inversion_and_composition() {
-        let engine = Engine::new().unwrap();
+        let full_engine = Engine::new().unwrap();
+        let tiled_engine = Engine::with_memory_budget(512 * 1024).unwrap();
         let mut graph = Graph::new();
         let source = graph.synthetic_pattern(320, 200).unwrap();
         let adjusted = graph.exposure(source, 1.0).unwrap();
@@ -7443,8 +8728,9 @@ mod tests {
             graph.output(node, ColorSpace::Srgb).unwrap()
         });
         for output in outputs {
-            let full_frame = render_with_mask_tile_size(&engine, &graph, output, None);
-            let tiled = render_with_mask_tile_size(&engine, &graph, output, Some(61));
+            let full_frame = full_engine.render(&graph, output, None).unwrap();
+            let tiled = tiled_engine.render(&graph, output, None).unwrap();
+            assert_eq!(tiled.diagnostics().execution_mode, ExecutionMode::Tiled);
             assert_eq!(tiled.pixels, full_frame.pixels);
         }
     }

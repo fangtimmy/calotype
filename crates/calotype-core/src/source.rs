@@ -64,13 +64,25 @@ impl fmt::Debug for Image {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn synthetic_pattern(width: u32, height: u32) -> Vec<u16> {
+    synthetic_pattern_region(width, height, 0, 0, width, height)
+}
+
+pub(crate) fn synthetic_pattern_region(
+    canvas_width: u32,
+    canvas_height: u32,
+    origin_x: u32,
+    origin_y: u32,
+    width: u32,
+    height: u32,
+) -> Vec<u16> {
     let mut pixels = vec![0_u16; width as usize * height as usize * 4];
 
     for y in 0..height {
         for x in 0..width {
-            let u = (x as f32 + 0.5) / width as f32;
-            let v = (y as f32 + 0.5) / height as f32;
+            let u = ((origin_x + x) as f32 + 0.5) / canvas_width as f32;
+            let v = ((origin_y + y) as f32 + 0.5) / canvas_height as f32;
             let rgb = pattern_color(u, v);
             let offset = ((y as usize * width as usize) + x as usize) * 4;
 

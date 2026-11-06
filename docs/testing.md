@@ -43,8 +43,19 @@ Cover:
 - Mask blur identity, impulse response, constant-field preservation, and edge
   behavior.
 - Non-overlapping mask tile coverage and source-region halo expansion.
-- Full-frame versus tiled mask blur for constant fields, impulses, image
+- Full-frame versus tiled execution for per-pixel chains, decoded previews,
+  branched masks, multiple outputs, mask blur constant fields, impulses, image
   boundaries, inversion, and mask composition.
+- Synthetic and decoded tile-local uploads that stay below adapter texture and
+  memory limits without allocating a full-frame source or intermediate.
+- Planner bounds for interior tiles with non-zero halo and shifted source
+  windows, independent of the clipped tile at the image origin.
+- Extreme area-downsample ratios across tile edges, including source-window
+  clamping and full-frame equivalence.
+- Tiled image, Output, and mask analysis with global waveform and patch
+  coordinates and exact histogram/scope equivalence.
+- Per-tile cache keys, bounded usage, warm encoded-output reuse, and bypass
+  equivalence.
 - Tile halo calculations.
 - Serialization and canonical hashing.
 - Error classification.
@@ -128,7 +139,7 @@ Cover:
 
 - Required format support.
 - Adapter texture, storage-format, filtering, and workgroup capability queries.
-- Typed image-too-large rejection before allocation.
+- Typed image-too-large rejection when even a 1x1 tile cannot fit.
 - Full-frame and tiled equivalence.
 - Filter overlap at tile boundaries.
 - Color transform tolerance.
@@ -140,7 +151,8 @@ Cover:
 - Out-of-memory behavior.
 - GPU scope, waveform, vectorscope, patch, and mask reduction correctness.
 - Reachable-subgraph analysis without an Output node.
-- Analysis readback bounds and absence of a frame-sized encoded-output readback.
+- Analysis readback bounds and absence of a frame-sized encoded-output readback
+  in both full-frame and tiled execution.
 - Invalid analysis bins, dimensions, patch counts, and returned element totals.
 
 ## 4. Cross-platform conformance

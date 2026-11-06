@@ -30,6 +30,8 @@ def test_synthetic_render_and_save(tmp_path: Path) -> None:
         assert (diagnostics.definition_width, diagnostics.definition_height) == (320, 200)
         assert (diagnostics.execution_width, diagnostics.execution_height) == (160, 100)
         assert diagnostics.resampling_policy == "procedural"
+        assert diagnostics.execution_mode == "full-frame"
+        assert (diagnostics.tile_width, diagnostics.tile_height) == (160, 100)
         assert path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
         assert b"iCCP" in path.read_bytes()
 
@@ -95,11 +97,11 @@ def test_cache_eviction_is_reported_and_does_not_change_output() -> None:
         p3 = graph.output(source, color_space="display-p3")
 
         first = engine.render(srgb)
-        assert first.diagnostics.cache_evictions == 0
-        assert first.diagnostics.cache_used_bytes == 512 * 512 * 4
+        assert first.diagnostics.execution_mode == "tiled"
+        assert first.diagnostics.cache_used_bytes <= engine.memory_budget_bytes
 
         second = engine.render(p3)
-        assert second.diagnostics.cache_evictions == 1
+        assert second.diagnostics.cache_evictions > 0
         assert second.diagnostics.cache_used_bytes <= engine.memory_budget_bytes
 
         bypassed = engine.render(p3, cache=False)
@@ -107,16 +109,18 @@ def test_cache_eviction_is_reported_and_does_not_change_output() -> None:
         assert engine.cache_used_bytes <= engine.memory_budget_bytes
 
 
-def test_image_beyond_adapter_texture_limit_is_a_typed_error() -> None:
+def test_image_beyond_adapter_texture_limit_renders_in_tiles() -> None:
     with ct.Engine() as engine:
         limit = engine.capabilities.max_texture_dimension_2d
         graph = ct.Graph()
         source = graph.synthetic_pattern(width=limit + 1, height=2)
         output = graph.output(source)
 
-        with pytest.raises(ct.ImageTooLargeError, match="maximum texture dimension"):
-            engine.render(output)
-
+        result = engine.render(output)
+        assert (result.width, result.height) == (limit + 1, 2)
+        assert result.diagnostics.execution_mode == "tiled"
+        assert result.diagnostics.tile_width <= limit
+        assert result.diagnostics.tile_height <= 2
         assert issubclass(ct.ImageTooLargeError, ct.CapabilityError)
 
 

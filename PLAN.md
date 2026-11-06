@@ -35,8 +35,8 @@ document may maintain a competing "next steps" list.
 | B03 | Graph schema and persistence | B02 | Complete |
 | B04 | Inspection and scopes | B03 | Complete |
 | B05 | Cross-render caches and memory budget | B03 | Complete |
-| B06 | Large-image tiled execution | B01, B05 | Next |
-| B07 | Encoded input and ICC handling | B02, B06 | Pending |
+| B06 | Large-image tiled execution | B01, B05 | Complete |
+| B07 | Encoded input and ICC handling | B02, B06 | Next |
 | B08 | LUTs, color transforms, and compositing | B03, B04 | Pending |
 | B09 | Tone and color grading breadth | B08 | Pending |
 | B10 | Spatial detail, masks, and geometry | B06, B09 | Pending |
@@ -61,8 +61,8 @@ Why:
   and shrinks only the final image. This wastes work, aliases high-frequency
   content, and does not establish correct preview semantics for future spatial
   nodes.
-- The renderer currently assumes default `wgpu` limits. Images above the
-  adapter's texture limit must fail explicitly until tiled execution exists.
+- The renderer currently assumes default `wgpu` limits. Images must fail
+  explicitly when no full-frame or tiled execution plan fits the adapter.
 
 Scope:
 

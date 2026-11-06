@@ -2,9 +2,11 @@ struct RadialMaskParams {
     center: vec2<f32>,
     radii: vec2<f32>,
     feather: f32,
+    _alignment_0: f32,
+    origin: vec2<u32>,
+    canvas_size: vec2<u32>,
     _padding_0: f32,
     _padding_1: f32,
-    _padding_2: f32,
 }
 
 @group(0) @binding(0) var destination: texture_storage_2d<r32float, write>;
@@ -17,9 +19,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
 
-    let pixel_dimensions = vec2<f32>(dimensions);
+    let pixel_dimensions = vec2<f32>(params.canvas_size);
     let unit = min(pixel_dimensions.x, pixel_dimensions.y);
-    let point = (vec2<f32>(id.xy) + vec2<f32>(0.5)) / unit;
+    let point = (vec2<f32>(id.xy + params.origin) + vec2<f32>(0.5)) / unit;
     let center = params.center * pixel_dimensions / unit;
     let normalized_distance = length((point - center) / params.radii);
 

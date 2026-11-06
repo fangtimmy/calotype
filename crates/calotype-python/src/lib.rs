@@ -1105,14 +1105,32 @@ impl RenderDiagnostics {
         self.inner.cache_bypassed
     }
 
+    #[getter]
+    fn execution_mode(&self) -> &'static str {
+        self.inner.execution_mode.name()
+    }
+
+    #[getter]
+    fn tile_width(&self) -> u32 {
+        self.inner.tile_width
+    }
+
+    #[getter]
+    fn tile_height(&self) -> u32 {
+        self.inner.tile_height
+    }
+
     fn __repr__(&self) -> String {
         format!(
-            "<calotype.RenderDiagnostics definition={}x{} execution={}x{} resampling={} cache_hits={} cache_misses={} cache_used_bytes={}>",
+            "<calotype.RenderDiagnostics definition={}x{} execution={}x{} resampling={} mode={} tile={}x{} cache_hits={} cache_misses={} cache_used_bytes={}>",
             self.inner.definition_width,
             self.inner.definition_height,
             self.inner.execution_width,
             self.inner.execution_height,
             self.inner.resampling_policy.name(),
+            self.inner.execution_mode.name(),
+            self.inner.tile_width,
+            self.inner.tile_height,
             self.inner.cache_hits,
             self.inner.cache_misses,
             self.inner.cache_used_bytes

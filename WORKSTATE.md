@@ -2,7 +2,7 @@
 
 Updated: 2026-11-06
 Branch: `rewrite/rust-core`
-Latest feature commit: `feat: add cross-render GPU caches (B05).`
+Latest feature commit: `feat: add large-image tiled execution` (pending B06 commit).
 
 ## Objective
 
@@ -17,14 +17,35 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 
 ## Current State
 
+- B06 unifies preview and full-resolution work under one `RenderPlan` and
+  `RenderSchedule`. Planning uses definition dimensions, reachable nodes,
+  recursively accumulated pixel halos, adapter texture and dispatch limits, and
+  the configured memory budget to choose full-frame or tiled execution.
+- B06 allocates Image, Mask, Source, and encoded Output GPU resources at
+  tile-local extents with a global origin and canvas. Decoded sources upload only
+  the source rectangle contributing to a tile. No full-resolution GPU source or
+  graph intermediate is required for tiled rendering.
+- Spatial operations map tile-local coordinates to global image coordinates:
+  normalized masks, EXIF-upright geometry, mask blur halo, area downsampling,
+  output encoding, image and mask inspection, patch statistics, histograms, and
+  scopes. Outputs are encoded per tile and stitched into the same CPU frame;
+  analysis is reduced per tile without stitching pixels.
+- B06 cache schema version 2 keys tiled Image, Mask, and Output resources by
+  execution dimensions, full-frame/tiled mode, tile dimensions, canvas, tile
+  region, shader manifest, and recursive node hash. Planning uses the maximum
+  interior expanded tile and a conservative decoded-source window phase bound,
+  rather than assuming the clipped origin tile is representative.
+- `RenderResult.diagnostics` exposes `execution_mode`, `tile_width`, and
+  `tile_height`. Inputs that cannot fit even a 1x1 expanded tile raise
+  `ImageTooLargeError` before resource allocation.
 - B05 adds a process-local, content-addressed GPU LRU cache for decoded sources,
   Image nodes, Mask nodes, and encoded Output textures. The default budget is
   1 GiB and is configurable through `Engine(memory_budget_mb=...)`.
 - B05 keys Image, Mask, and Output resources by recursive node hash, typed
-  resource kind, execution dimensions, mask tile schedule, cache schema, and
-  shader manifest. Decoded-source entries use source content/decoder/format/
-  profile identity independently of preview scale. Full-resolution source
-  textures are not double-counted as native-size Image entries.
+  resource kind, execution dimensions, render schedule, cache schema, and shader
+  manifest. Decoded-source entries use source content/decoder/format/profile
+  identity independently of preview scale. Tiled source rectangles are not
+  double-counted as native-size Image entries.
 - B05 uses logical texture-payload accounting, transactional LRU eviction of
   unpinned entries, and pins every resource used by the active render until its
   context is dropped. Oversized entries are not retained. `Engine.render(...,
@@ -96,12 +117,12 @@ Iterate toward a general, cross-platform professional RAW grading engine:
   node and mask inspection, a bounded diagnostic RGB view, and bounded
   process-local GPU caches.
 - B01 separates graph definition dimensions from render execution dimensions.
-  A preview uploads the cached decoded source once, applies an exact GPU
-  area-average box filter in scene-linear RGBA, and executes every reachable
-  image and mask node at the requested execution size. Synthetic sources are
-  generated directly at execution size. The output pass only applies color
-  conversion and encoding; the former full-resolution graph plus final bilinear
-  shrink path has been removed.
+  A preview applies exact GPU area-average box filtering in scene-linear RGBA,
+  and executes every reachable image and mask node at the requested execution
+  size. Synthetic sources are generated directly at execution size; decoded
+  sources upload the required full frame or tile-local source window. The output
+  pass only applies color conversion and encoding; the former full-resolution
+  graph plus final bilinear shrink path has been removed.
 - Normalized masks, EXIF-upright geometry, shorter-edge-relative radii, feather
   widths, and blur sigma are evaluated against execution dimensions. Branching,
   multiple outputs, typed Image/Mask ports, and existing node semantics are
@@ -112,9 +133,10 @@ Iterate toward a general, cross-platform professional RAW grading engine:
   storage-format, and `Rgba32Float` filtering support. The old hard-coded
   8192-pixel synthetic-image ceiling was removed.
 - `RenderResult.diagnostics` reports definition dimensions, execution
-  dimensions, and one of `none`, `area-average`, `procedural`, or `mixed`.
-  Images beyond the current adapter limit raise `ImageTooLargeError`, a subclass
-  of `CapabilityError`; missing required adapter features raise `CapabilityError`.
+  dimensions, execution mode and tile size, resampling method, and one of
+  `none`, `area-average`, `procedural`, or `mixed`. Inputs with no feasible
+  execution plan raise `ImageTooLargeError`, a subclass of `CapabilityError`;
+  missing required adapter features raise `CapabilityError`.
 - Black/white point maps Rec.2020 luminance through an explicit scene-linear
   interval. Values below the black point become zero, the white point maps to
   one, and highlights above it remain above one for later graph nodes. RGB is
@@ -159,13 +181,12 @@ Iterate toward a general, cross-platform professional RAW grading engine:
   to the image edge, preserving constant full and empty masks at boundaries.
   Input inversion is fused into the final pass, so
   `blur(1 - coverage) = 1 - blur(coverage)` without an extra texture.
-- Mask blur passes execute as non-overlapping 1024-pixel output tiles by
-  default. Each tile's source rectangle expands by the blur radius on every side
-  and clamps to image bounds, so adjacent tiles fetch overlapping halo regions
-  without double-writing output pixels. All tile dispatches for a pass are
-  submitted in one command buffer. Full-frame scheduling remains available as
-  the internal equivalence reference. This first step still allocates
-  full-frame mask textures; tile-local storage is not implemented yet.
+- Mask blur declares a pixel halo of `ceil(3 * sigma_pixels)` on every side.
+  The unified scheduler evaluates the upstream mask over an expanded tile-local
+  source region and allocates each Image or Mask intermediate only at its tile
+  extent. Nested blur and mask combinations accumulate halo before planning;
+  boundary tiles clamp to global image bounds. Full-frame execution remains the
+  equivalence reference for tests.
 - `invert_mask` is a typed one-input mask node computing `1 - coverage`. It can
   feed mask combination or blending. Renderer lowering folds inversion into the
   consuming operation, cancels consecutive inversions, and avoids materializing
@@ -193,7 +214,7 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 ## Next Batch
 
 The authoritative execution queue is [PLAN.md](PLAN.md). The next batch is
-`B06: Large-image tiled execution`.
+`B07: Encoded input and ICC handling`.
 
 ## Verification
 
@@ -211,6 +232,37 @@ uv run pytest -q
 
 Latest batch verification:
 
+- B06 passes `cargo fmt --all -- --check`, Clippy with `-D warnings`, 94 Rust
+  tests, Ruff check/format, release `maturin develop`, an import smoke test, and
+  37 Python tests on Apple M4 Pro/Metal.
+- Linux current-tree acceptance passes in the Debian/lavapipe container: 94 Rust
+  tests, 37 Python tests, wheel build and install, Vulkan smoke, and
+  Linux-vs-wheel conformance. The verified adapter is
+  `llvmpipe (LLVM 15.0.6, 128 bits)` through Vulkan.
+- B06 synthetic tests exceed the adapter texture limit and cover full-frame
+  versus tiled per-pixel chains, decoded previews, branched masks, accumulated
+  blur halos, multiple outputs, mixed sources, and different aspect ratios.
+  Interior-tile halo/source-window bounds, extreme downsample ratios across tile
+  edges, tile-local cache pressure, and oversized 1x1-tile rejection are covered.
+  During tiled preview tests, no graph intermediate allocation reaches the
+  full-resolution extent.
+- macOS Metal and Linux Vulkan conformance fixtures produce `max_delta=0` for
+  their normal outputs.
+- B06 real-RAW acceptance used a generic 24MP Sony ARW at `3072x4608` through
+  rawler 0.8.0 on Apple M4 Pro/Metal. A 4096 MiB engine selected full-frame and
+  used `1,302,331,392` bytes of cache; a 256 MiB engine selected `1024x1024`
+  tiles and stayed at `266,969,560` bytes. Both exported a complete
+  `3072x4608` Display P3 PNG and sRGB PNG. After PNG IDAT decompression, the
+  full-frame and tiled pixel bytes were identical for both outputs
+  (Display P3 SHA-256
+  `e146fedb2b8a6fc26e70e43becdba1181b91504e89155c4543c4ecd1248b1640`;
+  sRGB SHA-256
+  `243ad0faf7d1642f919e658051c4732f666ac8a2f1993c2d064ec898e05e477e`).
+  Two-run median render times were `182.093 ms` full-frame and `215.038 ms`
+  tiled for Display P3, including a complex masked blur graph.
+- The same real RAW at 256 MiB completed tiled Image and Mask analysis. Both
+  covered all `14,155,776` pixels; the mask range was `0..0.9999994` with mean
+  `0.1900035`.
 - B05 passes `cargo fmt --all -- --check`, Clippy with `-D warnings`, 89 Rust
   tests, Ruff check/format, release `maturin develop`, an import smoke test, and
   37 Python tests on Apple M4 Pro. The current macOS 27 host uses Rust 1.95;

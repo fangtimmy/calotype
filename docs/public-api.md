@@ -572,10 +572,11 @@ except ct.CapabilityError as error:
 
 `CapabilityError` means the selected adapter lacks a required execution feature,
 such as a storage texture format or minimum compute workgroup capability.
-`ImageTooLargeError` subclasses it and reports an image or dispatch extent beyond
-the current device limit. Until tiled execution is available, preview requests do
-not bypass the full-size source texture requirement. Error messages include the
-requested dimensions and the queried adapter limit where applicable.
+`ImageTooLargeError` subclasses it and reports dimensions that cannot be
+represented on the host or cannot fit even a 1x1 tile plus its required halo
+under the adapter and memory limits. Oversized images and previews use tile-local
+sources and intermediates when their expanded tiles fit. Error messages include
+the requested dimensions and the queried adapter limit where applicable.
 
 Graph document parsing, schema validation, parameter reconstruction, and source
 binding failures raise `GraphError`. Invalid arguments to graph construction

@@ -15,6 +15,9 @@ struct AnalysisParams {
     _padding_0: u32,
     _padding_1: u32,
     _padding_2: u32,
+    tile_origin: vec2<u32>,
+    _padding_3: u32,
+    _padding_4: u32,
 }
 
 @group(0) @binding(0) var source: texture_2d<f32>;
@@ -27,7 +30,8 @@ fn histogram_bin(value: f32, bins: u32) -> u32 {
 
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x >= params.width || id.y >= params.height) {
+    let tile_size = textureDimensions(source);
+    if (id.x >= tile_size.x || id.y >= tile_size.y) {
         return;
     }
 
@@ -53,8 +57,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let luminance_bin = histogram_bin(luminance, bins);
     atomicAdd(&counters[3u * bins + luminance_bin], 1u);
 
+    let global_x = id.x + params.tile_origin.x;
     let waveform_bin_x = min(
-        id.x * params.waveform_width / params.width,
+        global_x * params.waveform_width / params.width,
         params.waveform_width - 1u,
     );
     let waveform_bin_y = histogram_bin(luminance, params.waveform_levels);

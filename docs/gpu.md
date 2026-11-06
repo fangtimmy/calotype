@@ -95,11 +95,17 @@ If a requirement is missing, the engine either:
 
 It must not silently produce a different visual result.
 
-Image dimensions are checked against the queried texture limit before any source
-upload or intermediate allocation. Until tiled execution exists, an image beyond
-that limit raises the typed image-too-large error, even when a smaller preview is
-requested, because the current source presentation still requires one full-size
-GPU texture.
+Image dimensions are checked against host addressing limits before any source
+upload or intermediate allocation. The render planner then chooses full-frame or
+tiled execution from the definition and execution dimensions, every reachable
+node's halo, adapter texture and dispatch limits, decoded-source tile extents,
+and the configured memory budget. A full-frame plan is selected only when every
+required texture and dispatch fits and its complete working set fits the budget.
+Otherwise a tile size is reduced until all source tiles, expanded halo tiles,
+dispatch extents, and the estimated working set fit.
+Planning uses the largest possible interior tile, including halo on both sides,
+and a conservative source-window bound for every tile phase. It does not infer
+safety from the smaller boundary tile at the image origin.
 
 ## 5. Resource formats
 
@@ -227,16 +233,12 @@ buffers; WGSL evaluates their ordered coverage without a CPU mask texture.
 The normalized Gaussian weights live in a read-only storage buffer, and the
 shader clamps out-of-image samples to the nearest edge. Inversion of the blur
 input is fused into the final vertical pass, avoiding an extra mask texture.
-Each pass is divided into non-overlapping output tiles, while the shader's
-logical source region includes a halo of `ceil(3 * sigma_pixels)` pixels on
-every side. Tile source regions therefore overlap and contain every sample
-needed by the output. Sampling is clamped to the global image bounds, not to the
-unexpanded tile, so image-edge behavior matches full-frame rendering.
-
-This first tiled mask path still allocates full-frame mask textures; it
-establishes tile scheduling and halo correctness before tile-local storage is
-introduced. Future tile-local resources must preserve the same source regions
-and global coordinate mapping.
+The graph node declares a pixel halo of `ceil(3 * sigma_pixels)` on every side.
+The renderer evaluates the upstream mask over that expanded tile-local source
+region and clamps sampling to the global execution bounds, not to the local
+texture. Nested blur and mask-combination branches accumulate their halos, and
+each intermediate image or mask texture is allocated only at the tile extent it
+needs.
 
 Resource aliasing and buffer/texture reuse are allowed only when lifetimes are
 proven disjoint.
@@ -258,18 +260,25 @@ Tiling is a scheduling decision. Tiled and full-frame rendering must produce
 equivalent results within the documented tolerance, including filter halos and
 mask overlaps.
 
-The initial mask-blur implementation uses 1024-pixel output tiles. A tile's
-source rectangle is expanded by the filter radius and clamped to the image.
-Every output pixel is written exactly once. Full-frame rendering remains
-available to tests as the equivalence reference.
+The default tile size is 1024 pixels per axis, reduced for the adapter limits,
+dispatch limits, graph halo, decoded-source mapping, and memory budget. Tiles
+cover the execution rectangle without overlap at the output. Spatial nodes
+declare halo requirements, which the planner adds recursively through their
+inputs. Every output pixel is written exactly once and the encoded result is
+stitched in CPU memory.
 
-Nodes with neighborhood operations declare their halo requirements. The graph
-compiler uses that information to calculate tile overlap.
+Synthetic sources generate only the requested global-coordinate tile. Decoded
+sources upload only the source rectangle that contributes to a tile and apply
+the area-average downsample into that tile, so no full-resolution source texture
+is created for an oversized or memory-constrained image. Image, mask, source,
+and encoded-output GPU resources carry a tile-local origin plus the global
+canvas size; per-pixel shaders operate locally while geometric, downsample, and
+filter shaders map back to global coordinates.
 
-Capability gating is not tiling. B01 rejects a whole image that exceeds the
-adapter texture limit instead of silently reducing it or allocating a partial
-result. Tile-local source upload and stitching belong to the tiled-execution
-batch.
+Inspection uses the same planner. Scope histograms, waveform bins, vectorscope
+bins, clipping counters, patch summaries, and mask coverage summaries are
+reduced per tile and aggregated with global coordinates. Analysis never stitches
+a full-frame GPU image or returns full-frame pixels to Python.
 
 ## 8. CPU/GPU boundaries
 
@@ -317,11 +326,12 @@ encoded Output textures. The default budget is 1 GiB and is configurable through
 the Python engine constructor.
 
 Image and Mask keys combine the recursive B03 node hash with the typed resource
-kind, execution dimensions, mask tile schedule, cache schema, and shader
-manifest version. Decoded-source keys use the same source identity but omit
-execution dimensions, so changing only preview scale can reuse the
-full-resolution source texture. The source identity contains the file content
-hash, decoder name/version, detected format, and camera-profile identity.
+kind, execution dimensions, full-frame/tiled mode, tile dimensions, canvas,
+tile region, cache schema, and shader manifest version. Decoded-source keys use
+the same source identity and region contract but omit execution dimensions, so
+a full-frame source texture remains reusable across preview scales. The source
+identity contains the file content hash, decoder name/version, detected format,
+and camera-profile identity.
 The cache schema and shader manifest constants are part of the engine build; a
 WGSL interface or resource-layout change must bump them so old process-local
 entries cannot be reused under new behavior.
@@ -386,15 +396,17 @@ The engine distinguishes:
 - Validation error caused by an engine bug.
 - Unsupported output format or readback.
 
-The Python SDK maps missing required adapter features to `CapabilityError` and
-an image or dispatch extent beyond the current device limit to
-`ImageTooLargeError`, a subclass of `CapabilityError`. Messages include the
-requested extent, the adapter limit, and the fact that tiled execution is not yet
-available.
+The Python SDK maps missing required adapter features to `CapabilityError`.
+`ImageTooLargeError`, a subclass of `CapabilityError`, reports dimensions that
+cannot be represented on the host or for which even a 1x1 tile plus its halo
+cannot fit the adapter and configured memory budget. Oversized intermediate
+extents that can be tiled do not raise.
 
 Device loss invalidates GPU caches. CPU-side source data and serialized graphs
 remain valid. Recovery may recreate the device and replay the graph, but only
-when the public API explicitly supports it.
+when the public API explicitly supports it. A requested extent that cannot fit
+even a 1x1 tile plus its required halo under the configured budget raises the
+typed image-too-large error.
 
 ## 13. Platform support policy
 

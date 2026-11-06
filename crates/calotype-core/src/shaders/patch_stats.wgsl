@@ -15,6 +15,9 @@ struct AnalysisParams {
     _padding_0: u32,
     _padding_1: u32,
     _padding_2: u32,
+    tile_origin: vec2<u32>,
+    _padding_3: u32,
+    _padding_4: u32,
 }
 
 @group(0) @binding(0) var source: texture_2d<f32>;
@@ -50,7 +53,14 @@ fn main(
             if (coordinate.x >= params.rect_max.x || coordinate.y >= params.rect_max.y) {
                 continue;
             }
-            let color = textureLoad(source, vec2<i32>(coordinate), 0).rgb;
+            let local = coordinate - params.tile_origin;
+            if (
+                local.x >= textureDimensions(source).x
+                || local.y >= textureDimensions(source).y
+            ) {
+                continue;
+            }
+            let color = textureLoad(source, vec2<i32>(local), 0).rgb;
             let value = vec4<f32>(color, dot(color, params.luma.xyz));
             if (count == 0u) {
                 minimum = value;

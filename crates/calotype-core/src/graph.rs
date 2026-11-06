@@ -110,6 +110,17 @@ pub struct MaskBlurSettings {
     pub sigma: f32,
 }
 
+impl MaskBlurSettings {
+    pub(crate) fn radius(self, execution: (u32, u32)) -> u32 {
+        let sigma_pixels = self.sigma * execution.0.min(execution.1) as f32;
+        if sigma_pixels == 0.0 {
+            0
+        } else {
+            (3.0 * sigma_pixels).ceil().max(1.0) as u32
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MaskCombineOp {
     Add,
@@ -249,6 +260,18 @@ pub(crate) enum Node {
     },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ResolutionSemantics {
+    ScaleRelative,
+    OutputEncoding,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HaloSemantics {
+    None,
+    Pixels(u32),
+}
+
 impl Node {
     pub(crate) fn is_image(&self) -> bool {
         matches!(
@@ -265,6 +288,20 @@ impl Node {
                 | Self::Blend { .. }
                 | Self::SelectiveColor { .. }
         )
+    }
+
+    pub(crate) fn resolution_semantics(&self) -> ResolutionSemantics {
+        match self {
+            Self::Output { .. } => ResolutionSemantics::OutputEncoding,
+            _ => ResolutionSemantics::ScaleRelative,
+        }
+    }
+
+    pub(crate) fn halo_semantics(&self, execution: (u32, u32)) -> HaloSemantics {
+        match self {
+            Self::MaskBlur { settings, .. } => HaloSemantics::Pixels(settings.radius(execution)),
+            _ => HaloSemantics::None,
+        }
     }
 }
 

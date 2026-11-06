@@ -1,6 +1,8 @@
 struct BrushMaskParams {
     stroke_count: u32,
     min_dimension: f32,
+    origin: vec2<u32>,
+    canvas_size: vec2<u32>,
     _padding_0: u32,
     _padding_1: u32,
 }
@@ -38,7 +40,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
 
-    let point = (vec2<f32>(id.xy) + vec2<f32>(0.5)) / params.min_dimension;
+    let point = (vec2<f32>(id.xy + params.origin) + vec2<f32>(0.5)) / params.min_dimension;
     var mask = 0.0;
 
     for (var stroke_index = 0u; stroke_index < params.stroke_count; stroke_index += 1u) {
