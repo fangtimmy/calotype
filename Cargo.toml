@@ -22,3 +22,5 @@ wgpu = "30.0.1"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+# rustc < 1.98 strips macOS 27 dylibs into a dyld-incompatible string table.
+strip = "none"
