@@ -2,7 +2,7 @@
 
 Updated: 2026-11-06
 Branch: `rewrite/rust-core`
-Latest feature commit: `7a4fec5 perf: use single-channel masks and fuse mask consumers`
+Latest feature commit: `97c19a9 feat: add typed brush masks`
 
 ## Objective
 
@@ -22,9 +22,9 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 - Implemented: RAW ingestion, white balance, exposure, saturation,
   scene-linear black/white point, log-luminance contrast, log-luminance tone
   curve, OKLCh selective color, three-way color grading, typed luminance,
-  geometric and OKLCh color-range masks, typed mask inversion and combination,
-  masked blending, sRGB/Display P3 export, render analysis, a bounded diagnostic
-  RGB view, and a one-image decoded-source cache.
+  geometric, OKLCh color-range and freehand brush masks, typed mask inversion and
+  combination, masked blending, sRGB/Display P3 export, render analysis, a
+  bounded diagnostic RGB view, and a one-image decoded-source cache.
 - Black/white point maps Rec.2020 luminance through an explicit scene-linear
   interval. Values below the black point become zero, the white point maps to
   one, and highlights above it remain above one for later graph nodes. RGB is
@@ -55,6 +55,13 @@ Iterate toward a general, cross-platform professional RAW grading engine:
   across zero degrees, and near-neutral hue is smoothly suppressed to avoid
   unstable color selection. Hue, chroma, and tone ranges each have independent
   feathering.
+- Brush masks store ordered polyline strokes with upright-image normalized
+  coordinates and shorter-edge-relative radii. WGSL evaluates round-capped stroke
+  distance and applies `hardness` and `flow`; paint composites source-over and
+  erase composites destination-out in stroke order. Stroke metadata and points
+  use read-only GPU storage buffers with per-stroke bounds for early rejection.
+  A mask supports up to 256 strokes and 4096 total points, and an empty stroke
+  list is a zero mask.
 - `invert_mask` is a typed one-input mask node computing `1 - coverage`. It can
   feed mask combination or blending. Renderer lowering folds inversion into the
   consuming operation, cancels consecutive inversions, and avoids materializing
@@ -81,18 +88,18 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 
 ## Next Batch
 
-Add a typed brush mask as the next local-adjustment primitive:
+Add a typed mask blur/feather node and establish the first neighborhood-filter
+lowering:
 
-1. Define serializable stroke geometry in the Rust graph using normalized,
-   upright-image coordinates and explicit radius, hardness, flow, and erase
-   semantics.
-2. Rasterize stroke coverage in WGSL from graph parameters; Python remains a
-   thin API that supplies values and never evaluates or transports mask pixels.
-3. Compose brush coverage through the existing typed mask operations, inversion,
-   blending, and cache paths.
-4. Validate stroke boundaries, zero-flow identity, overlapping/erase behavior,
-   and combined masks with synthetic tests, then repeat the real-RAW and
-   warm-cache performance checks.
+1. Define a `R32Float` mask-to-mask blur node with sigma expressed relative to
+   the shorter image edge and an exact zero-radius identity.
+2. Lower it to a separable horizontal/vertical Gaussian with explicit edge
+   handling, keeping generated data on the Rust/wgpu path.
+3. Preserve existing typed mask composition, inversion, dimensions, caching, and
+   blend behavior, with impulse, constant-region, boundary, and composition
+   tests.
+4. Document the tile-halo requirement for future tiled rendering, then validate
+   on real RAW and paired 2K performance before accepting the feature.
 
 ## Verification
 
@@ -110,29 +117,28 @@ uv run pytest -q
 
 Latest batch verification:
 
-- All Rust, Clippy, Ruff, and pytest gates pass: 30 Rust tests, 15 Python tests.
+- All Rust, Clippy, Ruff, and pytest gates pass: 34 Rust tests, 16 Python tests.
 - Release wheel builds for abi3 Python >= 3.10 and declares `numpy>=2.0`.
 - Real RAW: Sony ILCE-7CM2 `DSC00971.ARW`, 3072x4608. The base used
   `5600 K / +4` white balance, `+0.7 EV` exposure, black/white point, contrast,
-  and saturation. An OKLCh sky mask (`hue 221`, `28 deg` range, `12 deg` feather,
-  chroma `0.02..0.18`, tone `-2..+2 EV`) was multiplied by a reversed linear
-  gradient for `-0.45 EV` on the sky. Its inverse was multiplied by a lower-frame
-  gradient and `-4..+1 EV` luminance range for `+0.35 EV` on the structures.
-- Full-resolution mean output luminance changed from `0.1870` to `0.1920`; low
-  and high clipping both remained at `0.02%`.
-- The optimized full-resolution Display P3 JPEG is pixel-identical to
-  `artifacts/color-range-masks/local-display-p3.jpg` at the same quality:
-  ImageMagick `AE 0`, `PAE 0`, `RMSE 0`.
-- Apple M4 Pro / Metal, warm decoded-source cache, 25 paired 2K-long-edge
-  samples: base median `51.98 ms`, sky-local median `68.46 ms`, and full
-  local-adjustment median `82.17 ms`. The measured full-chain overhead is
-  `30.19 ms`, down from the pre-fusion full-chain median of `105.86 ms`.
+  and saturation. A 16-stroke, 512-point brush mask used radius
+  `0.075..0.087`, hardness `0.35`, and flow `0.72` for `-0.3 EV` local
+  adjustment.
+- A single-point hard brush and equivalent circular radial mask produced exactly
+  the same full-resolution Display P3 output: ImageMagick `AE 0`, `PAE 0`,
+  `RMSE 0`.
+- Full-resolution mean output luminance changed from `0.1870` to `0.1720`; low
+  clipping remained at `0.02%`, and high clipping changed from `0.02%` to
+  `0.01%`.
+- Apple M4 Pro / Metal, warm decoded-source cache, 21 paired 2K-long-edge
+  samples: base median `50.40 ms`, brush-local median `72.10 ms`, and measured
+  overhead `21.70 ms`.
 - Exported Display P3 JPEGs contain an ICC profile identified as `Display P3`.
 - Comparison artifacts (gitignored):
-  `artifacts/color-range-masks/base-display-p3.jpg` and
-  `artifacts/color-range-masks/local-display-p3.jpg`;
-  `artifacts/mask-optimization/local-fused-display-p3.jpg` is the optimized
-  full-resolution output.
+  `artifacts/brush-mask/base-display-p3.jpg`,
+  `artifacts/brush-mask/local-brush-display-p3.jpg`,
+  `artifacts/brush-mask/radial-equivalent-brush-display-p3.jpg`, and
+  `artifacts/brush-mask/radial-equivalent-reference-display-p3.jpg`.
 
 Also render a real RAW sample and validate the exported ICC profile for every
 batch.
