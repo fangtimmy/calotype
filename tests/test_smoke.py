@@ -77,6 +77,15 @@ def test_invalid_graph_inputs_fail_at_the_boundary() -> None:
     with pytest.raises(ValueError, match="strictly increasing"):
         graph.log_tone_curve(source, points=[(1.0, 1.0), (1.0, 2.0)])
 
+    with pytest.raises(ValueError, match="hue_range"):
+        graph.selective_color(source, hue=120.0, hue_range=400.0)
+
+    with pytest.raises(ValueError, match="twice feather"):
+        graph.selective_color(source, hue=120.0, hue_range=180.0, feather=100.0)
+
+    with pytest.raises(ValueError, match="saturation_shift"):
+        graph.selective_color(source, hue=120.0, saturation_shift=-101.0)
+
 
 def test_primary_color_nodes_render(tmp_path: Path) -> None:
     with ct.Engine() as engine:
@@ -125,6 +134,35 @@ def test_log_tone_curve_preserves_identity_and_alters_tonality(tmp_path: Path) -
 
         assert identity_path.read_bytes() == neutral_path.read_bytes()
         assert curved_path.read_bytes() != neutral_path.read_bytes()
+
+
+def test_selective_color_preserves_identity_and_alters_selected_hue(tmp_path: Path) -> None:
+    with ct.Engine() as engine:
+        graph = ct.Graph()
+        source = graph.synthetic_pattern(width=240, height=160)
+        neutral = graph.output(source)
+        identity = graph.selective_color(source, hue=153.0)
+        identity = graph.output(identity)
+        adjusted = graph.selective_color(
+            source,
+            hue=153.0,
+            hue_range=50.0,
+            feather=12.0,
+            hue_shift=-14.0,
+            saturation_shift=35.0,
+            lightness_shift=-8.0,
+        )
+        adjusted = graph.output(adjusted)
+
+        neutral_path = tmp_path / "neutral.png"
+        identity_path = tmp_path / "identity.png"
+        adjusted_path = tmp_path / "adjusted.png"
+        engine.render(neutral, long_edge=120).save(neutral_path)
+        engine.render(identity, long_edge=120).save(identity_path)
+        engine.render(adjusted, long_edge=120).save(adjusted_path)
+
+        assert identity_path.read_bytes() == neutral_path.read_bytes()
+        assert adjusted_path.read_bytes() != neutral_path.read_bytes()
 
 
 def test_closed_engine_cannot_render() -> None:

@@ -8,6 +8,16 @@ use crate::{Error, Result};
 pub type NodeId = u32;
 pub const MAX_TONE_CURVE_POINTS: usize = 16;
 
+#[derive(Clone, Copy, Debug)]
+pub struct SelectiveColorSettings {
+    pub hue: f32,
+    pub hue_range: f32,
+    pub feather: f32,
+    pub hue_shift: f32,
+    pub saturation_shift: f32,
+    pub lightness_shift: f32,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ColorSpace {
     Srgb,
@@ -58,6 +68,10 @@ pub(crate) enum Node {
         input: NodeId,
         points: Vec<(f32, f32)>,
     },
+    SelectiveColor {
+        input: NodeId,
+        settings: SelectiveColorSettings,
+    },
     Output {
         input: NodeId,
         color_space: ColorSpace,
@@ -74,6 +88,7 @@ impl Node {
                 | Self::ColorMatrix { .. }
                 | Self::Contrast { .. }
                 | Self::LogToneCurve { .. }
+                | Self::SelectiveColor { .. }
         )
     }
 }
@@ -155,6 +170,17 @@ impl Graph {
         Ok(self.push(Node::LogToneCurve { input, points }))
     }
 
+    pub fn selective_color(
+        &mut self,
+        input: NodeId,
+        mut settings: SelectiveColorSettings,
+    ) -> Result<NodeId> {
+        self.require_image(input)?;
+        validate_selective_color(settings)?;
+        settings.hue = settings.hue.rem_euclid(360.0);
+        Ok(self.push(Node::SelectiveColor { input, settings }))
+    }
+
     pub fn output(&mut self, input: NodeId, color_space: ColorSpace) -> Result<NodeId> {
         self.require_image(input)?;
         Ok(self.push(Node::Output { input, color_space }))
@@ -180,7 +206,8 @@ impl Graph {
             Node::Exposure { input, .. }
             | Node::ColorMatrix { input, .. }
             | Node::Contrast { input, .. }
-            | Node::LogToneCurve { input, .. } => self.image_dimensions(*input),
+            | Node::LogToneCurve { input, .. }
+            | Node::SelectiveColor { input, .. } => self.image_dimensions(*input),
             Node::Output { .. } => Err(Error::graph(format!(
                 "output node {id} cannot be used as an image input"
             ))),
@@ -217,6 +244,47 @@ fn validate_tone_curve(points: &[(f32, f32)]) -> Result<()> {
     if points.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
         return Err(Error::graph(
             "tone curve input values must be strictly increasing",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_selective_color(settings: SelectiveColorSettings) -> Result<()> {
+    if !settings.hue.is_finite() {
+        return Err(Error::graph("selective-color hue must be finite"));
+    }
+    if !settings.hue_range.is_finite() || !(0.0..=360.0).contains(&settings.hue_range) {
+        return Err(Error::graph(
+            "selective-color hue_range must be between 0 and 360 degrees",
+        ));
+    }
+    if !settings.feather.is_finite() || !(0.0..=180.0).contains(&settings.feather) {
+        return Err(Error::graph(
+            "selective-color feather must be between 0 and 180 degrees",
+        ));
+    }
+    if settings.hue_range + 2.0 * settings.feather > 360.0 {
+        return Err(Error::graph(
+            "selective-color hue_range plus twice feather must not exceed 360 degrees",
+        ));
+    }
+    if !settings.hue_shift.is_finite() || !(-180.0..=180.0).contains(&settings.hue_shift) {
+        return Err(Error::graph(
+            "selective-color hue_shift must be between -180 and 180 degrees",
+        ));
+    }
+    if !settings.saturation_shift.is_finite()
+        || !(-100.0..=100.0).contains(&settings.saturation_shift)
+    {
+        return Err(Error::graph(
+            "selective-color saturation_shift must be between -100 and 100",
+        ));
+    }
+    if !settings.lightness_shift.is_finite()
+        || !(-100.0..=100.0).contains(&settings.lightness_shift)
+    {
+        return Err(Error::graph(
+            "selective-color lightness_shift must be between -100 and 100",
         ));
     }
     Ok(())

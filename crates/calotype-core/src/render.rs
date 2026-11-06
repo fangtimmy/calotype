@@ -7,7 +7,7 @@ use bytemuck::{Pod, Zeroable};
 use image::ImageEncoder;
 use wgpu::util::DeviceExt;
 
-use crate::color::rec2020_to;
+use crate::color::{lms_to_rec2020_matrix, oklab_to_lms_matrix, rec2020_to, rec2020_to_lms_matrix};
 use crate::graph::{ColorSpace, Graph, MAX_TONE_CURVE_POINTS, Node, NodeId};
 use crate::source::synthetic_pattern;
 use crate::{Error, Result};
@@ -133,6 +133,7 @@ struct GpuRenderer {
     color_matrix: Kernel,
     contrast: Kernel,
     log_tone_curve: Kernel,
+    selective_color: Kernel,
     output: Kernel,
     source_cache: Mutex<Option<(u64, GpuImage)>>,
 }
@@ -176,6 +177,7 @@ impl GpuRenderer {
         let color_matrix = Kernel::color_matrix(&device);
         let contrast = Kernel::contrast(&device);
         let log_tone_curve = Kernel::log_tone_curve(&device);
+        let selective_color = Kernel::selective_color(&device);
         let output = Kernel::output(&device);
 
         Ok(Self {
@@ -187,6 +189,7 @@ impl GpuRenderer {
             color_matrix,
             contrast,
             log_tone_curve,
+            selective_color,
             output,
             source_cache: Mutex::new(None),
         })
@@ -350,6 +353,10 @@ impl GpuRenderer {
             Node::LogToneCurve { input, points } => {
                 let source = self.evaluate_image(graph, *input)?;
                 self.apply_log_tone_curve(&source, points)
+            }
+            Node::SelectiveColor { input, settings } => {
+                let source = self.evaluate_image(graph, *input)?;
+                self.apply_selective_color(&source, *settings)
             }
             Node::Output { .. } => {
                 Err(Error::render("output node cannot be evaluated as an image"))
@@ -634,6 +641,65 @@ impl GpuRenderer {
         Ok(destination)
     }
 
+    fn apply_selective_color(
+        &self,
+        source: &GpuImage,
+        settings: crate::SelectiveColorSettings,
+    ) -> Result<GpuImage> {
+        let destination = self.create_float_texture(source.width, source.height, "selective color");
+        let params = SelectiveColorUniform {
+            to_lms: matrix_rows(rec2020_to_lms_matrix()),
+            oklab_to_lms: matrix_rows(oklab_to_lms_matrix()),
+            lms_to_rec2020: matrix_rows(lms_to_rec2020_matrix()),
+            hue_center_degrees: settings.hue,
+            hue_range_degrees: settings.hue_range,
+            feather_degrees: settings.feather,
+            hue_shift_degrees: settings.hue_shift,
+            saturation_shift: settings.saturation_shift,
+            lightness_shift: settings.lightness_shift,
+            _padding: [0.0; 2],
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("selective color parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let source_view = source
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("selective color bind group"),
+            layout: &self.selective_color.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: param_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(
+            &self.selective_color,
+            &bind_group,
+            source.width,
+            source.height,
+            "selective color",
+        );
+        Ok(destination)
+    }
+
     fn dispatch(
         &self,
         kernel: &Kernel,
@@ -793,6 +859,24 @@ impl Kernel {
         )
     }
 
+    fn selective_color(device: &wgpu::Device) -> Self {
+        let label = "selective color";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                storage_texture_entry(1, wgpu::TextureFormat::Rgba32Float),
+                uniform_entry(2),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            include_str!("shaders/selective_color.wgsl"),
+            bind_group_layout,
+        )
+    }
+
     fn new(
         device: &wgpu::Device,
         label: &str,
@@ -894,6 +978,21 @@ struct ToneCurveParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct SelectiveColorUniform {
+    to_lms: [[f32; 4]; 3],
+    oklab_to_lms: [[f32; 4]; 3],
+    lms_to_rec2020: [[f32; 4]; 3],
+    hue_center_degrees: f32,
+    hue_range_degrees: f32,
+    feather_degrees: f32,
+    hue_shift_degrees: f32,
+    saturation_shift: f32,
+    lightness_shift: f32,
+    _padding: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct OutputParams {
     target_width: u32,
     target_height: u32,
@@ -902,6 +1001,10 @@ struct OutputParams {
     matrix_0: [f32; 4],
     matrix_1: [f32; 4],
     matrix_2: [f32; 4],
+}
+
+fn matrix_rows(matrix: [[f32; 3]; 3]) -> [[f32; 4]; 3] {
+    matrix.map(|row| [row[0], row[1], row[2], 0.0])
 }
 
 fn encode_icc_profile(color_space: ColorSpace) -> Result<Vec<u8>> {
@@ -962,8 +1065,8 @@ fn extent(width: u32, height: u32) -> wgpu::Extent3d {
 
 #[cfg(test)]
 mod tests {
-    use super::{encode_icc_profile, target_dimensions};
-    use crate::ColorSpace;
+    use super::{Engine, Frame, encode_icc_profile, target_dimensions};
+    use crate::{ColorSpace, Graph, SelectiveColorSettings};
 
     #[test]
     fn preview_preserves_aspect_ratio() {
@@ -989,5 +1092,90 @@ mod tests {
             );
             moxcms::ColorProfile::new_from_slice(&bytes).unwrap();
         }
+    }
+
+    fn render_selective_color(
+        engine: &Engine,
+        hue: f32,
+        hue_range: f32,
+        feather: f32,
+        hue_shift: f32,
+        saturation_shift: f32,
+        lightness_shift: f32,
+    ) -> Frame {
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(600, 400).unwrap();
+        let selective = graph
+            .selective_color(
+                source,
+                SelectiveColorSettings {
+                    hue,
+                    hue_range,
+                    feather,
+                    hue_shift,
+                    saturation_shift,
+                    lightness_shift,
+                },
+            )
+            .unwrap();
+        let output = graph.output(selective, ColorSpace::Srgb).unwrap();
+        engine.render(&graph, output, None).unwrap()
+    }
+
+    fn pixel(frame: &Frame, x: u32, y: u32) -> [u8; 4] {
+        let offset = (y as usize * frame.width as usize + x as usize) * 4;
+        frame.pixels[offset..offset + 4].try_into().unwrap()
+    }
+
+    fn channel_spread(pixel: [u8; 4]) -> u8 {
+        let maximum = pixel[..3].iter().copied().max().unwrap();
+        let minimum = pixel[..3].iter().copied().min().unwrap();
+        maximum - minimum
+    }
+
+    fn channel_sum(pixel: [u8; 4]) -> u16 {
+        pixel[..3].iter().map(|value| u16::from(*value)).sum()
+    }
+
+    #[test]
+    fn selective_color_isolates_hues_and_preserves_neutrals() {
+        let engine = Engine::new().unwrap();
+        let mut neutral_graph = Graph::new();
+        let neutral_source = neutral_graph.synthetic_pattern(600, 400).unwrap();
+        let neutral_output = neutral_graph
+            .output(neutral_source, ColorSpace::Srgb)
+            .unwrap();
+        let neutral = engine.render(&neutral_graph, neutral_output, None).unwrap();
+        let desaturated_red = render_selective_color(&engine, 21.6, 30.0, 10.0, 0.0, -100.0, 0.0);
+        let lightened_red = render_selective_color(&engine, 21.6, 30.0, 10.0, 0.0, 0.0, 20.0);
+
+        assert_ne!(pixel(&desaturated_red, 40, 120), pixel(&neutral, 40, 120));
+        assert_eq!(pixel(&desaturated_red, 150, 120), pixel(&neutral, 150, 120));
+        assert_eq!(pixel(&desaturated_red, 250, 120), pixel(&neutral, 250, 120));
+        assert_eq!(pixel(&desaturated_red, 300, 40), pixel(&neutral, 300, 40));
+        assert!(
+            channel_spread(pixel(&desaturated_red, 40, 120))
+                < channel_spread(pixel(&neutral, 40, 120))
+        );
+        assert!(
+            channel_sum(pixel(&lightened_red, 40, 120)) > channel_sum(pixel(&neutral, 40, 120))
+        );
+        assert_eq!(pixel(&lightened_red, 150, 120), pixel(&neutral, 150, 120));
+    }
+
+    #[test]
+    fn selective_color_hue_selection_wraps_across_zero() {
+        let engine = Engine::new().unwrap();
+        let mut neutral_graph = Graph::new();
+        let neutral_source = neutral_graph.synthetic_pattern(600, 400).unwrap();
+        let neutral_output = neutral_graph
+            .output(neutral_source, ColorSpace::Srgb)
+            .unwrap();
+        let neutral = engine.render(&neutral_graph, neutral_output, None).unwrap();
+        let shifted_red = render_selective_color(&engine, 350.0, 80.0, 10.0, 20.0, 0.0, 0.0);
+
+        assert_ne!(pixel(&shifted_red, 40, 120), pixel(&neutral, 40, 120));
+        assert_eq!(pixel(&shifted_red, 150, 120), pixel(&neutral, 150, 120));
+        assert_eq!(pixel(&shifted_red, 250, 120), pixel(&neutral, 250, 120));
     }
 }

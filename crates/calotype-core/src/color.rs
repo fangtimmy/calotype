@@ -6,6 +6,18 @@ pub(crate) const REC2020_TO_XYZ: [[f32; 3]; 3] = [
     [0.000_000, 0.028_073, 1.060_985],
 ];
 
+const OKLAB_M1: [[f32; 3]; 3] = [
+    [0.818_933_04, 0.361_866_75, -0.128_859_71],
+    [0.032_984_546, 0.929_311_9, 0.036_145_64],
+    [0.048_200_3, 0.264_366_27, 0.633_851_7],
+];
+
+const OKLAB_M2: [[f32; 3]; 3] = [
+    [0.210_454_26, 0.793_617_8, -0.004_072_047],
+    [1.977_998_5, -2.428_592_2, 0.450_593_7],
+    [0.025_904_037, 0.782_771_77, -0.808_675_77],
+];
+
 const SRGB_TO_XYZ: [[f32; 3]; 3] = [
     [0.412_456, 0.357_576, 0.180_438],
     [0.212_673, 0.715_152, 0.072_175],
@@ -67,6 +79,18 @@ pub(crate) fn saturation_matrix(amount: f32) -> [[f32; 3]; 3] {
         }
     }
     matrix
+}
+
+pub(crate) fn rec2020_to_lms_matrix() -> [[f32; 3]; 3] {
+    multiply(OKLAB_M1, REC2020_TO_XYZ)
+}
+
+pub(crate) fn oklab_to_lms_matrix() -> [[f32; 3]; 3] {
+    inverse(OKLAB_M2)
+}
+
+pub(crate) fn lms_to_rec2020_matrix() -> [[f32; 3]; 3] {
+    inverse(rec2020_to_lms_matrix())
 }
 
 fn temperature_tint_xy(temperature: f32, tint: f32) -> [f32; 2] {
@@ -230,5 +254,40 @@ mod tests {
                 assert_eq!(*value, expected);
             }
         }
+    }
+
+    #[test]
+    fn oklab_path_round_trips_rec2020_colors() {
+        let to_lms = rec2020_to_lms_matrix();
+        let oklab_to_lms = oklab_to_lms_matrix();
+        let to_rec2020 = lms_to_rec2020_matrix();
+
+        for color in [
+            [1.0, 1.0, 1.0],
+            [0.18, 0.18, 0.18],
+            [1.0, 0.05, 0.05],
+            [0.05, 1.0, 0.05],
+            [0.05, 0.05, 1.0],
+            [0.2, 0.8, 1.4],
+        ] {
+            let lms = multiply_row(&to_lms, color);
+            let lms_root = lms.map(|value| value.cbrt());
+            let oklab = multiply_row(&OKLAB_M2, lms_root);
+            let reconstructed_lms_root = multiply_row(&oklab_to_lms, oklab);
+            let reconstructed_lms = reconstructed_lms_root.map(|value| value.powi(3));
+            let reconstructed = multiply_row(&to_rec2020, reconstructed_lms);
+
+            for (actual, expected) in reconstructed.into_iter().zip(color) {
+                assert!((actual - expected).abs() < 1.0e-5, "{actual} != {expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn oklab_neutral_axis_has_near_zero_chroma() {
+        let lms = multiply_row(&rec2020_to_lms_matrix(), [0.18; 3]);
+        let oklab = multiply_row(&OKLAB_M2, lms.map(|value| value.cbrt()));
+        let chroma = oklab[1].hypot(oklab[2]);
+        assert!(chroma < 1.0e-4);
     }
 }

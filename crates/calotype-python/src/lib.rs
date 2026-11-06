@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use calotype_core::{
     ColorSpace, Engine as CoreEngine, Frame, Graph as CoreGraph, NodeId, Photo as CorePhoto,
+    SelectiveColorSettings,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -183,6 +184,47 @@ impl Graph {
             .lock()
             .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
             .log_tone_curve(image.id, points)
+            .map_err(to_value_error)?;
+        Ok(self.node(id))
+    }
+
+    #[pyo3(signature = (
+        image,
+        *,
+        hue,
+        hue_range=60.0,
+        feather=10.0,
+        hue_shift=0.0,
+        saturation_shift=0.0,
+        lightness_shift=0.0
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn selective_color(
+        &self,
+        image: &Node,
+        hue: f32,
+        hue_range: f32,
+        feather: f32,
+        hue_shift: f32,
+        saturation_shift: f32,
+        lightness_shift: f32,
+    ) -> PyResult<Node> {
+        self.ensure_same_graph(image)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .selective_color(
+                image.id,
+                SelectiveColorSettings {
+                    hue,
+                    hue_range,
+                    feather,
+                    hue_shift,
+                    saturation_shift,
+                    lightness_shift,
+                },
+            )
             .map_err(to_value_error)?;
         Ok(self.node(id))
     }

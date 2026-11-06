@@ -86,6 +86,18 @@ highlights. Input and output values are stops, so the identity curve is
 `[(-x, -x), (x, x)]`. The node holds the endpoint output outside the configured
 input range and preserves hue by scaling RGB with the resulting luminance ratio.
 
+The `selective_color` node converts each pixel to OKLab internally and selects an
+OKLCh hue band. `hue` is the band center in degrees. `hue_range` is the full width
+of the fully selected band, while `feather` extends the transition on each side
+with a smoothstep falloff; `hue_range + 2 * feather` may not exceed 360 degrees.
+Selection also fades to zero for near-neutral colors using OKLCh chroma, so gray
+and white pixels have stable hue behavior. `hue_shift` rotates selected hues in
+degrees. `saturation_shift` is a percentage multiplier delta where `-100`
+neutralizes chroma and `100` doubles it. `lightness_shift` adds a percentage of
+OKLab lightness. All three adjustments scale continuously with the hue-selection
+weight. Pixels outside the selection pass through unchanged, and all shifts at
+zero are an exact identity.
+
 ### 3.2 Encoded images
 
 JPEG, PNG, TIFF, HEIF, and other encoded inputs are converted to working color

@@ -37,6 +37,17 @@ class Graph:
     def saturation(self, image: Node, *, amount: float = 1.0) -> Node: ...
     def contrast(self, image: Node, *, amount: float = 0.0) -> Node: ...
     def log_tone_curve(self, image: Node, *, points: Sequence[tuple[float, float]]) -> Node: ...
+    def selective_color(
+        self,
+        image: Node,
+        *,
+        hue: float,
+        hue_range: float = 60.0,
+        feather: float = 10.0,
+        hue_shift: float = 0.0,
+        saturation_shift: float = 0.0,
+        lightness_shift: float = 0.0,
+    ) -> Node: ...
     def output(self, image: Node, *, color_space: str = "srgb") -> Node: ...
 
 class Photo:
