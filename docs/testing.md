@@ -490,9 +490,10 @@ Run it in release mode:
 cargo test -p calotype-core --release common_grading_v1_benchmark -- --ignored --nocapture
 ```
 
-The performance gate profile is Apple M4 Pro/Metal. Unprofiled adapters still
-emit the complete report and `within_budget` result but do not fail the test.
-Set `CALOTYPE_ENFORCE_BENCHMARK_BUDGET=1` to enforce the same budgets on another
+The performance gate profile is `github-macos-26-metal` on GitHub's macOS 26
+Apple Paravirtual Metal runner. Unprofiled adapters still emit the complete
+report and `within_budget` result but do not fail the test. Set
+`CALOTYPE_ENFORCE_BENCHMARK_BUDGET=1` to enforce the same budgets on another
 same-class profiling host.
 
 ## 10. Fixture policy

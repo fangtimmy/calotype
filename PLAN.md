@@ -49,8 +49,8 @@ document may maintain a competing "next steps" list.
 | B06 | Large-image tiled execution | B01, B05 | Complete |
 | B07 | Encoded input and ICC handling | B02, B06 | Complete |
 | B08 | LUTs, color transforms, and compositing | B03, B04 | Complete |
-| B09 | Tone and color grading breadth | B08 | Next |
-| B10 | Spatial detail, masks, and geometry | B06, B09 | Pending |
+| B09 | Tone and color grading breadth | B08 | Complete |
+| B10 | Spatial detail, masks, and geometry | B06, B09 | Next |
 | B11 | Conformance and performance suite | B02, B07, B10 | Pending |
 | B12 | Release readiness | B11 | Pending |
 | O01 | Optional adapters and helper packages | B12 | Deferred |
@@ -60,7 +60,7 @@ Statuses are `Next`, `Pending`, `Complete`, or `Blocked`. Exactly one incomplete
 milestone may be `Next`; later milestones are promoted only after the current
 milestone is accepted.
 
-Active execution slice: `B09.6` (macOS/Metal milestone acceptance).
+Active execution slice: `B10.1` (Wave 1, with `B10.2`).
 
 ## Milestone A: general execution core
 
@@ -357,11 +357,10 @@ Implementation waves:
   wrap/feather behavior.
 - `B09.5` (Wave 3, complete): Implement `color.black_white_mix`. A zero-weight vector is
   invalid; output RGB channels are identical and alpha is preserved.
-- `B09.6` (Wave 3, active): Arbitrary-order and branch-reuse coverage, the
+- `B09.6` (Wave 3, complete): Arbitrary-order and branch-reuse coverage, the
   `grading-mask-chain-v3` fixture, performance scenarios, public docs/examples/
-  stubs, the portable gate, Linux/Vulkan acceptance, and real-RAW acceptance are
-  complete. The current host is Linux/Vulkan only, so the required macOS/Metal
-  acceptance remains before B09 can be marked complete.
+  stubs, the portable gate, macOS/Metal performance acceptance, Linux/Vulkan
+  acceptance, and real-RAW acceptance are complete.
 
 Exit criteria:
 

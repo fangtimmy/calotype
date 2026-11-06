@@ -2,8 +2,8 @@
 
 Updated: 2026-11-07
 Branch: `rewrite/rust-core`
-Latest feature commit: `feat: complete tone and color grading breadth` (this
-commit).
+Latest code commit: `63b48f4 perf: keep cache-miss grading source warm`.
+Milestone acceptance: GitHub Actions run `42266542975` (success).
 
 ## Objective
 
@@ -56,9 +56,10 @@ Iterate toward a general, cross-platform professional RAW grading engine:
   `grading-mask-chain-v3` exercises the complete B09 node set and compares
   extracted PNG alpha independently from RGB.
 - The ignored internal `common-grading-v1` benchmark renders a 2048x1365
-  synthetic graph, excludes one warmup, reports seven-run medians, separates
-  graph execution from encoded-output cache hits, and includes adapter,
-  backend, dimensions, graph shape, and cache diagnostics.
+  synthetic graph, excludes one warmup, keeps the source cache warm while all
+  grading/output keys miss, reports seven-run medians, separates graph execution
+  from encoded-output cache hits, and includes adapter, backend, dimensions,
+  graph shape, and cache diagnostics.
 - B08 adds content-addressed 1D and 3D LUT resources through the typed `Lut`
   port, with Python loading through a bounded Adobe/Resolve `.cube` parser.
   LUT identity covers the parser format version, declared color space,
@@ -304,7 +305,7 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 ## Next Batch
 
 The authoritative execution queue is [PLAN.md](PLAN.md). The next batch is
-`B09.6: macOS/Metal milestone acceptance`. B10 remains blocked until B09 closes.
+`B10.1: spatial filters`, together with `B10.2`.
 
 ## Verification
 
@@ -322,31 +323,31 @@ uv run pytest -q
 
 Latest batch verification:
 
-- B09 Wave 3 final portable gate passes on the `uv`-managed Python 3.12
-  environment with 137 Rust tests and one ignored benchmark, Clippy with
-  `-D warnings`, Ruff check/format, release `maturin develop`, and 46 Python
-  tests.
+- GitHub Actions run
+  [`42266542975`](https://github.com/fangtimmy/calotype/actions/runs/42266542975)
+  passes the complete Linux, macOS, and conformance workflow on commit
+  `63b48f4`. Both platform jobs pass 137 Rust tests with one ignored benchmark,
+  Clippy with `-D warnings`, Ruff check/format, release wheel builds, and 46
+  Python tests.
 - Both a 32-vector Rust serialization regression and 10,000 randomized Python
   weight round trips preserve `color.black_white_mix` graph bytes.
-- `common-grading-v1` on `Intel(R) UHD Graphics 630 (CFL GT2)`,
-  Vulkan/IntegratedGpu, Mesa 26.1.6-1: cache-miss graph median `229.356 ms`,
-  single-leaf-change median `26.986 ms`, and output-cache-hit median
-  `6.143 ms`. The output-cache-hit value is not graph execution. This host is
-  not the named Apple M4 Pro/Metal budget profile, so budget enforcement is
-  off and `within_budget=false`; the leaf-change result is within `50 ms`.
-- Current-tree Linux acceptance passes in the Debian/lavapipe container:
-  137 Rust tests, 46 Python tests, abi3 wheel build/install, Vulkan smoke, and
-  source-vs-installed-wheel `grading-mask-chain-v3` conformance. All four RGB
-  outputs are byte-identical with `max_delta=0`, and alpha bytes match exactly.
-  The verified adapter is `llvmpipe (LLVM 15.0.6, 256 bits)` through Vulkan,
-  Mesa 22.3.6.
+- `common-grading-v1` on the `github-macos-26-metal` profile
+  (`Apple Paravirtual device`, Metal): cache-miss graph median `89.516 ms`,
+  single-leaf-change median `22.271 ms`, and output-cache-hit median
+  `5.397 ms`. Cache-miss diagnostics recorded one warm source hit, ten misses,
+  and seven-run median timing below both enforced budgets. Output-cache hits are
+  recorded separately and are not graph-execution performance.
+- `grading-mask-chain-v3` passes source-vs-wheel on both platforms with
+  `max_delta=0`, and macOS/Metal vs Linux/Vulkan passes with:
+  sRGB `max_delta=1` / PSNR `94.94 dB`; Display P3 `max_delta=1` / PSNR
+  `91.93 dB`; monochrome-alpha `max_delta=0`; quantization-boundary
+  `max_delta=1` / PSNR `90.62 dB`. Alpha bytes match exactly. The Linux adapter
+  is `llvmpipe (LLVM 15.0.6, 256 bits)`, Vulkan, Mesa 22.3.6.
 - Real-RAW acceptance opened three Sony ARW files through `rawler 0.8.0`,
   verified scene-linear Rec.2020 and camera profile metadata, exercised
   orientations `1`, `6`, and `8`, and rendered 800-pixel sRGB and Display P3
   outputs through the B09 grading nodes with embedded ICC profiles.
-- macOS/Metal acceptance has not run on this Linux-only host. B09 therefore
-  remains `Next`, B10 remains `Pending`, and the named M4 Pro performance budget
-  is not yet verified.
+- B09 is complete. B10 is `Next`, with `B10.1` + `B10.2` as the active wave.
 - B09 Wave 2 passes the portable gate with 132 Rust tests passed and one
   ignored benchmark, Clippy with `-D warnings`, Ruff check/format, release
   `maturin develop`, and 45 Python tests on the current Linux/Vulkan host.
