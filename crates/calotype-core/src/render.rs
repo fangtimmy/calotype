@@ -226,6 +226,7 @@ struct GpuRenderer {
     contrast: Kernel,
     log_tone_curve: Kernel,
     black_white_point: Kernel,
+    three_way_grade: Kernel,
     selective_color: Kernel,
     output: Kernel,
     source_cache: Mutex<Option<(u64, GpuImage)>>,
@@ -271,6 +272,7 @@ impl GpuRenderer {
         let contrast = Kernel::contrast(&device);
         let log_tone_curve = Kernel::log_tone_curve(&device);
         let black_white_point = Kernel::black_white_point(&device);
+        let three_way_grade = Kernel::three_way_grade(&device);
         let selective_color = Kernel::selective_color(&device);
         let output = Kernel::output(&device);
 
@@ -284,6 +286,7 @@ impl GpuRenderer {
             contrast,
             log_tone_curve,
             black_white_point,
+            three_way_grade,
             selective_color,
             output,
             source_cache: Mutex::new(None),
@@ -452,6 +455,10 @@ impl GpuRenderer {
             Node::BlackWhitePoint { input, settings } => {
                 let source = self.evaluate_image(graph, *input)?;
                 self.apply_black_white_point(&source, *settings)
+            }
+            Node::ThreeWayGrade { input, settings } => {
+                let source = self.evaluate_image(graph, *input)?;
+                self.apply_three_way_grade(&source, *settings)
             }
             Node::SelectiveColor { input, settings } => {
                 let source = self.evaluate_image(graph, *input)?;
@@ -793,6 +800,65 @@ impl GpuRenderer {
         Ok(destination)
     }
 
+    fn apply_three_way_grade(
+        &self,
+        source: &GpuImage,
+        settings: crate::ThreeWayGradeSettings,
+    ) -> Result<GpuImage> {
+        let destination = self.create_float_texture(source.width, source.height, "three-way grade");
+        let params = ThreeWayGradeParams {
+            to_lms: matrix_rows(rec2020_to_lms_matrix()),
+            oklab_to_lms: matrix_rows(oklab_to_lms_matrix()),
+            lms_to_rec2020: matrix_rows(lms_to_rec2020_matrix()),
+            shadows_hue: settings.shadows.hue,
+            shadows_strength: settings.shadows.strength,
+            midtones_hue: settings.midtones.hue,
+            midtones_strength: settings.midtones.strength,
+            highlights_hue: settings.highlights.hue,
+            highlights_strength: settings.highlights.strength,
+            _padding: [0.0; 2],
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("three-way grade parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let source_view = source
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("three-way grade bind group"),
+            layout: &self.three_way_grade.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: param_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(
+            &self.three_way_grade,
+            &bind_group,
+            source.width,
+            source.height,
+            "three-way grade",
+        );
+        Ok(destination)
+    }
+
     fn apply_selective_color(
         &self,
         source: &GpuImage,
@@ -1029,6 +1095,24 @@ impl Kernel {
         )
     }
 
+    fn three_way_grade(device: &wgpu::Device) -> Self {
+        let label = "three-way grade";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                storage_texture_entry(1, wgpu::TextureFormat::Rgba32Float),
+                uniform_entry(2),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            include_str!("shaders/three_way_grade.wgsl"),
+            bind_group_layout,
+        )
+    }
+
     fn selective_color(device: &wgpu::Device) -> Self {
         let label = "selective color";
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1151,6 +1235,21 @@ struct ToneCurveParams {
 struct BlackWhitePointParams {
     black_point: f32,
     white_point: f32,
+    _padding: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ThreeWayGradeParams {
+    to_lms: [[f32; 4]; 3],
+    oklab_to_lms: [[f32; 4]; 3],
+    lms_to_rec2020: [[f32; 4]; 3],
+    shadows_hue: f32,
+    shadows_strength: f32,
+    midtones_hue: f32,
+    midtones_strength: f32,
+    highlights_hue: f32,
+    highlights_strength: f32,
     _padding: [f32; 2],
 }
 
@@ -1305,7 +1404,10 @@ fn extent(width: u32, height: u32) -> wgpu::Extent3d {
 #[cfg(test)]
 mod tests {
     use super::{Engine, Frame, encode_icc_profile, srgb_decode, target_dimensions};
-    use crate::{BlackWhitePointSettings, ColorSpace, Graph, SelectiveColorSettings};
+    use crate::{
+        BlackWhitePointSettings, ColorSpace, ColorWheelSettings, Graph, SelectiveColorSettings,
+        ThreeWayGradeSettings,
+    };
 
     #[test]
     fn preview_preserves_aspect_ratio() {
@@ -1425,6 +1527,14 @@ mod tests {
         engine.render(&graph, output, None).unwrap()
     }
 
+    fn render_three_way_grade(engine: &Engine, settings: ThreeWayGradeSettings) -> Frame {
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(600, 400).unwrap();
+        let graded = graph.three_way_grade(source, settings).unwrap();
+        let output = graph.output(graded, ColorSpace::Srgb).unwrap();
+        engine.render(&graph, output, None).unwrap()
+    }
+
     fn pixel(frame: &Frame, x: u32, y: u32) -> [u8; 4] {
         let offset = (y as usize * frame.width as usize + x as usize) * 4;
         frame.pixels[offset..offset + 4].try_into().unwrap()
@@ -1527,5 +1637,96 @@ mod tests {
             );
         }
         assert_eq!(pixel(&black_clipped, 20, 10), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn three_way_grade_isolates_tonal_ranges_and_preserves_identity() {
+        let engine = Engine::new().unwrap();
+        let mut neutral_graph = Graph::new();
+        let neutral_source = neutral_graph.synthetic_pattern(600, 400).unwrap();
+        let neutral_output = neutral_graph
+            .output(neutral_source, ColorSpace::Srgb)
+            .unwrap();
+        let neutral = engine.render(&neutral_graph, neutral_output, None).unwrap();
+        let identity = render_three_way_grade(
+            &engine,
+            ThreeWayGradeSettings {
+                shadows: ColorWheelSettings {
+                    hue: 100.0,
+                    strength: 0.0,
+                },
+                midtones: ColorWheelSettings {
+                    hue: 100.0,
+                    strength: 0.0,
+                },
+                highlights: ColorWheelSettings {
+                    hue: 100.0,
+                    strength: 0.0,
+                },
+            },
+        );
+        let shadow_grade = render_three_way_grade(
+            &engine,
+            ThreeWayGradeSettings {
+                shadows: ColorWheelSettings {
+                    hue: 270.0,
+                    strength: 0.8,
+                },
+                midtones: ColorWheelSettings {
+                    hue: 0.0,
+                    strength: 0.0,
+                },
+                highlights: ColorWheelSettings {
+                    hue: 0.0,
+                    strength: 0.0,
+                },
+            },
+        );
+        let highlight_grade = render_three_way_grade(
+            &engine,
+            ThreeWayGradeSettings {
+                shadows: ColorWheelSettings {
+                    hue: 0.0,
+                    strength: 0.0,
+                },
+                midtones: ColorWheelSettings {
+                    hue: 0.0,
+                    strength: 0.0,
+                },
+                highlights: ColorWheelSettings {
+                    hue: 30.0,
+                    strength: 0.8,
+                },
+            },
+        );
+        let midtone_grade = render_three_way_grade(
+            &engine,
+            ThreeWayGradeSettings {
+                shadows: ColorWheelSettings {
+                    hue: 0.0,
+                    strength: 0.0,
+                },
+                midtones: ColorWheelSettings {
+                    hue: 120.0,
+                    strength: 0.8,
+                },
+                highlights: ColorWheelSettings {
+                    hue: 0.0,
+                    strength: 0.0,
+                },
+            },
+        );
+
+        assert_eq!(identity.pixels, neutral.pixels);
+        assert_ne!(pixel(&shadow_grade, 60, 10), pixel(&neutral, 60, 10));
+        assert!(channel_spread(pixel(&shadow_grade, 60, 10)) > 0);
+        assert_eq!(pixel(&shadow_grade, 108, 10), pixel(&neutral, 108, 10));
+        assert_eq!(pixel(&shadow_grade, 480, 10), pixel(&neutral, 480, 10));
+        assert_eq!(pixel(&highlight_grade, 60, 10), pixel(&neutral, 60, 10));
+        assert_eq!(pixel(&highlight_grade, 108, 10), pixel(&neutral, 108, 10));
+        assert_ne!(pixel(&highlight_grade, 480, 10), pixel(&neutral, 480, 10));
+        assert_eq!(pixel(&midtone_grade, 8, 10), pixel(&neutral, 8, 10));
+        assert_ne!(pixel(&midtone_grade, 190, 10), pixel(&neutral, 190, 10));
+        assert_eq!(pixel(&midtone_grade, 590, 10), pixel(&neutral, 590, 10));
     }
 }

@@ -95,6 +95,16 @@ above one until a later node or the output transform, so this node does not
 foreclose highlight recovery. `black_point` must be in `0..1`; `white_point` must
 be greater than it and at most one.
 
+The `three_way_grade` node applies independent color wheels to shadows, midtones,
+and highlights. Tonal position is `log2(luminance / 0.18)`. Shadows and midtones
+overlap smoothly below middle gray, midtones and highlights overlap smoothly
+above it, and the three nonnegative weights sum to one. Each wheel has an OKLab
+hue angle and a `0..1` strength; the weighted combination adds a bounded chroma
+offset in OKLab, so neutral pixels can be tinted and colored pixels shift toward
+the selected wheel without changing OKLab lightness. Overlapping wheels blend
+their tint directions. All strengths at zero are an exact identity. The node
+does not apply output gamut mapping.
+
 The `selective_color` node converts each pixel to OKLab internally and selects an
 OKLCh hue band. `hue` is the band center in degrees. `hue_range` is the full width
 of the fully selected band, while `feather` extends the transition on each side

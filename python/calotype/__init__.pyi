@@ -43,6 +43,17 @@ class Graph:
     def black_white_point(
         self, image: Node, *, black_point: float = 0.0, white_point: float = 1.0
     ) -> Node: ...
+    def three_way_grade(
+        self,
+        image: Node,
+        *,
+        shadows_hue: float = 0.0,
+        shadows_strength: float = 0.0,
+        midtones_hue: float = 0.0,
+        midtones_strength: float = 0.0,
+        highlights_hue: float = 0.0,
+        highlights_strength: float = 0.0,
+    ) -> Node: ...
     def selective_color(
         self,
         image: Node,

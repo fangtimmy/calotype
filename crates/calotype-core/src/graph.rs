@@ -24,6 +24,19 @@ pub struct BlackWhitePointSettings {
     pub white_point: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct ColorWheelSettings {
+    pub hue: f32,
+    pub strength: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ThreeWayGradeSettings {
+    pub shadows: ColorWheelSettings,
+    pub midtones: ColorWheelSettings,
+    pub highlights: ColorWheelSettings,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ColorSpace {
     Srgb,
@@ -78,6 +91,10 @@ pub(crate) enum Node {
         input: NodeId,
         settings: BlackWhitePointSettings,
     },
+    ThreeWayGrade {
+        input: NodeId,
+        settings: ThreeWayGradeSettings,
+    },
     SelectiveColor {
         input: NodeId,
         settings: SelectiveColorSettings,
@@ -99,6 +116,7 @@ impl Node {
                 | Self::Contrast { .. }
                 | Self::LogToneCurve { .. }
                 | Self::BlackWhitePoint { .. }
+                | Self::ThreeWayGrade { .. }
                 | Self::SelectiveColor { .. }
         )
     }
@@ -191,6 +209,23 @@ impl Graph {
         Ok(self.push(Node::BlackWhitePoint { input, settings }))
     }
 
+    pub fn three_way_grade(
+        &mut self,
+        input: NodeId,
+        mut settings: ThreeWayGradeSettings,
+    ) -> Result<NodeId> {
+        self.require_image(input)?;
+        for wheel in [
+            &mut settings.shadows,
+            &mut settings.midtones,
+            &mut settings.highlights,
+        ] {
+            validate_color_wheel(*wheel)?;
+            wheel.hue = wheel.hue.rem_euclid(360.0);
+        }
+        Ok(self.push(Node::ThreeWayGrade { input, settings }))
+    }
+
     pub fn selective_color(
         &mut self,
         input: NodeId,
@@ -229,6 +264,7 @@ impl Graph {
             | Node::Contrast { input, .. }
             | Node::LogToneCurve { input, .. }
             | Node::BlackWhitePoint { input, .. }
+            | Node::ThreeWayGrade { input, .. }
             | Node::SelectiveColor { input, .. } => self.image_dimensions(*input),
             Node::Output { .. } => Err(Error::graph(format!(
                 "output node {id} cannot be used as an image input"
@@ -249,6 +285,18 @@ impl Graph {
         self.nodes.push(node);
         id
     }
+}
+
+fn validate_color_wheel(wheel: ColorWheelSettings) -> Result<()> {
+    if !wheel.hue.is_finite() {
+        return Err(Error::graph("three-way grade hue must be finite"));
+    }
+    if !wheel.strength.is_finite() || !(0.0..=1.0).contains(&wheel.strength) {
+        return Err(Error::graph(
+            "three-way grade strength must be between 0 and 1",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_black_white_point(settings: BlackWhitePointSettings) -> Result<()> {

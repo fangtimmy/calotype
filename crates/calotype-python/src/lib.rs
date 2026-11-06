@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use calotype_core::{
-    BlackWhitePointSettings, ColorSpace, Engine as CoreEngine, Frame, FrameStats,
-    Graph as CoreGraph, NodeId, Photo as CorePhoto, SelectiveColorSettings,
+    BlackWhitePointSettings, ColorSpace, ColorWheelSettings, Engine as CoreEngine, Frame,
+    FrameStats, Graph as CoreGraph, NodeId, Photo as CorePhoto, SelectiveColorSettings,
+    ThreeWayGradeSettings,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -208,6 +209,53 @@ impl Graph {
                 BlackWhitePointSettings {
                     black_point,
                     white_point,
+                },
+            )
+            .map_err(to_value_error)?;
+        Ok(self.node(id))
+    }
+
+    #[pyo3(signature = (
+        image,
+        *,
+        shadows_hue=0.0,
+        shadows_strength=0.0,
+        midtones_hue=0.0,
+        midtones_strength=0.0,
+        highlights_hue=0.0,
+        highlights_strength=0.0
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn three_way_grade(
+        &self,
+        image: &Node,
+        shadows_hue: f32,
+        shadows_strength: f32,
+        midtones_hue: f32,
+        midtones_strength: f32,
+        highlights_hue: f32,
+        highlights_strength: f32,
+    ) -> PyResult<Node> {
+        self.ensure_same_graph(image)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .three_way_grade(
+                image.id,
+                ThreeWayGradeSettings {
+                    shadows: ColorWheelSettings {
+                        hue: shadows_hue,
+                        strength: shadows_strength,
+                    },
+                    midtones: ColorWheelSettings {
+                        hue: midtones_hue,
+                        strength: midtones_strength,
+                    },
+                    highlights: ColorWheelSettings {
+                        hue: highlights_hue,
+                        strength: highlights_strength,
+                    },
                 },
             )
             .map_err(to_value_error)?;

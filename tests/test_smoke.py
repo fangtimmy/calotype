@@ -106,6 +106,9 @@ def test_invalid_graph_inputs_fail_at_the_boundary() -> None:
     with pytest.raises(ValueError, match="white point"):
         graph.black_white_point(source, black_point=0.5, white_point=0.5)
 
+    with pytest.raises(ValueError, match="strength"):
+        graph.three_way_grade(source, shadows_strength=1.1)
+
     with pytest.raises(ValueError, match="hue_range"):
         graph.selective_color(source, hue=120.0, hue_range=400.0)
 
@@ -184,6 +187,68 @@ def test_black_white_point_identity_and_endpoint_mapping() -> None:
         assert black_clipped.stats.low_clipping_percent > neutral_stats.low_clipping_percent
         assert white_stretched.stats.mean_luminance > neutral_stats.mean_luminance
         assert white_stretched.stats.high_clipping_percent > neutral_stats.high_clipping_percent
+
+
+def test_three_way_grade_identity_and_tonal_isolation() -> None:
+    with ct.Engine() as engine:
+        graph = ct.Graph()
+        source = graph.synthetic_pattern(width=320, height=200)
+        neutral = engine.render(graph.output(source))
+        identity = engine.render(
+            graph.output(
+                graph.three_way_grade(
+                    source,
+                    shadows_hue=100.0,
+                    midtones_hue=200.0,
+                    highlights_hue=300.0,
+                )
+            )
+        )
+        shadow_grade = engine.render(
+            graph.output(
+                graph.three_way_grade(
+                    source,
+                    shadows_hue=270.0,
+                    shadows_strength=0.8,
+                )
+            )
+        )
+        highlight_grade = engine.render(
+            graph.output(
+                graph.three_way_grade(
+                    source,
+                    highlights_hue=30.0,
+                    highlights_strength=0.8,
+                )
+            )
+        )
+        midtone_grade = engine.render(
+            graph.output(
+                graph.three_way_grade(
+                    source,
+                    midtones_hue=120.0,
+                    midtones_strength=0.8,
+                )
+            )
+        )
+
+        neutral_rgb = neutral.to_numpy()
+        assert np.array_equal(identity.to_numpy(), neutral_rgb)
+
+        shadow_rgb = shadow_grade.to_numpy()
+        assert not np.array_equal(shadow_rgb[10, 32], neutral_rgb[10, 32])
+        assert np.array_equal(shadow_rgb[10, 58], neutral_rgb[10, 58])
+        assert np.array_equal(shadow_rgb[10, 256], neutral_rgb[10, 256])
+
+        highlight_rgb = highlight_grade.to_numpy()
+        assert np.array_equal(highlight_rgb[10, 32], neutral_rgb[10, 32])
+        assert np.array_equal(highlight_rgb[10, 50], neutral_rgb[10, 50])
+        assert not np.array_equal(highlight_rgb[10, 256], neutral_rgb[10, 256])
+
+        midtone_rgb = midtone_grade.to_numpy()
+        assert np.array_equal(midtone_rgb[10, 4], neutral_rgb[10, 4])
+        assert not np.array_equal(midtone_rgb[10, 100], neutral_rgb[10, 100])
+        assert np.array_equal(midtone_rgb[10, 315], neutral_rgb[10, 315])
 
 
 def test_selective_color_preserves_identity_and_alters_selected_hue(tmp_path: Path) -> None:
