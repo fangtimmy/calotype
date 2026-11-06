@@ -118,6 +118,11 @@ The plan may reuse:
 - LUT textures.
 - Final preview transforms.
 
+Typed mask resources are single-channel `R32Float` textures. Mask inversion is
+folded into its consumer rather than materialized as a separate texture, and an
+exposure blended over its own input can lower to one masked-exposure pass.
+These lowerings preserve the graph's clamp, inversion, alpha, and mix semantics.
+
 Resource aliasing and buffer/texture reuse are allowed only when lifetimes are
 proven disjoint.
 

@@ -233,9 +233,9 @@ struct GpuRenderer {
     linear_gradient_mask: Kernel,
     radial_mask: Kernel,
     color_range_mask: Kernel,
-    mask_invert: Kernel,
     mask_combine: Kernel,
     blend: Kernel,
+    masked_exposure: Kernel,
     output: Kernel,
     source_cache: Mutex<Option<(u64, GpuImage)>>,
 }
@@ -286,9 +286,9 @@ impl GpuRenderer {
         let linear_gradient_mask = Kernel::linear_gradient_mask(&device);
         let radial_mask = Kernel::radial_mask(&device);
         let color_range_mask = Kernel::color_range_mask(&device);
-        let mask_invert = Kernel::mask_invert(&device);
         let mask_combine = Kernel::mask_combine(&device);
         let blend = Kernel::blend(&device);
+        let masked_exposure = Kernel::masked_exposure(&device);
         let output = Kernel::output(&device);
 
         Ok(Self {
@@ -307,9 +307,9 @@ impl GpuRenderer {
             linear_gradient_mask,
             radial_mask,
             color_range_mask,
-            mask_invert,
             mask_combine,
             blend,
+            masked_exposure,
             output,
             source_cache: Mutex::new(None),
         })
@@ -453,7 +453,7 @@ impl GpuRenderer {
     }
 
     fn evaluate_image(&self, context: &mut RenderContext<'_>, node: NodeId) -> Result<GpuImage> {
-        if let Some(cached) = context.cache.get(&node) {
+        if let Some(cached) = context.image_cache.get(&node) {
             return Ok(cached.clone());
         }
 
@@ -493,10 +493,18 @@ impl GpuRenderer {
                 adjusted,
                 mask,
             } => {
-                let base_image = self.evaluate_image(context, *base)?;
-                let adjusted_image = self.evaluate_image(context, *adjusted)?;
-                let mask_image = self.evaluate_mask(context, *mask)?;
-                self.apply_blend(&base_image, &adjusted_image, &mask_image)
+                if let Node::Exposure { input, ev } = graph.node(*adjusted)?
+                    && *input == *base
+                {
+                    let base_image = self.evaluate_image(context, *base)?;
+                    let (mask_image, invert_mask) = self.evaluate_mask_operand(context, *mask)?;
+                    self.apply_masked_exposure(&base_image, &mask_image, *ev, invert_mask)
+                } else {
+                    let base_image = self.evaluate_image(context, *base)?;
+                    let adjusted_image = self.evaluate_image(context, *adjusted)?;
+                    let (mask_image, invert_mask) = self.evaluate_mask_operand(context, *mask)?;
+                    self.apply_blend(&base_image, &adjusted_image, &mask_image, invert_mask)
+                }
             }
             Node::SelectiveColor { input, settings } => {
                 let source = self.evaluate_image(context, *input)?;
@@ -516,14 +524,14 @@ impl GpuRenderer {
         }?;
 
         if context.shared.contains(&node) {
-            context.cache.insert(node, image.clone());
+            context.image_cache.insert(node, image.clone());
         }
         Ok(image)
     }
 
-    fn evaluate_mask(&self, context: &mut RenderContext<'_>, mask: MaskId) -> Result<GpuImage> {
+    fn evaluate_mask(&self, context: &mut RenderContext<'_>, mask: MaskId) -> Result<GpuMask> {
         let node = mask.node_id();
-        if let Some(cached) = context.cache.get(&node) {
+        if let Some(cached) = context.mask_cache.get(&node) {
             return Ok(cached.clone());
         }
         let image = match context.graph.node(node)? {
@@ -543,25 +551,40 @@ impl GpuRenderer {
                 let source = self.evaluate_image(context, *input)?;
                 self.apply_color_range_mask(&source, *settings)
             }
-            Node::MaskInvert { input } => {
-                let input = self.evaluate_mask(context, *input)?;
-                self.apply_mask_invert(&input)
+            Node::MaskInvert { .. } => {
+                return Err(Error::render(
+                    "mask inversion must be consumed by a blend or mask combination",
+                ));
             }
             Node::MaskCombine {
                 left,
                 right,
                 operation,
             } => {
-                let left = self.evaluate_mask(context, *left)?;
-                let right = self.evaluate_mask(context, *right)?;
-                self.apply_mask_combine(&left, &right, *operation)
+                let (left, invert_left) = self.evaluate_mask_operand(context, *left)?;
+                let (right, invert_right) = self.evaluate_mask_operand(context, *right)?;
+                self.apply_mask_combine(&left, &right, *operation, invert_left, invert_right)
             }
             _ => return Err(Error::render("node is not a mask node")),
         };
         if context.shared.contains(&node) {
-            context.cache.insert(node, image.clone());
+            context.mask_cache.insert(node, image.clone());
         }
         Ok(image)
+    }
+
+    fn evaluate_mask_operand(
+        &self,
+        context: &mut RenderContext<'_>,
+        mask: MaskId,
+    ) -> Result<(GpuMask, bool)> {
+        let mut mask = mask;
+        let mut inverted = false;
+        while let Node::MaskInvert { input } = context.graph.node(mask.node_id())? {
+            mask = *input;
+            inverted = !inverted;
+        }
+        Ok((self.evaluate_mask(context, mask)?, inverted))
     }
 
     fn upload_source(&self, width: u32, height: u32, pixels: &[u16]) -> Result<GpuImage> {
@@ -957,9 +980,9 @@ impl GpuRenderer {
         &self,
         source: &GpuImage,
         settings: crate::LuminanceRangeMaskSettings,
-    ) -> Result<GpuImage> {
+    ) -> Result<GpuMask> {
         let destination =
-            self.create_float_texture(source.width, source.height, "luminance range mask");
+            self.create_mask_texture(source.width, source.height, "luminance range mask");
         let params = LuminanceRangeMaskParams {
             low_ev: settings.low_ev,
             high_ev: settings.high_ev,
@@ -1012,8 +1035,8 @@ impl GpuRenderer {
         width: u32,
         height: u32,
         settings: crate::LinearGradientMaskSettings,
-    ) -> GpuImage {
-        let destination = self.create_float_texture(width, height, "linear gradient mask");
+    ) -> GpuMask {
+        let destination = self.create_mask_texture(width, height, "linear gradient mask");
         let params = LinearGradientMaskParams {
             start: [settings.start_x, settings.start_y],
             end: [settings.end_x, settings.end_y],
@@ -1057,8 +1080,8 @@ impl GpuRenderer {
         width: u32,
         height: u32,
         settings: crate::RadialMaskSettings,
-    ) -> GpuImage {
-        let destination = self.create_float_texture(width, height, "radial mask");
+    ) -> GpuMask {
+        let destination = self.create_mask_texture(width, height, "radial mask");
         let params = RadialMaskParams {
             center: [settings.center_x, settings.center_y],
             radii: [settings.radius_x, settings.radius_y],
@@ -1097,9 +1120,8 @@ impl GpuRenderer {
         &self,
         source: &GpuImage,
         settings: crate::ColorRangeMaskSettings,
-    ) -> GpuImage {
-        let destination =
-            self.create_float_texture(source.width, source.height, "color range mask");
+    ) -> GpuMask {
+        let destination = self.create_mask_texture(source.width, source.height, "color range mask");
         let params = ColorRangeMaskParams {
             to_lms: matrix_rows(rec2020_to_lms_matrix()),
             hue_center_degrees: settings.hue,
@@ -1154,48 +1176,20 @@ impl GpuRenderer {
         destination
     }
 
-    fn apply_mask_invert(&self, source: &GpuImage) -> GpuImage {
-        let destination = self.create_float_texture(source.width, source.height, "mask invert");
-        let source_view = source
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let destination_view = destination
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("mask invert bind group"),
-            layout: &self.mask_invert.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&source_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&destination_view),
-                },
-            ],
-        });
-        self.dispatch(
-            &self.mask_invert,
-            &bind_group,
-            source.width,
-            source.height,
-            "mask invert",
-        );
-        destination
-    }
-
     fn apply_mask_combine(
         &self,
-        left: &GpuImage,
-        right: &GpuImage,
+        left: &GpuMask,
+        right: &GpuMask,
         operation: MaskCombineOp,
-    ) -> GpuImage {
-        let destination = self.create_float_texture(left.width, left.height, "mask combine");
+        invert_left: bool,
+        invert_right: bool,
+    ) -> GpuMask {
+        let destination = self.create_mask_texture(left.width, left.height, "mask combine");
         let params = MaskCombineParams {
             operation: operation.shader_id(),
-            _padding: [0; 3],
+            invert_left: u32::from(invert_left),
+            invert_right: u32::from(invert_right),
+            _padding: 0,
         };
         let param_buffer = self
             .device
@@ -1249,9 +1243,21 @@ impl GpuRenderer {
         &self,
         base: &GpuImage,
         adjusted: &GpuImage,
-        mask: &GpuImage,
+        mask: &GpuMask,
+        invert_mask: bool,
     ) -> Result<GpuImage> {
         let destination = self.create_float_texture(base.width, base.height, "masked blend");
+        let params = BlendParams {
+            invert_mask: u32::from(invert_mask),
+            _padding: [0; 3],
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("masked blend parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
         let base_view = base
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -1284,6 +1290,10 @@ impl GpuRenderer {
                     binding: 3,
                     resource: wgpu::BindingResource::TextureView(&destination_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: param_buffer.as_entire_binding(),
+                },
             ],
         });
         self.dispatch(
@@ -1292,6 +1302,67 @@ impl GpuRenderer {
             base.width,
             base.height,
             "masked blend",
+        );
+        Ok(destination)
+    }
+
+    fn apply_masked_exposure(
+        &self,
+        source: &GpuImage,
+        mask: &GpuMask,
+        ev: f32,
+        invert_mask: bool,
+    ) -> Result<GpuImage> {
+        let destination = self.create_float_texture(source.width, source.height, "masked exposure");
+        let params = MaskedExposureParams {
+            ev,
+            invert_mask: u32::from(invert_mask),
+            _padding: [0; 2],
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("masked exposure parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let source_view = source
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mask_view = mask
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("masked exposure bind group"),
+            layout: &self.masked_exposure.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&mask_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: param_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(
+            &self.masked_exposure,
+            &bind_group,
+            source.width,
+            source.height,
+            "masked exposure",
         );
         Ok(destination)
     }
@@ -1397,6 +1468,24 @@ impl GpuRenderer {
         }
     }
 
+    fn create_mask_texture(&self, width: u32, height: u32, label: &str) -> GpuMask {
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: extent(width, height),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+            view_formats: &[],
+        });
+        GpuMask {
+            texture,
+            width,
+            height,
+        }
+    }
+
     fn create_output_texture(&self, width: u32, height: u32) -> wgpu::Texture {
         self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("encoded output"),
@@ -1418,10 +1507,18 @@ struct GpuImage {
     height: u32,
 }
 
+#[derive(Clone)]
+struct GpuMask {
+    texture: wgpu::Texture,
+    width: u32,
+    height: u32,
+}
+
 struct RenderContext<'a> {
     graph: &'a Graph,
     shared: HashSet<NodeId>,
-    cache: HashMap<NodeId, GpuImage>,
+    image_cache: HashMap<NodeId, GpuImage>,
+    mask_cache: HashMap<NodeId, GpuMask>,
 }
 
 impl<'a> RenderContext<'a> {
@@ -1435,7 +1532,8 @@ impl<'a> RenderContext<'a> {
         Ok(Self {
             graph,
             shared,
-            cache: HashMap::new(),
+            image_cache: HashMap::new(),
+            mask_cache: HashMap::new(),
         })
     }
 }
@@ -1645,7 +1743,7 @@ impl Kernel {
             label: Some(label),
             entries: &[
                 texture_entry(0, false),
-                storage_texture_entry(1, wgpu::TextureFormat::Rgba32Float),
+                storage_texture_entry(1, wgpu::TextureFormat::R32Float),
                 uniform_entry(2),
             ],
         });
@@ -1662,7 +1760,7 @@ impl Kernel {
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(label),
             entries: &[
-                storage_texture_entry(0, wgpu::TextureFormat::Rgba32Float),
+                storage_texture_entry(0, wgpu::TextureFormat::R32Float),
                 uniform_entry(1),
             ],
         });
@@ -1679,7 +1777,7 @@ impl Kernel {
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(label),
             entries: &[
-                storage_texture_entry(0, wgpu::TextureFormat::Rgba32Float),
+                storage_texture_entry(0, wgpu::TextureFormat::R32Float),
                 uniform_entry(1),
             ],
         });
@@ -1697,7 +1795,7 @@ impl Kernel {
             label: Some(label),
             entries: &[
                 texture_entry(0, false),
-                storage_texture_entry(1, wgpu::TextureFormat::Rgba32Float),
+                storage_texture_entry(1, wgpu::TextureFormat::R32Float),
                 uniform_entry(2),
             ],
         });
@@ -1709,23 +1807,6 @@ impl Kernel {
         )
     }
 
-    fn mask_invert(device: &wgpu::Device) -> Self {
-        let label = "mask invert";
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some(label),
-            entries: &[
-                texture_entry(0, false),
-                storage_texture_entry(1, wgpu::TextureFormat::Rgba32Float),
-            ],
-        });
-        Self::new(
-            device,
-            label,
-            include_str!("shaders/mask_invert.wgsl"),
-            bind_group_layout,
-        )
-    }
-
     fn mask_combine(device: &wgpu::Device) -> Self {
         let label = "mask combine";
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1733,7 +1814,7 @@ impl Kernel {
             entries: &[
                 texture_entry(0, false),
                 texture_entry(1, false),
-                storage_texture_entry(2, wgpu::TextureFormat::Rgba32Float),
+                storage_texture_entry(2, wgpu::TextureFormat::R32Float),
                 uniform_entry(3),
             ],
         });
@@ -1754,12 +1835,32 @@ impl Kernel {
                 texture_entry(1, false),
                 texture_entry(2, false),
                 storage_texture_entry(3, wgpu::TextureFormat::Rgba32Float),
+                uniform_entry(4),
             ],
         });
         Self::new(
             device,
             label,
             include_str!("shaders/blend.wgsl"),
+            bind_group_layout,
+        )
+    }
+
+    fn masked_exposure(device: &wgpu::Device) -> Self {
+        let label = "masked exposure";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                texture_entry(1, false),
+                storage_texture_entry(2, wgpu::TextureFormat::Rgba32Float),
+                uniform_entry(3),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            include_str!("shaders/masked_exposure.wgsl"),
             bind_group_layout,
         )
     }
@@ -1931,7 +2032,24 @@ struct ColorRangeMaskParams {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct MaskCombineParams {
     operation: u32,
+    invert_left: u32,
+    invert_right: u32,
+    _padding: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct BlendParams {
+    invert_mask: u32,
     _padding: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MaskedExposureParams {
+    ev: f32,
+    invert_mask: u32,
+    _padding: [u32; 2],
 }
 
 #[repr(C)]
@@ -2789,6 +2907,12 @@ mod tests {
             .unwrap();
         let inverted = graph.invert_mask(selected).unwrap();
         let double_inverted = graph.invert_mask(inverted).unwrap();
+        let complemented_left = graph
+            .combine_masks(inverted, selected, MaskCombineOp::Add)
+            .unwrap();
+        let complemented_right = graph
+            .combine_masks(selected, inverted, MaskCombineOp::Add)
+            .unwrap();
 
         let neutral_output = graph.output(source, ColorSpace::Srgb).unwrap();
         let adjusted_output = graph.output(adjusted, ColorSpace::Srgb).unwrap();
@@ -2798,12 +2922,26 @@ mod tests {
         let inverted_output = graph.output(inverted_blend, ColorSpace::Srgb).unwrap();
         let double_blend = graph.blend(source, adjusted, double_inverted).unwrap();
         let double_output = graph.output(double_blend, ColorSpace::Srgb).unwrap();
+        let complemented_left_blend = graph.blend(source, adjusted, complemented_left).unwrap();
+        let complemented_left_output = graph
+            .output(complemented_left_blend, ColorSpace::Srgb)
+            .unwrap();
+        let complemented_right_blend = graph.blend(source, adjusted, complemented_right).unwrap();
+        let complemented_right_output = graph
+            .output(complemented_right_blend, ColorSpace::Srgb)
+            .unwrap();
 
         let neutral = engine.render(&graph, neutral_output, None).unwrap();
         let adjusted = engine.render(&graph, adjusted_output, None).unwrap();
         let selected = engine.render(&graph, selected_output, None).unwrap();
         let inverted = engine.render(&graph, inverted_output, None).unwrap();
         let double_inverted = engine.render(&graph, double_output, None).unwrap();
+        let complemented_left = engine
+            .render(&graph, complemented_left_output, None)
+            .unwrap();
+        let complemented_right = engine
+            .render(&graph, complemented_right_output, None)
+            .unwrap();
 
         assert_eq!(pixel(&inverted, 50, 130), pixel(&neutral, 50, 130));
         assert_eq!(pixel(&inverted, 150, 130), pixel(&adjusted, 150, 130));
@@ -2812,6 +2950,43 @@ mod tests {
             pixel(&double_inverted, 150, 130),
             pixel(&selected, 150, 130)
         );
+        for frame in [&complemented_left, &complemented_right] {
+            assert_eq!(pixel(frame, 50, 130), pixel(&adjusted, 50, 130));
+            assert_eq!(pixel(frame, 150, 130), pixel(&adjusted, 150, 130));
+        }
+    }
+
+    #[test]
+    fn masked_exposure_fusion_matches_separate_passes() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(320, 200).unwrap();
+        let mask = graph
+            .linear_gradient_mask(
+                source,
+                LinearGradientMaskSettings {
+                    start_x: 0.5,
+                    start_y: 0.2,
+                    end_x: 0.5,
+                    end_y: 0.8,
+                },
+            )
+            .unwrap();
+        let fused_adjusted = graph.exposure(source, 0.75).unwrap();
+        let fused = graph.blend(source, fused_adjusted, mask).unwrap();
+
+        // The identity exposure prevents the blend evaluator from recognizing
+        // the exact base/exposure pattern, forcing the separate pass path.
+        let pass_boundary = graph.exposure(source, 0.0).unwrap();
+        let separate_adjusted = graph.exposure(pass_boundary, 0.75).unwrap();
+        let separate = graph.blend(source, separate_adjusted, mask).unwrap();
+
+        let fused_output = graph.output(fused, ColorSpace::Srgb).unwrap();
+        let separate_output = graph.output(separate, ColorSpace::Srgb).unwrap();
+        let fused = engine.render(&graph, fused_output, None).unwrap();
+        let separate = engine.render(&graph, separate_output, None).unwrap();
+
+        assert_eq!(fused.pixels, separate.pixels);
     }
 
     #[test]

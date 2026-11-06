@@ -139,16 +139,17 @@ to guess.
 
 ## 4. Intermediate representation
 
-GPU image resources use one wide linear representation: `RGBA32Float`, with
-`f32` shader arithmetic.
+GPU color image resources use `RGBA32Float`, with `f32` shader arithmetic.
+Typed masks use the scalar `R32Float` format because they carry coverage rather
+than color.
 
 Reasons:
 
-- One path avoids promotion rules, mixed-precision shader variants, and dual
-  cache formats.
+- One f32 color path avoids promotion rules, mixed-precision shader variants,
+  and a second color cache format.
 - Thirty-two-bit storage preserves scene-linear highlights and repeated
   intermediate operations without visible half-precision quantization.
-- Tiled execution keeps memory bounded without requiring a second texture format.
+- Tiled execution keeps memory bounded without changing image storage precision.
 - Precision is not exposed as a public tuning knob.
 
 Half-precision storage may be evaluated later as an internal, behavior-preserving
@@ -227,9 +228,10 @@ being assigned an unstable hue. The `chroma_min..chroma_max` interval uses
 middle gray by `low_ev..high_ev` and `feather_ev`. The three weights multiply, so
 failing any one qualifier excludes the pixel.
 
-`invert_mask` converts typed coverage `m` to `1 - m`. It is a graph node rather
-than a renderer option, so selections can be inverted, composed, reused by
-multiple blends, or inspected with the same scheduling and cache rules.
+`invert_mask` converts typed coverage `m` to `1 - m`. It remains a typed graph
+node, but its renderer lowering folds inversion into the consuming mask
+combination or blend instead of storing a separate inverted mask texture.
+Consecutive inversions cancel while the graph is evaluated.
 
 `combine_masks` keeps mask data typed. Add clamps the sum to one, multiply
 intersects coverage, and subtract clamps the left-minus-right result to zero.
@@ -238,6 +240,8 @@ Every combined mask requires matching dimensions.
 `blend` mixes two image branches using that scalar weight. A zero mask returns
 the base branch exactly, a one mask returns the adjusted branch exactly, and
 intermediate weights mix both RGBA values. Mask and image dimensions must match.
+When the adjusted branch is an exposure of the blend base, both operations lower
+to one masked-exposure pass with the same clamped and optionally inverted mask.
 Shared image branches are cached for one render evaluation so a local adjustment
 does not recompute its common base.
 

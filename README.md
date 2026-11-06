@@ -89,8 +89,9 @@ cargo test
   explicit input, working-space, and output transforms.
 - **GPU first.** Rendering, masks, curves, and compositing run on the GPU through
   one cross-platform abstraction.
-- **One numeric path.** Image intermediates use `RGBA32Float`; there is no public
-  or platform-specific half-precision path.
+- **One numeric path.** Color image intermediates use `RGBA32Float`, typed masks
+  use scalar `R32Float`, and there is no public or platform-specific
+  half-precision path.
 - **One implementation path.** macOS and Linux share the same Rust source,
   shaders, and Python API. The GPU backend (Metal, Vulkan, or another supported
   backend) is selected at runtime by `wgpu`.

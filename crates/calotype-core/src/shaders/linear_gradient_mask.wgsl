@@ -3,7 +3,7 @@ struct LinearGradientMaskParams {
     end: vec2<f32>,
 }
 
-@group(0) @binding(0) var destination: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(0) var destination: texture_storage_2d<r32float, write>;
 @group(0) @binding(1) var<uniform> params: LinearGradientMaskParams;
 
 @compute @workgroup_size(8, 8)
@@ -22,5 +22,5 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let position = clamp(dot(point - start, axis) / dot(axis, axis), 0.0, 1.0);
     let weight = smoothstep(0.0, 1.0, position);
 
-    textureStore(destination, vec2<i32>(id.xy), vec4<f32>(weight, 0.0, 0.0, 1.0));
+    textureStore(destination, vec2<i32>(id.xy), vec4<f32>(weight, 0.0, 0.0, 0.0));
 }

@@ -14,7 +14,7 @@ struct ColorRangeMaskParams {
 }
 
 @group(0) @binding(0) var source: texture_2d<f32>;
-@group(0) @binding(1) var destination: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(1) var destination: texture_storage_2d<r32float, write>;
 @group(0) @binding(2) var<uniform> params: ColorRangeMaskParams;
 
 const REC2020_LUMA: vec3<f32> = vec3<f32>(0.2627, 0.677998, 0.059302);
@@ -95,5 +95,5 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         * range_weight(chroma, params.chroma_min, params.chroma_max, params.chroma_feather)
         * range_weight(tone, params.low_ev, params.high_ev, params.feather_ev);
 
-    textureStore(destination, vec2<i32>(id.xy), vec4<f32>(weight, 0.0, 0.0, 1.0));
+    textureStore(destination, vec2<i32>(id.xy), vec4<f32>(weight, 0.0, 0.0, 0.0));
 }
