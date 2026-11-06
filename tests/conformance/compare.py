@@ -13,6 +13,7 @@ MAX_CHANNEL_STAT_DELTA = 1
 MAX_MEAN_LUMINANCE_DELTA = 1.0 / 255.0
 MAX_CLIPPING_PERCENT_DELTA = 0.1
 MAX_ANALYSIS_SCALAR_DELTA = 2.0e-5
+MAX_UPSTREAM_ANALYSIS_COUNT_DELTA = 2
 
 
 def load_manifest(root: Path) -> dict[str, Any]:
@@ -47,7 +48,13 @@ def require_close(label: str, reference: Any, candidate: Any, tolerance: float) 
         )
 
 
-def compare_image_analysis(name: str, reference: dict[str, Any], candidate: dict[str, Any]) -> None:
+def compare_image_analysis(
+    name: str,
+    reference: dict[str, Any],
+    candidate: dict[str, Any],
+    *,
+    count_bound: int | None = None,
+) -> None:
     validate_scope_shapes(f"{name}.reference", reference)
     validate_scope_shapes(f"{name}.candidate", candidate)
     for field in (
@@ -58,17 +65,54 @@ def compare_image_analysis(name: str, reference: dict[str, Any], candidate: dict
         "waveform_width",
         "waveform_levels",
         "vectorscope_size",
-        "rgb_histogram",
-        "luminance_histogram",
-        "low_clipping_counts",
-        "high_clipping_counts",
         "percentile_levels",
-        "rgb_percentiles",
-        "luminance_percentiles",
-        "waveform",
-        "vectorscope",
     ):
         require_equal(f"{name}.analysis.{field}", reference[field], candidate[field])
+    if not count_bound:
+        for field in (
+            "rgb_histogram",
+            "luminance_histogram",
+            "low_clipping_counts",
+            "high_clipping_counts",
+            "rgb_percentiles",
+            "luminance_percentiles",
+            "waveform",
+            "vectorscope",
+        ):
+            require_equal(f"{name}.analysis.{field}", reference[field], candidate[field])
+    else:
+        for field in (
+            "rgb_histogram",
+            "luminance_histogram",
+            "waveform",
+            "vectorscope",
+        ):
+            bounded_l1(
+                f"{name}.analysis.{field}",
+                candidate[field],
+                reference[field],
+                count_bound,
+            )
+        for field in ("low_clipping_counts", "high_clipping_counts"):
+            bounded_delta(
+                f"{name}.analysis.{field}",
+                candidate[field],
+                reference[field],
+                count_bound,
+            )
+        percentile_tolerance = 1.0 / reference["bins"]
+        require_close(
+            f"{name}.analysis.rgb_percentiles",
+            reference["rgb_percentiles"],
+            candidate["rgb_percentiles"],
+            percentile_tolerance,
+        )
+        require_close(
+            f"{name}.analysis.luminance_percentiles",
+            reference["luminance_percentiles"],
+            candidate["luminance_percentiles"],
+            percentile_tolerance,
+        )
 
     reference_patches = reference["patches"]
     candidate_patches = candidate["patches"]
@@ -256,6 +300,21 @@ def bounded_l1(label: str, actual: Any, expected: Any, bound: int) -> None:
         raise SystemExit(f"{label}: L1 distance {distance} exceeds safe bound {bound}")
 
 
+def bounded_delta(label: str, actual: Any, expected: Any, bound: int) -> None:
+    actual_values = flatten_counts(actual)
+    expected_values = flatten_counts(expected)
+    require_equal(f"{label}.shape", len(actual_values), len(expected_values))
+    distance = max(
+        (
+            abs(actual_value - expected_value)
+            for actual_value, expected_value in zip(actual_values, expected_values, strict=True)
+        ),
+        default=0,
+    )
+    if distance > bound:
+        raise SystemExit(f"{label}: maximum count delta {distance} exceeds safe bound {bound}")
+
+
 def percentile_values(histogram: list[int], levels: list[float]) -> list[float]:
     values = flatten_counts(histogram)
     total = sum(values)
@@ -319,8 +378,52 @@ def compare_output(
         "cross_platform_analysis",
     ):
         require_equal(f"{name}.{field}", reference[field], candidate[field])
+
+    expected = (reference_root / reference["pixels"]["file"]).read_bytes()
+    actual = (candidate_root / candidate["pixels"]["file"]).read_bytes()
+    if len(expected) != len(actual):
+        raise SystemExit(f"{name}: pixel byte lengths differ")
+    require_equal(f"{name}.alpha", reference["alpha"], candidate["alpha"])
+    expected_alpha = (reference_root / reference["alpha"]["file"]).read_bytes()
+    actual_alpha = (candidate_root / candidate["alpha"]["file"]).read_bytes()
+    require_equal(f"{name}.alpha.pixels", expected_alpha, actual_alpha)
+
+    differing_pixels = 0
+    max_delta = 0
+    squared_sum = 0
+    for pixel in range(0, len(expected), 3):
+        pixel_delta = 0
+        for channel in range(3):
+            delta = abs(expected[pixel + channel] - actual[pixel + channel])
+            squared_sum += delta * delta
+            pixel_delta = max(pixel_delta, delta)
+        max_delta = max(max_delta, pixel_delta)
+        differing_pixels += pixel_delta > 0
+
+    rmse = math.sqrt(squared_sum / len(expected))
+    normalized_rmse = rmse / 255.0
+    psnr = math.inf if rmse == 0 else 20.0 * math.log10(255.0 / rmse)
+    total_pixels = len(expected) // 3
+    differing_percent = 100.0 * differing_pixels / total_pixels
+    if require_identical_pixels:
+        require_equal(f"{name}.pixels", expected, actual)
+    else:
+        if max_delta > MAX_CHANNEL_DELTA:
+            raise SystemExit(f"{name}: max channel delta {max_delta} exceeds {MAX_CHANNEL_DELTA}")
+        if normalized_rmse > MAX_NORMALIZED_RMSE:
+            raise SystemExit(
+                f"{name}: normalized RMSE {normalized_rmse:.8f} exceeds {MAX_NORMALIZED_RMSE:.8f}"
+            )
+        if psnr < MIN_PSNR_DB:
+            raise SystemExit(f"{name}: PSNR {psnr:.2f} dB is below {MIN_PSNR_DB:.2f} dB")
+
     if reference["cross_platform_analysis"]:
-        compare_image_analysis(name, reference["analysis"], candidate["analysis"])
+        compare_image_analysis(
+            name,
+            reference["analysis"],
+            candidate["analysis"],
+            count_bound=None if require_identical_pixels else 2 * differing_pixels,
+        )
     else:
         compare_analysis_structure(name, reference["analysis"], candidate["analysis"])
     compare_analysis_to_output_oracle(
@@ -361,50 +464,11 @@ def compare_output(
         if delta > tolerance:
             raise SystemExit(f"{name}.stats.{field}: delta {delta:.8f} exceeds {tolerance:.8f}")
 
-    expected = (reference_root / reference["pixels"]["file"]).read_bytes()
-    actual = (candidate_root / candidate["pixels"]["file"]).read_bytes()
-    if len(expected) != len(actual):
-        raise SystemExit(f"{name}: pixel byte lengths differ")
-    require_equal(f"{name}.alpha", reference["alpha"], candidate["alpha"])
-    expected_alpha = (reference_root / reference["alpha"]["file"]).read_bytes()
-    actual_alpha = (candidate_root / candidate["alpha"]["file"]).read_bytes()
-    require_equal(f"{name}.alpha.pixels", expected_alpha, actual_alpha)
-
-    differing_pixels = 0
-    max_delta = 0
-    squared_sum = 0
-    for pixel in range(0, len(expected), 3):
-        pixel_delta = 0
-        for channel in range(3):
-            delta = abs(expected[pixel + channel] - actual[pixel + channel])
-            squared_sum += delta * delta
-            pixel_delta = max(pixel_delta, delta)
-        max_delta = max(max_delta, pixel_delta)
-        differing_pixels += pixel_delta > 0
-
-    rmse = math.sqrt(squared_sum / len(expected))
-    normalized_rmse = rmse / 255.0
-    psnr = math.inf if rmse == 0 else 20.0 * math.log10(255.0 / rmse)
-    total_pixels = len(expected) // 3
-    differing_percent = 100.0 * differing_pixels / total_pixels
-
     print(
         f"{name}: max_delta={max_delta} rmse={rmse:.6f} "
         f"normalized_rmse={normalized_rmse:.8f} psnr={psnr:.2f}dB "
         f"changed={differing_percent:.3f}%"
     )
-
-    if require_identical_pixels:
-        require_equal(f"{name}.pixels", expected, actual)
-        return
-    if max_delta > MAX_CHANNEL_DELTA:
-        raise SystemExit(f"{name}: max channel delta {max_delta} exceeds {MAX_CHANNEL_DELTA}")
-    if normalized_rmse > MAX_NORMALIZED_RMSE:
-        raise SystemExit(
-            f"{name}: normalized RMSE {normalized_rmse:.8f} exceeds {MAX_NORMALIZED_RMSE:.8f}"
-        )
-    if psnr < MIN_PSNR_DB:
-        raise SystemExit(f"{name}: PSNR {psnr:.2f} dB is below {MIN_PSNR_DB:.2f} dB")
 
 
 def main() -> None:
@@ -437,6 +501,7 @@ def main() -> None:
         "upstream",
         reference["upstream_image_analysis"],
         candidate["upstream_image_analysis"],
+        count_bound=(None if args.require_identical_pixels else MAX_UPSTREAM_ANALYSIS_COUNT_DELTA),
     )
     compare_mask_analysis(reference["mask_analysis"], candidate["mask_analysis"])
 

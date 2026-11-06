@@ -253,10 +253,17 @@ must match exactly. Pixel and statistic differences must satisfy all of:
 A same-platform comparison between a source build and an installed wheel must
 be pixel-identical. For identical execution pixels, RGB/luminance histogram,
 waveform, vectorscope, clipping, percentile, and mask-histogram counts are exact
-integer reductions and must match exactly. Patch and mask scalar extrema/means
-may differ by at most `2e-5` because workgroup-local `f32` sums can be ordered
-differently by conforming backends. Cross-platform differences outside the table
-above are a release blocker.
+integer reductions and must match exactly. When conforming backends legitimately
+store adjacent 8-bit levels for a small number of pixels, cross-platform count
+differences are accepted only up to an L1 bound of twice the number of differing
+pixels, and percentile values may differ by at most one histogram bin. Each
+build's analysis must still match its own actual RGBA8 bytes exactly, so this
+bounded comparison cannot hide an analysis defect. Patch and mask scalar
+extrema/means may differ by at most `2e-5` because workgroup-local `f32` sums can
+be ordered differently by conforming backends. The scene-linear upstream Image
+analysis has no encoded-byte oracle, so its cross-platform integer count L1
+distance is additionally bounded by `2`. Cross-platform differences outside the
+table and these count bounds are a release blocker.
 
 Every conformance output manifest also contains an `analysis_oracle` derived
 from that same build's actual RGBA8 output bytes. The fixture and comparator

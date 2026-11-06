@@ -589,6 +589,19 @@ def test_conformance_compare_rejects_swapped_waveform_dimensions() -> None:
     with pytest.raises(SystemExit, match="waveform"):
         compare.compare_image_analysis("swapped", analysis, candidate)
 
+    bounded = copy.deepcopy(analysis)
+    bounded["rgb_histogram"] = [row[:] for row in analysis["rgb_histogram"]]
+    bounded["rgb_histogram"][0][0] -= 1
+    bounded["rgb_histogram"][0][1] += 1
+    compare.compare_image_analysis("bounded", analysis, bounded, count_bound=2)
+    with pytest.raises(SystemExit, match="rgb_histogram"):
+        compare.compare_image_analysis("strict", analysis, bounded)
+
+    bounded["rgb_histogram"][0][0] -= 1
+    bounded["rgb_histogram"][0][1] += 1
+    with pytest.raises(SystemExit, match="L1 distance"):
+        compare.compare_image_analysis("too-many", analysis, bounded, count_bound=2)
+
 
 def test_conformance_oracle_rejects_analysis_that_disagrees_with_real_bytes() -> None:
     fixture_path = Path(__file__).parent / "conformance" / "render_fixture.py"
