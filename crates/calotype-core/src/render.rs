@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, mpsc};
 use std::time::Instant;
@@ -11,7 +12,7 @@ use crate::color::{
     lms_to_rec2020_matrix, oklab_to_lms_matrix, rec2020_luminance_weights, rec2020_to,
     rec2020_to_lms_matrix,
 };
-use crate::graph::{ColorSpace, Graph, MAX_TONE_CURVE_POINTS, Node, NodeId};
+use crate::graph::{ColorSpace, Graph, MAX_TONE_CURVE_POINTS, MaskId, Node, NodeId};
 use crate::source::synthetic_pattern;
 use crate::{Error, Result};
 
@@ -228,6 +229,8 @@ struct GpuRenderer {
     black_white_point: Kernel,
     three_way_grade: Kernel,
     selective_color: Kernel,
+    luminance_range_mask: Kernel,
+    blend: Kernel,
     output: Kernel,
     source_cache: Mutex<Option<(u64, GpuImage)>>,
 }
@@ -274,6 +277,8 @@ impl GpuRenderer {
         let black_white_point = Kernel::black_white_point(&device);
         let three_way_grade = Kernel::three_way_grade(&device);
         let selective_color = Kernel::selective_color(&device);
+        let luminance_range_mask = Kernel::luminance_range_mask(&device);
+        let blend = Kernel::blend(&device);
         let output = Kernel::output(&device);
 
         Ok(Self {
@@ -288,6 +293,8 @@ impl GpuRenderer {
             black_white_point,
             three_way_grade,
             selective_color,
+            luminance_range_mask,
+            blend,
             output,
             source_cache: Mutex::new(None),
         })
@@ -299,7 +306,8 @@ impl GpuRenderer {
         let (source_width, source_height) = graph.image_dimensions(input)?;
         let (width, height) = target_dimensions(source_width, source_height, long_edge)?;
 
-        let input_image = self.evaluate_image(graph, input)?;
+        let mut context = RenderContext::new(graph, input)?;
+        let input_image = self.evaluate_image(&mut context, input)?;
         let output_texture = self.create_output_texture(width, height);
         let output_view = output_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -429,45 +437,84 @@ impl GpuRenderer {
         })
     }
 
-    fn evaluate_image(&self, graph: &Graph, node: NodeId) -> Result<GpuImage> {
-        match graph.node(node)? {
+    fn evaluate_image(&self, context: &mut RenderContext<'_>, node: NodeId) -> Result<GpuImage> {
+        if let Some(cached) = context.cache.get(&node) {
+            return Ok(cached.clone());
+        }
+
+        let graph = context.graph;
+        let image = match graph.node(node)? {
             Node::Synthetic { width, height } => {
                 let pixels = synthetic_pattern(*width, *height);
                 self.upload_source(*width, *height, &pixels)
             }
             Node::Decoded { image } => self.decoded_source(image),
             Node::Exposure { input, ev } => {
-                let source = self.evaluate_image(graph, *input)?;
+                let source = self.evaluate_image(context, *input)?;
                 self.apply_exposure(&source, *ev)
             }
             Node::ColorMatrix { input, matrix } => {
-                let source = self.evaluate_image(graph, *input)?;
+                let source = self.evaluate_image(context, *input)?;
                 self.apply_color_matrix(&source, *matrix)
             }
             Node::Contrast { input, amount } => {
-                let source = self.evaluate_image(graph, *input)?;
+                let source = self.evaluate_image(context, *input)?;
                 self.apply_contrast(&source, *amount)
             }
             Node::LogToneCurve { input, points } => {
-                let source = self.evaluate_image(graph, *input)?;
+                let source = self.evaluate_image(context, *input)?;
                 self.apply_log_tone_curve(&source, points)
             }
             Node::BlackWhitePoint { input, settings } => {
-                let source = self.evaluate_image(graph, *input)?;
+                let source = self.evaluate_image(context, *input)?;
                 self.apply_black_white_point(&source, *settings)
             }
             Node::ThreeWayGrade { input, settings } => {
-                let source = self.evaluate_image(graph, *input)?;
+                let source = self.evaluate_image(context, *input)?;
                 self.apply_three_way_grade(&source, *settings)
             }
+            Node::Blend {
+                base,
+                adjusted,
+                mask,
+            } => {
+                let base_image = self.evaluate_image(context, *base)?;
+                let adjusted_image = self.evaluate_image(context, *adjusted)?;
+                let mask_image = self.evaluate_mask(context, *mask)?;
+                self.apply_blend(&base_image, &adjusted_image, &mask_image)
+            }
             Node::SelectiveColor { input, settings } => {
-                let source = self.evaluate_image(graph, *input)?;
+                let source = self.evaluate_image(context, *input)?;
                 self.apply_selective_color(&source, *settings)
+            }
+            Node::LuminanceRangeMask { .. } => {
+                Err(Error::render("mask node cannot be evaluated as an image"))
             }
             Node::Output { .. } => {
                 Err(Error::render("output node cannot be evaluated as an image"))
             }
+        }?;
+
+        if context.shared.contains(&node) {
+            context.cache.insert(node, image.clone());
         }
+        Ok(image)
+    }
+
+    fn evaluate_mask(&self, context: &mut RenderContext<'_>, mask: MaskId) -> Result<GpuImage> {
+        let node = mask.node_id();
+        if let Some(cached) = context.cache.get(&node) {
+            return Ok(cached.clone());
+        }
+        let Node::LuminanceRangeMask { input, settings } = context.graph.node(node)? else {
+            return Err(Error::render("node is not a luminance range mask"));
+        };
+        let source = self.evaluate_image(context, *input)?;
+        let image = self.apply_luminance_range_mask(&source, *settings)?;
+        if context.shared.contains(&node) {
+            context.cache.insert(node, image.clone());
+        }
+        Ok(image)
     }
 
     fn upload_source(&self, width: u32, height: u32, pixels: &[u16]) -> Result<GpuImage> {
@@ -859,6 +906,111 @@ impl GpuRenderer {
         Ok(destination)
     }
 
+    fn apply_luminance_range_mask(
+        &self,
+        source: &GpuImage,
+        settings: crate::LuminanceRangeMaskSettings,
+    ) -> Result<GpuImage> {
+        let destination =
+            self.create_float_texture(source.width, source.height, "luminance range mask");
+        let params = LuminanceRangeMaskParams {
+            low_ev: settings.low_ev,
+            high_ev: settings.high_ev,
+            feather_ev: settings.feather_ev,
+            _padding: 0.0,
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("luminance range mask parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let source_view = source
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("luminance range mask bind group"),
+            layout: &self.luminance_range_mask.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: param_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(
+            &self.luminance_range_mask,
+            &bind_group,
+            source.width,
+            source.height,
+            "luminance range mask",
+        );
+        Ok(destination)
+    }
+
+    fn apply_blend(
+        &self,
+        base: &GpuImage,
+        adjusted: &GpuImage,
+        mask: &GpuImage,
+    ) -> Result<GpuImage> {
+        let destination = self.create_float_texture(base.width, base.height, "masked blend");
+        let base_view = base
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let adjusted_view = adjusted
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mask_view = mask
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("masked blend bind group"),
+            layout: &self.blend.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&base_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&adjusted_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&mask_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+            ],
+        });
+        self.dispatch(
+            &self.blend,
+            &bind_group,
+            base.width,
+            base.height,
+            "masked blend",
+        );
+        Ok(destination)
+    }
+
     fn apply_selective_color(
         &self,
         source: &GpuImage,
@@ -979,6 +1131,67 @@ struct GpuImage {
     texture: wgpu::Texture,
     width: u32,
     height: u32,
+}
+
+struct RenderContext<'a> {
+    graph: &'a Graph,
+    shared: HashSet<NodeId>,
+    cache: HashMap<NodeId, GpuImage>,
+}
+
+impl<'a> RenderContext<'a> {
+    fn new(graph: &'a Graph, root: NodeId) -> Result<Self> {
+        let mut counts = HashMap::new();
+        count_node_references(graph, root, &mut counts)?;
+        let shared = counts
+            .into_iter()
+            .filter_map(|(node, count)| (count > 1).then_some(node))
+            .collect();
+        Ok(Self {
+            graph,
+            shared,
+            cache: HashMap::new(),
+        })
+    }
+}
+
+fn count_node_references(
+    graph: &Graph,
+    node: NodeId,
+    counts: &mut HashMap<NodeId, u32>,
+) -> Result<()> {
+    let count = counts.entry(node).or_default();
+    *count += 1;
+    if *count > 1 {
+        return Ok(());
+    }
+
+    match graph.node(node)? {
+        Node::Synthetic { .. } | Node::Decoded { .. } => {}
+        Node::Exposure { input, .. }
+        | Node::ColorMatrix { input, .. }
+        | Node::Contrast { input, .. }
+        | Node::LogToneCurve { input, .. }
+        | Node::BlackWhitePoint { input, .. }
+        | Node::ThreeWayGrade { input, .. }
+        | Node::SelectiveColor { input, .. } => {
+            count_node_references(graph, *input, counts)?;
+        }
+        Node::Blend {
+            base,
+            adjusted,
+            mask,
+        } => {
+            count_node_references(graph, *base, counts)?;
+            count_node_references(graph, *adjusted, counts)?;
+            count_node_references(graph, mask.node_id(), counts)?;
+        }
+        Node::LuminanceRangeMask { input, .. } => {
+            count_node_references(graph, *input, counts)?;
+        }
+        Node::Output { .. } => {}
+    }
+    Ok(())
 }
 
 struct Kernel {
@@ -1131,6 +1344,43 @@ impl Kernel {
         )
     }
 
+    fn luminance_range_mask(device: &wgpu::Device) -> Self {
+        let label = "luminance range mask";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                storage_texture_entry(1, wgpu::TextureFormat::Rgba32Float),
+                uniform_entry(2),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            include_str!("shaders/luminance_range_mask.wgsl"),
+            bind_group_layout,
+        )
+    }
+
+    fn blend(device: &wgpu::Device) -> Self {
+        let label = "masked blend";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                texture_entry(1, false),
+                texture_entry(2, false),
+                storage_texture_entry(3, wgpu::TextureFormat::Rgba32Float),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            include_str!("shaders/blend.wgsl"),
+            bind_group_layout,
+        )
+    }
+
     fn new(
         device: &wgpu::Device,
         label: &str,
@@ -1251,6 +1501,15 @@ struct ThreeWayGradeParams {
     highlights_hue: f32,
     highlights_strength: f32,
     _padding: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LuminanceRangeMaskParams {
+    low_ev: f32,
+    high_ev: f32,
+    feather_ev: f32,
+    _padding: f32,
 }
 
 #[repr(C)]
@@ -1405,8 +1664,8 @@ fn extent(width: u32, height: u32) -> wgpu::Extent3d {
 mod tests {
     use super::{Engine, Frame, encode_icc_profile, srgb_decode, target_dimensions};
     use crate::{
-        BlackWhitePointSettings, ColorSpace, ColorWheelSettings, Graph, SelectiveColorSettings,
-        ThreeWayGradeSettings,
+        BlackWhitePointSettings, ColorSpace, ColorWheelSettings, Graph, LuminanceRangeMaskSettings,
+        SelectiveColorSettings, ThreeWayGradeSettings,
     };
 
     #[test]
@@ -1728,5 +1987,108 @@ mod tests {
         assert_eq!(pixel(&midtone_grade, 8, 10), pixel(&neutral, 8, 10));
         assert_ne!(pixel(&midtone_grade, 190, 10), pixel(&neutral, 190, 10));
         assert_eq!(pixel(&midtone_grade, 590, 10), pixel(&neutral, 590, 10));
+    }
+
+    #[test]
+    fn luminance_range_mask_blends_only_selected_tones() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(600, 400).unwrap();
+        let adjusted = graph.exposure(source, 1.0).unwrap();
+        let full_mask = graph
+            .luminance_range_mask(
+                source,
+                LuminanceRangeMaskSettings {
+                    low_ev: -30.0,
+                    high_ev: 30.0,
+                    feather_ev: 0.0,
+                },
+            )
+            .unwrap();
+        let empty_mask = graph
+            .luminance_range_mask(
+                source,
+                LuminanceRangeMaskSettings {
+                    low_ev: 8.0,
+                    high_ev: 9.0,
+                    feather_ev: 0.0,
+                },
+            )
+            .unwrap();
+        let selected_mask = graph
+            .luminance_range_mask(
+                source,
+                LuminanceRangeMaskSettings {
+                    low_ev: -2.5,
+                    high_ev: -0.5,
+                    feather_ev: 0.25,
+                },
+            )
+            .unwrap();
+
+        let neutral_output = graph.output(source, ColorSpace::Srgb).unwrap();
+        let adjusted_output = graph.output(adjusted, ColorSpace::Srgb).unwrap();
+        let full_blend = graph.blend(source, adjusted, full_mask).unwrap();
+        let empty_blend = graph.blend(source, adjusted, empty_mask).unwrap();
+        let selected_blend = graph.blend(source, adjusted, selected_mask).unwrap();
+        let full_output = graph.output(full_blend, ColorSpace::Srgb).unwrap();
+        let empty_output = graph.output(empty_blend, ColorSpace::Srgb).unwrap();
+        let selected_output = graph.output(selected_blend, ColorSpace::Srgb).unwrap();
+
+        let neutral = engine.render(&graph, neutral_output, None).unwrap();
+        let bright = engine.render(&graph, adjusted_output, None).unwrap();
+        let full = engine.render(&graph, full_output, None).unwrap();
+        let empty = engine.render(&graph, empty_output, None).unwrap();
+        let selected = engine.render(&graph, selected_output, None).unwrap();
+
+        assert_eq!(full.pixels, bright.pixels);
+        assert_eq!(empty.pixels, neutral.pixels);
+        assert_ne!(pixel(&selected, 50, 10), pixel(&neutral, 50, 10));
+        assert_eq!(pixel(&selected, 300, 10), pixel(&neutral, 300, 10));
+        assert_eq!(pixel(&selected, 50, 10)[3], 255);
+    }
+
+    #[test]
+    fn mask_and_blend_reject_invalid_boundaries_and_dimensions() {
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(32, 24).unwrap();
+
+        assert!(
+            graph
+                .luminance_range_mask(
+                    source,
+                    LuminanceRangeMaskSettings {
+                        low_ev: 1.0,
+                        high_ev: 1.0,
+                        feather_ev: 0.0,
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            graph
+                .luminance_range_mask(
+                    source,
+                    LuminanceRangeMaskSettings {
+                        low_ev: -1.0,
+                        high_ev: 1.0,
+                        feather_ev: -0.1,
+                    },
+                )
+                .is_err()
+        );
+
+        let mask = graph
+            .luminance_range_mask(
+                source,
+                LuminanceRangeMaskSettings {
+                    low_ev: -4.0,
+                    high_ev: 2.0,
+                    feather_ev: 0.5,
+                },
+            )
+            .unwrap();
+        let mismatched = graph.synthetic_pattern(16, 12).unwrap();
+        assert!(graph.blend(source, mismatched, mask).is_err());
     }
 }

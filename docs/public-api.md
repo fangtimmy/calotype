@@ -56,7 +56,15 @@ with ct.Engine() as engine:
         selected,
         points=[(-8, -8), (-2, -2.4), (0, 0), (2, 2.5), (8, 7)],
     )
-    output = graph.output(curve, color_space="display-p3")
+    darker_highlights = graph.exposure(curve, ev=-0.4)
+    highlights = graph.luminance_range_mask(
+        curve,
+        low_ev=0.5,
+        high_ev=6.0,
+        feather_ev=0.4,
+    )
+    localized = graph.blend(curve, darker_highlights, highlights)
+    output = graph.output(localized, color_space="display-p3")
 
     result = engine.render(output, long_edge=2400)
     result.save("preview.jpg")
@@ -141,6 +149,8 @@ Implemented numerical nodes currently include:
 | `graph.black_white_point(image, black_point=..., white_point=...)` | `0 <= black < white <= 1`, identity `0/1` | Scene-linear luminance interval mapping |
 | `graph.three_way_grade(image, shadows_hue=..., midtones_hue=..., highlights_hue=...)` | OKLab hue in degrees, per-range strength `0..1`, identity `0` | Smooth shadow/midtone/highlight color wheels |
 | `graph.selective_color(image, hue=..., ...)` | OKLCh angle in degrees, selectable width/feather, hue/saturation/lightness shifts | Circular hue-band grading in OKLab |
+| `graph.luminance_range_mask(image, low_ev=..., high_ev=..., feather_ev=...)` | Scene-linear EV relative to middle gray | Typed scalar luminance-range mask |
+| `graph.blend(base, adjusted, mask)` | Two matching image branches and one matching mask | Normal blend from base to adjusted |
 | `graph.output(image, color_space=...)` | `srgb`, `display-p3` | Display encoding and ICC metadata |
 
 The SDK should offer concise helpers for common sequences, but helpers must be
@@ -148,19 +158,25 @@ ordinary graph builders. There must be no hidden undeletable nodes.
 
 ## 6. Masks and branching
 
-Masks are node outputs or external resources with explicit dimensions and color
-semantics. They are not special global state.
+Masks are typed node outputs with explicit dimensions and scalar semantics. They
+are not image nodes and are not special global state.
 
 ```python
 source = graph.source(photo)
-sky = graph.sky_mask(source)
-warm = graph.color_grade(source, look="warm")
-cool = graph.color_grade(source, look="cool")
-mixed = graph.blend(warm, cool, mask=sky, mode="normal", opacity=0.8)
+highlights = graph.luminance_range_mask(
+    source,
+    low_ev=0.5,
+    high_ev=6.0,
+    feather_ev=0.4,
+)
+darker = graph.exposure(source, ev=-0.5)
+mixed = graph.blend(source, darker, highlights)
 ```
 
-This example uses a semantic mask node for illustration. The graph contract does
-not depend on the availability of a particular model or segmentation backend.
+`luminance_range_mask` currently uses Rec.2020 luminance relative to linear
+middle gray. The `Mask` handle can only be used by mask-consuming nodes such as
+`blend`; passing it as an image is rejected. Geometric, imported, and semantic
+mask generators fit the same typed-port contract when implemented.
 
 ## 7. Rendering
 

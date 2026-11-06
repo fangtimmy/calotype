@@ -109,6 +109,23 @@ def test_invalid_graph_inputs_fail_at_the_boundary() -> None:
     with pytest.raises(ValueError, match="strength"):
         graph.three_way_grade(source, shadows_strength=1.1)
 
+    with pytest.raises(ValueError, match="low_ev"):
+        graph.luminance_range_mask(source, low_ev=1.0, high_ev=1.0)
+
+    with pytest.raises(ValueError, match="feather_ev"):
+        graph.luminance_range_mask(source, feather_ev=-0.1)
+
+    mismatched = graph.synthetic_pattern(width=16, height=12)
+    mask = graph.luminance_range_mask(source)
+    with pytest.raises(ValueError, match="dimensions"):
+        graph.blend(source, mismatched, mask)
+
+    other_graph = ct.Graph()
+    other_source = other_graph.synthetic_pattern(width=32, height=24)
+    other_mask = other_graph.luminance_range_mask(other_source)
+    with pytest.raises(ValueError, match="different graph"):
+        graph.blend(source, source, other_mask)
+
     with pytest.raises(ValueError, match="hue_range"):
         graph.selective_color(source, hue=120.0, hue_range=400.0)
 
@@ -249,6 +266,33 @@ def test_three_way_grade_identity_and_tonal_isolation() -> None:
         assert np.array_equal(midtone_rgb[10, 4], neutral_rgb[10, 4])
         assert not np.array_equal(midtone_rgb[10, 100], neutral_rgb[10, 100])
         assert np.array_equal(midtone_rgb[10, 315], neutral_rgb[10, 315])
+
+
+def test_luminance_mask_blends_selected_tones() -> None:
+    with ct.Engine() as engine:
+        graph = ct.Graph()
+        source = graph.synthetic_pattern(width=320, height=200)
+        adjusted = graph.exposure(source, ev=1.0)
+        full_mask = graph.luminance_range_mask(source, low_ev=-30.0, high_ev=30.0, feather_ev=0.0)
+        empty_mask = graph.luminance_range_mask(source, low_ev=8.0, high_ev=9.0, feather_ev=0.0)
+        selected_mask = graph.luminance_range_mask(
+            source, low_ev=-2.5, high_ev=-0.5, feather_ev=0.25
+        )
+
+        neutral = engine.render(graph.output(source))
+        bright = engine.render(graph.output(adjusted))
+        full = engine.render(graph.output(graph.blend(source, adjusted, full_mask)))
+        empty = engine.render(graph.output(graph.blend(source, adjusted, empty_mask)))
+        selected = engine.render(graph.output(graph.blend(source, adjusted, selected_mask)))
+
+        neutral_rgb = neutral.to_numpy()
+        bright_rgb = bright.to_numpy()
+        selected_rgb = selected.to_numpy()
+        assert np.array_equal(full.to_numpy(), bright_rgb)
+        assert np.array_equal(empty.to_numpy(), neutral_rgb)
+        assert not np.array_equal(selected_rgb[10, 26], neutral_rgb[10, 26])
+        assert np.array_equal(selected_rgb[10, 160], neutral_rgb[10, 160])
+        assert repr(selected_mask) == "<calotype.Mask>"
 
 
 def test_selective_color_preserves_identity_and_alters_selected_hue(tmp_path: Path) -> None:

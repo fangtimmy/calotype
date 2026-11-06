@@ -54,6 +54,15 @@ class Graph:
         highlights_hue: float = 0.0,
         highlights_strength: float = 0.0,
     ) -> Node: ...
+    def luminance_range_mask(
+        self,
+        image: Node,
+        *,
+        low_ev: float = -4.0,
+        high_ev: float = 2.0,
+        feather_ev: float = 0.5,
+    ) -> Mask: ...
+    def blend(self, base: Node, adjusted: Node, mask: Mask) -> Node: ...
     def selective_color(
         self,
         image: Node,
@@ -88,6 +97,7 @@ class Photo:
     def metadata(self) -> dict[str, str]: ...
 
 class Node: ...
+class Mask: ...
 
 class RenderResult:
     @property

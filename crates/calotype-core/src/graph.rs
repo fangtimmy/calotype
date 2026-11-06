@@ -8,6 +8,15 @@ use crate::{Error, Result};
 pub type NodeId = u32;
 pub const MAX_TONE_CURVE_POINTS: usize = 16;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MaskId(NodeId);
+
+impl MaskId {
+    pub(crate) fn node_id(self) -> NodeId {
+        self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct SelectiveColorSettings {
     pub hue: f32,
@@ -35,6 +44,13 @@ pub struct ThreeWayGradeSettings {
     pub shadows: ColorWheelSettings,
     pub midtones: ColorWheelSettings,
     pub highlights: ColorWheelSettings,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct LuminanceRangeMaskSettings {
+    pub low_ev: f32,
+    pub high_ev: f32,
+    pub feather_ev: f32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -95,9 +111,18 @@ pub(crate) enum Node {
         input: NodeId,
         settings: ThreeWayGradeSettings,
     },
+    Blend {
+        base: NodeId,
+        adjusted: NodeId,
+        mask: MaskId,
+    },
     SelectiveColor {
         input: NodeId,
         settings: SelectiveColorSettings,
+    },
+    LuminanceRangeMask {
+        input: NodeId,
+        settings: LuminanceRangeMaskSettings,
     },
     Output {
         input: NodeId,
@@ -117,6 +142,7 @@ impl Node {
                 | Self::LogToneCurve { .. }
                 | Self::BlackWhitePoint { .. }
                 | Self::ThreeWayGrade { .. }
+                | Self::Blend { .. }
                 | Self::SelectiveColor { .. }
         )
     }
@@ -226,6 +252,39 @@ impl Graph {
         Ok(self.push(Node::ThreeWayGrade { input, settings }))
     }
 
+    pub fn luminance_range_mask(
+        &mut self,
+        input: NodeId,
+        settings: LuminanceRangeMaskSettings,
+    ) -> Result<MaskId> {
+        self.require_image(input)?;
+        validate_luminance_range_mask(settings)?;
+        Ok(MaskId(
+            self.push(Node::LuminanceRangeMask { input, settings }),
+        ))
+    }
+
+    pub fn blend(&mut self, base: NodeId, adjusted: NodeId, mask: MaskId) -> Result<NodeId> {
+        self.require_image(base)?;
+        self.require_image(adjusted)?;
+        let dimensions = self.image_dimensions(base)?;
+        if self.image_dimensions(adjusted)? != dimensions {
+            return Err(Error::graph(
+                "masked blend image branches must have matching dimensions",
+            ));
+        }
+        if self.mask_dimensions(mask)? != dimensions {
+            return Err(Error::graph(
+                "mask dimensions must match the masked blend images",
+            ));
+        }
+        Ok(self.push(Node::Blend {
+            base,
+            adjusted,
+            mask,
+        }))
+    }
+
     pub fn selective_color(
         &mut self,
         input: NodeId,
@@ -265,9 +324,23 @@ impl Graph {
             | Node::LogToneCurve { input, .. }
             | Node::BlackWhitePoint { input, .. }
             | Node::ThreeWayGrade { input, .. }
+            | Node::Blend { base: input, .. }
             | Node::SelectiveColor { input, .. } => self.image_dimensions(*input),
+            Node::LuminanceRangeMask { .. } => Err(Error::graph(format!(
+                "mask node {id} cannot be used as an image input"
+            ))),
             Node::Output { .. } => Err(Error::graph(format!(
                 "output node {id} cannot be used as an image input"
+            ))),
+        }
+    }
+
+    pub(crate) fn mask_dimensions(&self, id: MaskId) -> Result<(u32, u32)> {
+        match self.node(id.node_id())? {
+            Node::LuminanceRangeMask { input, .. } => self.image_dimensions(*input),
+            _ => Err(Error::graph(format!(
+                "node {} is not a mask node",
+                id.node_id()
             ))),
         }
     }
@@ -285,6 +358,23 @@ impl Graph {
         self.nodes.push(node);
         id
     }
+}
+
+fn validate_luminance_range_mask(settings: LuminanceRangeMaskSettings) -> Result<()> {
+    if !settings.low_ev.is_finite() || !settings.high_ev.is_finite() {
+        return Err(Error::graph("luminance mask EV bounds must be finite"));
+    }
+    if settings.low_ev >= settings.high_ev {
+        return Err(Error::graph(
+            "luminance mask low_ev must be less than high_ev",
+        ));
+    }
+    if !settings.feather_ev.is_finite() || settings.feather_ev < 0.0 {
+        return Err(Error::graph(
+            "luminance mask feather_ev must be finite and nonnegative",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_color_wheel(wheel: ColorWheelSettings) -> Result<()> {

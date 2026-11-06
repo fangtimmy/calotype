@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use calotype_core::{
     BlackWhitePointSettings, ColorSpace, ColorWheelSettings, Engine as CoreEngine, Frame,
-    FrameStats, Graph as CoreGraph, NodeId, Photo as CorePhoto, SelectiveColorSettings,
-    ThreeWayGradeSettings,
+    FrameStats, Graph as CoreGraph, LuminanceRangeMaskSettings, MaskId, NodeId, Photo as CorePhoto,
+    SelectiveColorSettings, ThreeWayGradeSettings,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -262,6 +262,44 @@ impl Graph {
         Ok(self.node(id))
     }
 
+    #[pyo3(signature = (image, *, low_ev=-4.0, high_ev=2.0, feather_ev=0.5))]
+    fn luminance_range_mask(
+        &self,
+        image: &Node,
+        low_ev: f32,
+        high_ev: f32,
+        feather_ev: f32,
+    ) -> PyResult<Mask> {
+        self.ensure_same_graph(image)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .luminance_range_mask(
+                image.id,
+                LuminanceRangeMaskSettings {
+                    low_ev,
+                    high_ev,
+                    feather_ev,
+                },
+            )
+            .map_err(to_value_error)?;
+        Ok(self.mask(id))
+    }
+
+    fn blend(&self, base: &Node, adjusted: &Node, mask: &Mask) -> PyResult<Node> {
+        self.ensure_same_graph(base)?;
+        self.ensure_same_graph(adjusted)?;
+        self.ensure_same_mask(mask)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .blend(base.id, adjusted.id, mask.id)
+            .map_err(to_value_error)?;
+        Ok(self.node(id))
+    }
+
     #[pyo3(signature = (
         image,
         *,
@@ -325,12 +363,27 @@ impl Graph {
         }
     }
 
+    fn mask(&self, id: MaskId) -> Mask {
+        Mask {
+            graph: Arc::clone(&self.inner),
+            id,
+        }
+    }
+
     fn ensure_same_graph(&self, node: &Node) -> PyResult<()> {
-        if Arc::ptr_eq(&self.inner, &node.graph) {
+        self.ensure_graph(&node.graph)
+    }
+
+    fn ensure_same_mask(&self, mask: &Mask) -> PyResult<()> {
+        self.ensure_graph(&mask.graph)
+    }
+
+    fn ensure_graph(&self, graph: &Arc<Mutex<CoreGraph>>) -> PyResult<()> {
+        if Arc::ptr_eq(&self.inner, graph) {
             Ok(())
         } else {
             Err(PyValueError::new_err(
-                "node belongs to a different graph instance",
+                "object belongs to a different graph instance",
             ))
         }
     }
@@ -429,6 +482,19 @@ struct Node {
 impl Node {
     fn __repr__(&self) -> String {
         format!("<calotype.Node id={}>", self.id)
+    }
+}
+
+#[pyclass(module = "calotype._native")]
+struct Mask {
+    graph: Arc<Mutex<CoreGraph>>,
+    id: MaskId,
+}
+
+#[pymethods]
+impl Mask {
+    fn __repr__(&self) -> String {
+        "<calotype.Mask>".to_string()
     }
 }
 
@@ -557,6 +623,7 @@ impl Statistics {
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Engine>()?;
     module.add_class::<Graph>()?;
+    module.add_class::<Mask>()?;
     module.add_class::<Node>()?;
     module.add_class::<Photo>()?;
     module.add_class::<RenderResult>()?;

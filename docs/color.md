@@ -202,6 +202,18 @@ Masks and alpha are scalar data:
 Masks never inherit a color space merely because they share an array layout with
 image channels.
 
+The initial `luminance_range_mask` evaluates Rec.2020 luminance in stops relative
+to linear middle gray `0.18`. Values inside the `low_ev..high_ev` interval receive
+weight one. `feather_ev` creates smooth transitions below the low bound and above
+the high bound; zero feather produces hard boundaries. The mask is stored as
+scalar GPU data and is never passed through an image transfer function.
+
+`blend` mixes two image branches using that scalar weight. A zero mask returns
+the base branch exactly, a one mask returns the adjusted branch exactly, and
+intermediate weights mix both RGBA values. Mask and image dimensions must match.
+Shared image branches are cached for one render evaluation so a local adjustment
+does not recompute its common base.
+
 ## 8. Output
 
 Output nodes choose:
