@@ -8231,61 +8231,64 @@ mod tests {
         const LEAF_CHANGE_BUDGET_MS: f64 = 50.0;
 
         let engine = Engine::new().unwrap();
-        let mut graph = Graph::new();
-        let source = graph.synthetic_pattern(2048, 1365).unwrap();
-        let mut image = graph.blacks(source, -0.35).unwrap();
-        image = graph.shadows(image, 0.45).unwrap();
-        image = graph.highlights(image, -0.25).unwrap();
-        image = graph.whites(image, 0.2).unwrap();
-        image = graph
-            .rgb_curve(
-                image,
-                RgbCurveSettings {
-                    red: vec![(0.0, 0.0), (0.5, 0.53), (1.0, 1.04)],
-                    green: vec![(0.0, 0.0), (0.5, 0.51), (1.0, 1.02)],
-                    blue: vec![(0.0, 0.01), (0.5, 0.49), (1.0, 0.98)],
-                },
-            )
-            .unwrap();
-        image = graph
-            .oklch_adjust(
-                image,
-                OklchAdjustSettings {
-                    hue_shift: 6.0,
-                    chroma_scale: 1.04,
-                    lightness_offset: 0.005,
-                },
-            )
-            .unwrap();
-        image = graph
-            .hue_bands(
-                image,
-                std::array::from_fn(|index| HueBandSettings {
-                    hue_shift: index as f32 - 3.5,
-                    chroma_scale: 1.0 + index as f32 * 0.005,
-                    lightness_offset: 0.0,
-                }),
-            )
-            .unwrap();
-        image = graph
-            .black_white_mix(
-                image,
-                BlackWhiteMixSettings {
-                    weights: [0.2, 0.6, 0.2],
-                },
-            )
-            .unwrap();
-        image = graph.exposure(image, 0.15).unwrap();
-        let output = graph.output(image, ColorSpace::Srgb).unwrap();
+        let build = |blacks_amount: f32| {
+            let mut graph = Graph::new();
+            let source = graph.synthetic_pattern(2048, 1365).unwrap();
+            let mut image = graph.blacks(source, blacks_amount).unwrap();
+            image = graph.shadows(image, 0.45).unwrap();
+            image = graph.highlights(image, -0.25).unwrap();
+            image = graph.whites(image, 0.2).unwrap();
+            image = graph
+                .rgb_curve(
+                    image,
+                    RgbCurveSettings {
+                        red: vec![(0.0, 0.0), (0.5, 0.53), (1.0, 1.04)],
+                        green: vec![(0.0, 0.0), (0.5, 0.51), (1.0, 1.02)],
+                        blue: vec![(0.0, 0.01), (0.5, 0.49), (1.0, 0.98)],
+                    },
+                )
+                .unwrap();
+            image = graph
+                .oklch_adjust(
+                    image,
+                    OklchAdjustSettings {
+                        hue_shift: 6.0,
+                        chroma_scale: 1.04,
+                        lightness_offset: 0.005,
+                    },
+                )
+                .unwrap();
+            image = graph
+                .hue_bands(
+                    image,
+                    std::array::from_fn(|index| HueBandSettings {
+                        hue_shift: index as f32 - 3.5,
+                        chroma_scale: 1.0 + index as f32 * 0.005,
+                        lightness_offset: 0.0,
+                    }),
+                )
+                .unwrap();
+            image = graph
+                .black_white_mix(
+                    image,
+                    BlackWhiteMixSettings {
+                        weights: [0.2, 0.6, 0.2],
+                    },
+                )
+                .unwrap();
+            image = graph.exposure(image, 0.15).unwrap();
+            let output = graph.output(image, ColorSpace::Srgb).unwrap();
+            (graph, source, output)
+        };
 
-        let _warmup = engine
-            .render_with_cache(&graph, output, None, false)
-            .unwrap();
+        let (mut graph, source, output) = build(-0.35);
+        let _warmup = engine.render(&graph, output, None).unwrap();
         let mut cache_miss_samples = Vec::with_capacity(RUNS);
         let mut cache_miss_diagnostics = None;
-        for _ in 0..RUNS {
+        for index in 0..RUNS {
+            let (cache_miss_graph, _, cache_miss_output) = build(-0.36 - index as f32 * 0.01);
             let frame = engine
-                .render_with_cache(&graph, output, None, false)
+                .render(&cache_miss_graph, cache_miss_output, None)
                 .unwrap();
             cache_miss_samples.push(frame.render_time_ms());
             cache_miss_diagnostics = Some(benchmark_cache_diagnostics(&frame));

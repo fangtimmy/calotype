@@ -477,8 +477,8 @@ nodes. It discards one pipeline-compilation warmup, takes seven-run medians, and
 records adapter, backend, dimensions, graph shape, and cache diagnostics. The
 three measurements are deliberately separate:
 
-- Full graph execution with lookup and insertion disabled, including source
-  upload, output encoding, and readback: budget under `100 ms`.
+- Full cache-miss graph execution with a warm source entry, fresh grading/output
+  keys, output encoding, and readback: budget under `100 ms`.
 - A new single-leaf node sharing an already cached upstream branch: budget under
   `50 ms`.
 - A repeated unchanged output served by the encoded-output cache: recorded for
