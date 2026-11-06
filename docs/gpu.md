@@ -129,10 +129,16 @@ buffers; WGSL evaluates their ordered coverage without a CPU mask texture.
 The normalized Gaussian weights live in a read-only storage buffer, and the
 shader clamps out-of-image samples to the nearest edge. Inversion of the blur
 input is fused into the final vertical pass, avoiding an extra mask texture.
-For future tiled execution, mask blur requires a halo of
-`ceil(3 * sigma_pixels)` pixels on every side of a tile. Fetching only the tile
-without that halo would darken edges and would not be equivalent to full-frame
-rendering.
+Each pass is divided into non-overlapping output tiles, while the shader's
+logical source region includes a halo of `ceil(3 * sigma_pixels)` pixels on
+every side. Tile source regions therefore overlap and contain every sample
+needed by the output. Sampling is clamped to the global image bounds, not to the
+unexpanded tile, so image-edge behavior matches full-frame rendering.
+
+This first tiled mask path still allocates full-frame mask textures; it
+establishes tile scheduling and halo correctness before tile-local storage is
+introduced. Future tile-local resources must preserve the same source regions
+and global coordinate mapping.
 
 Resource aliasing and buffer/texture reuse are allowed only when lifetimes are
 proven disjoint.
@@ -153,6 +159,11 @@ The scheduler selects full-frame or tiled rendering from:
 Tiling is a scheduling decision. Tiled and full-frame rendering must produce
 equivalent results within the documented tolerance, including filter halos and
 mask overlaps.
+
+The initial mask-blur implementation uses 1024-pixel output tiles. A tile's
+source rectangle is expanded by the filter radius and clamped to the image.
+Every output pixel is written exactly once. Full-frame rendering remains
+available to tests as the equivalence reference.
 
 Nodes with neighborhood operations declare their halo requirements. The graph
 compiler uses that information to calculate tile overlap.

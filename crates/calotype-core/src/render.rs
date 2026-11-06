@@ -20,6 +20,7 @@ use crate::source::synthetic_pattern;
 use crate::{Error, Result};
 
 const COPY_ROW_ALIGNMENT: u32 = 256;
+const DEFAULT_MASK_TILE_SIZE: u32 = 1024;
 
 #[derive(Clone, Debug)]
 pub struct AdapterInfo {
@@ -325,12 +326,22 @@ impl GpuRenderer {
     }
 
     fn render(&self, graph: &Graph, output: NodeId, long_edge: Option<u32>) -> Result<Frame> {
+        self.render_with_mask_tile_size(graph, output, long_edge, Some(DEFAULT_MASK_TILE_SIZE))
+    }
+
+    fn render_with_mask_tile_size(
+        &self,
+        graph: &Graph,
+        output: NodeId,
+        long_edge: Option<u32>,
+        mask_tile_size: Option<u32>,
+    ) -> Result<Frame> {
         let started = Instant::now();
         let (input, color_space) = graph.output_node(output)?;
         let (source_width, source_height) = graph.image_dimensions(input)?;
         let (width, height) = target_dimensions(source_width, source_height, long_edge)?;
 
-        let mut context = RenderContext::new(graph, input)?;
+        let mut context = RenderContext::new(graph, input, mask_tile_size)?;
         let input_image = self.evaluate_image(&mut context, input)?;
         let output_texture = self.create_output_texture(width, height);
         let output_view = output_texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -568,7 +579,7 @@ impl GpuRenderer {
             }
             Node::MaskBlur { input, settings } => {
                 let (input, invert_input) = self.evaluate_mask_operand(context, *input)?;
-                self.apply_mask_blur(&input, *settings, invert_input)
+                self.apply_mask_blur(&input, *settings, invert_input, context.mask_tile_size)
             }
             Node::MaskInvert { .. } => {
                 return Err(Error::render(
@@ -1301,6 +1312,7 @@ impl GpuRenderer {
         source: &GpuMask,
         settings: MaskBlurSettings,
         invert_input: bool,
+        tile_size: Option<u32>,
     ) -> GpuMask {
         if settings.sigma == 0.0 && !invert_input {
             return source.clone();
@@ -1325,6 +1337,7 @@ impl GpuRenderer {
                 invert_input,
                 radius,
                 &weight_buffer,
+                tile_size,
                 "mask blur identity",
             );
             return destination;
@@ -1339,6 +1352,7 @@ impl GpuRenderer {
             false,
             radius,
             &weight_buffer,
+            tile_size,
             "mask blur horizontal",
         );
         let destination =
@@ -1350,6 +1364,7 @@ impl GpuRenderer {
             invert_input,
             radius,
             &weight_buffer,
+            tile_size,
             "mask blur vertical",
         );
         destination
@@ -1364,55 +1379,81 @@ impl GpuRenderer {
         invert_mask: bool,
         radius: u32,
         weight_buffer: &wgpu::Buffer,
+        tile_size: Option<u32>,
         label: &str,
     ) {
-        let params = MaskBlurParams {
-            radius,
-            invert_mask: u32::from(invert_mask),
-            step,
-        };
-        let param_buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("mask blur parameters"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
         let source_view = source
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let destination_view = destination
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("mask blur bind group"),
-            layout: &self.mask_blur.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&source_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&destination_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: weight_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: param_buffer.as_entire_binding(),
-                },
-            ],
-        });
-        self.dispatch(
-            &self.mask_blur,
-            &bind_group,
+        let tiles = mask_blur_tiles(
             source.width,
             source.height,
-            label,
+            radius,
+            tile_size.unwrap_or(u32::MAX),
         );
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+        let mut param_buffers = Vec::with_capacity(tiles.len());
+        let mut bind_groups = Vec::with_capacity(tiles.len());
+        for tile in tiles {
+            let params = MaskBlurParams {
+                radius,
+                invert_mask: u32::from(invert_mask),
+                step,
+                tile_origin: tile.output_origin,
+                tile_size: tile.output_size,
+                source_min: tile.source_min,
+                source_max: tile.source_max,
+            };
+            let param_buffer = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("mask blur parameters"),
+                    contents: bytemuck::bytes_of(&params),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("mask blur bind group"),
+                layout: &self.mask_blur.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&source_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&destination_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: weight_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: param_buffer.as_entire_binding(),
+                    },
+                ],
+            });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some(label),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.mask_blur.pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                let (x, y) = workgroups(tile.output_size[0], tile.output_size[1], 8, 8);
+                pass.dispatch_workgroups(x, y, 1);
+            }
+            param_buffers.push(param_buffer);
+            bind_groups.push(bind_group);
+        }
+        self.queue.submit(Some(encoder.finish()));
+        drop(bind_groups);
+        drop(param_buffers);
     }
 
     fn apply_mask_combine(
@@ -1758,10 +1799,11 @@ struct RenderContext<'a> {
     shared: HashSet<NodeId>,
     image_cache: HashMap<NodeId, GpuImage>,
     mask_cache: HashMap<NodeId, GpuMask>,
+    mask_tile_size: Option<u32>,
 }
 
 impl<'a> RenderContext<'a> {
-    fn new(graph: &'a Graph, root: NodeId) -> Result<Self> {
+    fn new(graph: &'a Graph, root: NodeId, mask_tile_size: Option<u32>) -> Result<Self> {
         let mut counts = HashMap::new();
         count_node_references(graph, root, &mut counts)?;
         let shared = counts
@@ -1773,6 +1815,7 @@ impl<'a> RenderContext<'a> {
             shared,
             image_cache: HashMap::new(),
             mask_cache: HashMap::new(),
+            mask_tile_size,
         })
     }
 }
@@ -2349,6 +2392,18 @@ struct MaskBlurParams {
     radius: u32,
     invert_mask: u32,
     step: [i32; 2],
+    tile_origin: [u32; 2],
+    tile_size: [u32; 2],
+    source_min: [i32; 2],
+    source_max: [i32; 2],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MaskTile {
+    output_origin: [u32; 2],
+    output_size: [u32; 2],
+    source_min: [i32; 2],
+    source_max: [i32; 2],
 }
 
 #[repr(C)]
@@ -2536,6 +2591,38 @@ fn gaussian_mask_kernel(sigma_pixels: f32) -> (u32, Vec<f32>) {
     (radius, weights)
 }
 
+fn mask_blur_tiles(width: u32, height: u32, radius: u32, tile_size: u32) -> Vec<MaskTile> {
+    assert!(width > 0 && height > 0 && tile_size > 0);
+    let mut tiles = Vec::new();
+    let mut y = 0;
+    while y < height {
+        let tile_height = tile_size.min(height - y);
+        let mut x = 0;
+        while x < width {
+            let tile_width = tile_size.min(width - x);
+            let source_min_x = x.saturating_sub(radius);
+            let source_min_y = y.saturating_sub(radius);
+            let source_max_x = x
+                .saturating_add(tile_width - 1)
+                .saturating_add(radius)
+                .min(width - 1);
+            let source_max_y = y
+                .saturating_add(tile_height - 1)
+                .saturating_add(radius)
+                .min(height - 1);
+            tiles.push(MaskTile {
+                output_origin: [x, y],
+                output_size: [tile_width, tile_height],
+                source_min: [source_min_x as i32, source_min_y as i32],
+                source_max: [source_max_x as i32, source_max_y as i32],
+            });
+            x = x.saturating_add(tile_size);
+        }
+        y = y.saturating_add(tile_size);
+    }
+    tiles
+}
+
 fn extent(width: u32, height: u32) -> wgpu::Extent3d {
     wgpu::Extent3d {
         width,
@@ -2550,7 +2637,7 @@ mod tests {
     use crate::{
         BlackWhitePointSettings, BrushMaskSettings, BrushStroke, ColorRangeMaskSettings,
         ColorSpace, ColorWheelSettings, Graph, LinearGradientMaskSettings,
-        LuminanceRangeMaskSettings, MaskBlurSettings, MaskCombineOp, RadialMaskSettings,
+        LuminanceRangeMaskSettings, MaskBlurSettings, MaskCombineOp, NodeId, RadialMaskSettings,
         SelectiveColorSettings, ThreeWayGradeSettings,
     };
 
@@ -2726,6 +2813,18 @@ mod tests {
         let base = srgb_decode(base[channel]);
         let adjusted = srgb_decode(adjusted[channel]);
         ((srgb_decode(output[channel]) - base) / (adjusted - base)).clamp(0.0, 1.0)
+    }
+
+    fn render_with_mask_tile_size(
+        engine: &Engine,
+        graph: &Graph,
+        output: NodeId,
+        mask_tile_size: Option<u32>,
+    ) -> Frame {
+        engine
+            .renderer
+            .render_with_mask_tile_size(graph, output, None, mask_tile_size)
+            .unwrap()
     }
 
     fn srgb_encode(value: f32) -> u8 {
@@ -3145,6 +3244,58 @@ mod tests {
             graph.mask_dimensions(blurred).unwrap(),
             graph.mask_dimensions(mask).unwrap()
         );
+    }
+
+    #[test]
+    fn mask_blur_tile_plan_covers_output_without_overlap_and_adds_halo() {
+        let tiles = super::mask_blur_tiles(10, 8, 2, 4);
+        assert_eq!(tiles.len(), 6);
+        assert_eq!(
+            tiles[0],
+            super::MaskTile {
+                output_origin: [0, 0],
+                output_size: [4, 4],
+                source_min: [0, 0],
+                source_max: [5, 5],
+            }
+        );
+        assert_eq!(
+            tiles[1],
+            super::MaskTile {
+                output_origin: [4, 0],
+                output_size: [4, 4],
+                source_min: [2, 0],
+                source_max: [9, 5],
+            }
+        );
+
+        let mut covered = vec![0_u8; 10 * 8];
+        for tile in tiles {
+            assert_eq!(
+                tile.source_min[0],
+                (tile.output_origin[0] as i32 - 2).max(0)
+            );
+            assert_eq!(
+                tile.source_min[1],
+                (tile.output_origin[1] as i32 - 2).max(0)
+            );
+            assert_eq!(
+                tile.source_max[0],
+                (tile.output_origin[0] + tile.output_size[0] + 1).min(9) as i32
+            );
+            assert_eq!(
+                tile.source_max[1],
+                (tile.output_origin[1] + tile.output_size[1] + 1).min(7) as i32
+            );
+            for y in tile.output_origin[1]..tile.output_origin[1] + tile.output_size[1] {
+                for x in tile.output_origin[0]..tile.output_origin[0] + tile.output_size[0] {
+                    let index = y as usize * 10 + x as usize;
+                    assert_eq!(covered[index], 0);
+                    covered[index] = 1;
+                }
+            }
+        }
+        assert!(covered.into_iter().all(|value| value == 1));
     }
 
     #[test]
@@ -3584,6 +3735,74 @@ mod tests {
             blend_coverage(&neutral, &adjusted, &blurred_impulse, 306, 200)
                 > blend_coverage(&neutral, &adjusted, &impulse, 306, 200)
         );
+    }
+
+    #[test]
+    fn mask_blur_tiled_matches_full_frame_at_boundaries_inversion_and_composition() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(320, 200).unwrap();
+        let adjusted = graph.exposure(source, 1.0).unwrap();
+        let edge_impulse = graph
+            .brush_mask(
+                source,
+                BrushMaskSettings {
+                    strokes: vec![BrushStroke {
+                        points: vec![[0.97, 0.52]],
+                        radius: 0.018,
+                        hardness: 1.0,
+                        flow: 1.0,
+                        erase: false,
+                    }],
+                },
+            )
+            .unwrap();
+        let blurred = graph
+            .blur_mask(edge_impulse, MaskBlurSettings { sigma: 0.02 })
+            .unwrap();
+        let inverted = graph.invert_mask(blurred).unwrap();
+        let radial = graph
+            .radial_mask(
+                source,
+                RadialMaskSettings {
+                    center_x: 0.9,
+                    center_y: 0.52,
+                    radius_x: 0.35,
+                    radius_y: 0.35,
+                    feather: 0.2,
+                },
+            )
+            .unwrap();
+        let composed = graph
+            .combine_masks(blurred, radial, MaskCombineOp::Multiply)
+            .unwrap();
+        let full = graph
+            .brush_mask(
+                source,
+                BrushMaskSettings {
+                    strokes: vec![BrushStroke {
+                        points: vec![[0.5, 0.5]],
+                        radius: 4.0,
+                        hardness: 1.0,
+                        flow: 1.0,
+                        erase: false,
+                    }],
+                },
+            )
+            .unwrap();
+        let blurred_full = graph
+            .blur_mask(full, MaskBlurSettings { sigma: 0.015 })
+            .unwrap();
+
+        let outputs = [blurred, inverted, composed, blurred_full].map(|mask| {
+            let node = graph.blend(source, adjusted, mask).unwrap();
+            graph.output(node, ColorSpace::Srgb).unwrap()
+        });
+        for output in outputs {
+            let full_frame = render_with_mask_tile_size(&engine, &graph, output, None);
+            let tiled = render_with_mask_tile_size(&engine, &graph, output, Some(61));
+            assert_eq!(tiled.pixels, full_frame.pixels);
+        }
     }
 
     #[test]

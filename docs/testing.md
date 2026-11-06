@@ -42,6 +42,9 @@ Cover:
 - Brush stroke geometry, feathering, overlap, and erase order.
 - Mask blur identity, impulse response, constant-field preservation, and edge
   behavior.
+- Non-overlapping mask tile coverage and source-region halo expansion.
+- Full-frame versus tiled mask blur for constant fields, impulses, image
+  boundaries, inversion, and mask composition.
 - Tile halo calculations.
 - Serialization and canonical hashing.
 - Error classification.
