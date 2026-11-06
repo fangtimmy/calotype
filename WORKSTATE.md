@@ -2,7 +2,7 @@
 
 Updated: 2026-11-06
 Branch: `rewrite/rust-core`
-Latest feature commit: `c068c64 feat: add scene-linear black and white point node`
+Latest feature commit: `4dd18e9 feat: add three-way color grading node`
 
 ## Objective
 
@@ -21,13 +21,18 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 - No code batch is in progress.
 - Implemented: RAW ingestion, white balance, exposure, saturation,
   scene-linear black/white point, log-luminance contrast, log-luminance tone
-  curve, OKLCh selective color, sRGB/Display P3 export, render analysis, a
-  bounded diagnostic RGB view, and a one-image decoded-source cache.
+  curve, OKLCh selective color, three-way color grading, sRGB/Display P3 export,
+  render analysis, a bounded diagnostic RGB view, and a one-image decoded-source
+  cache.
 - Black/white point maps Rec.2020 luminance through an explicit scene-linear
   interval. Values below the black point become zero, the white point maps to
   one, and highlights above it remain above one for later graph nodes. RGB is
   scaled by the luminance ratio, and `black_point=0, white_point=1` is an exact
   pass-through.
+- Three-way grading uses smooth, normalized log-luminance weights for shadows,
+  midtones, and highlights. Each wheel adds a bounded OKLab chroma vector at
+  constant OKLab lightness, and overlapping wheels blend their tint directions.
+  Zero-strength wheels are an exact pass-through.
 - Selective color converts Rec.2020 linear input to OKLab on the GPU, selects a
   circular OKLCh hue band with feathering and near-neutral suppression, and
   applies weighted hue, chroma, and lightness changes. Pixels outside the
@@ -45,15 +50,15 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 
 ## Next Batch
 
-Add three-way color grading:
+Start the mask foundation for local adjustments:
 
-1. Define overlapping shadow, midtone, and highlight weights from Rec.2020
-   luminance without introducing fixed stage boundaries.
-2. Apply hue-and-chroma offsets in a perceptual space while preserving neutrals
-   and exact identity at zero.
-3. Validate isolated tonal ranges, overlap behavior, graph composition, and a
-   real RAW render.
-4. Measure preview overhead and update the Python stub and color/API docs.
+1. Add an explicitly typed scalar mask output, starting with a luminance range
+   mask rather than making masks an untyped image convention.
+2. Add a masked blend node that combines two image branches with the same
+   dimensions and preserves alpha independently of color.
+3. Validate identity/full mask boundaries, partial blending, graph composition,
+   and a real RAW local adjustment.
+4. Measure preview overhead and update the Python stub and mask/API docs.
 
 ## Verification
 
@@ -71,7 +76,7 @@ uv run pytest -q
 
 Latest batch verification:
 
-- All Rust, Clippy, Ruff, and pytest gates pass: 19 Rust tests, 11 Python tests.
+- All Rust, Clippy, Ruff, and pytest gates pass: 20 Rust tests, 12 Python tests.
 - Release wheel builds for abi3 Python >= 3.10 and declares `numpy>=2.0`.
 - Real RAW: Sony ILCE-7CM2 `DSC00971.ARW`, 3072x4608. Selected green foliage
   shifted toward yellow-green while sky, clouds, and neutral stone stayed stable.
@@ -88,6 +93,10 @@ Latest batch verification:
   `0.1385` to `0.1396`, low clipping from `0.0035%` to `4.48%`, and left high
   clipping at `0.0075%`. The 2K preview chain median changed from `64.41 ms` to
   `68.95 ms`, a `4.54 ms` node overhead.
+- Teal-shadow/warm-highlight three-way grading (`0.35/0.25` strengths) changed
+  full-frame mean luminance from `0.1403` to `0.1405`, low clipping from `3.24%`
+  to `3.85%`, and left high clipping at `0.01%`. The 2K preview chain median
+  changed from `58.50 ms` to `67.74 ms`, a `9.24 ms` node overhead.
 
 Also render a real RAW sample and validate the exported ICC profile for every
 batch.
