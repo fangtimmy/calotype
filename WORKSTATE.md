@@ -2,7 +2,7 @@
 
 Updated: 2026-11-06
 Branch: `rewrite/rust-core`
-Latest feature commit: `fa31e1d feat: add color range masks and mask inversion`
+Latest feature commit: `7a4fec5 perf: use single-channel masks and fuse mask consumers`
 
 ## Objective
 
@@ -56,13 +56,18 @@ Iterate toward a general, cross-platform professional RAW grading engine:
   unstable color selection. Hue, chroma, and tone ranges each have independent
   feathering.
 - `invert_mask` is a typed one-input mask node computing `1 - coverage`. It can
-  feed mask combination or blending and participates in the same shared-branch
-  cache and dimension validation.
+  feed mask combination or blending. Renderer lowering folds inversion into the
+  consuming operation, cancels consecutive inversions, and avoids materializing
+  an inverted mask texture.
+- Every typed mask is stored as scalar `R32Float` GPU data; color image branches
+  remain `RGBA32Float`. Mask and image caches are separate, while matching-size
+  and boundary validation remain at graph construction.
 - Masked blending mixes two dimension-matched image branches using the typed
   scalar mask. A zero mask is exactly the base branch, a one mask is exactly the
   adjusted branch, and alpha is mixed independently of color. Shared graph
   branches are evaluated and cached once per render, avoiding repeated common
-  base chains in local-adjustment DAGs.
+  base chains in local-adjustment DAGs. When the adjusted branch is an exposure
+  of the blend base, both operations lower to one masked-exposure pass.
 - `RenderResult.stats` lazily summarizes the existing encoded output readback:
   per-channel range, low/high RGB channel clipping percentages, and mean
   Rec.2020 luminance. Statistics describe output-referred pixels after clipping,
@@ -76,17 +81,18 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 
 ## Next Batch
 
-Reduce local-mask overhead before adding more qualifier types:
+Add a typed brush mask as the next local-adjustment primitive:
 
-1. Profile the current base, mask-generation, combination, inversion, exposure,
-   and blend stages separately to identify submission versus bandwidth cost.
-2. Store typed masks in a single-channel GPU format end-to-end while keeping RGB
-   image branches in `RGBA32Float`; avoid changing mask arithmetic or validation.
-3. Remove avoidable standalone mask passes where a consumer can apply the same
-   scalar operation without changing graph semantics.
-4. Re-render the real RAW reference at full resolution, compare the affected
-   pixels against the current artifacts, and benchmark paired 2K renders before
-   accepting the optimization.
+1. Define serializable stroke geometry in the Rust graph using normalized,
+   upright-image coordinates and explicit radius, hardness, flow, and erase
+   semantics.
+2. Rasterize stroke coverage in WGSL from graph parameters; Python remains a
+   thin API that supplies values and never evaluates or transports mask pixels.
+3. Compose brush coverage through the existing typed mask operations, inversion,
+   blending, and cache paths.
+4. Validate stroke boundaries, zero-flow identity, overlapping/erase behavior,
+   and combined masks with synthetic tests, then repeat the real-RAW and
+   warm-cache performance checks.
 
 ## Verification
 
@@ -104,7 +110,7 @@ uv run pytest -q
 
 Latest batch verification:
 
-- All Rust, Clippy, Ruff, and pytest gates pass: 29 Rust tests, 15 Python tests.
+- All Rust, Clippy, Ruff, and pytest gates pass: 30 Rust tests, 15 Python tests.
 - Release wheel builds for abi3 Python >= 3.10 and declares `numpy>=2.0`.
 - Real RAW: Sony ILCE-7CM2 `DSC00971.ARW`, 3072x4608. The base used
   `5600 K / +4` white balance, `+0.7 EV` exposure, black/white point, contrast,
@@ -114,14 +120,19 @@ Latest batch verification:
   gradient and `-4..+1 EV` luminance range for `+0.35 EV` on the structures.
 - Full-resolution mean output luminance changed from `0.1870` to `0.1920`; low
   and high clipping both remained at `0.02%`.
-- Apple M4 Pro / Metal, warm decoded-source cache, 21 paired 2K-long-edge
-  samples: base median `64.75 ms`, combined local-adjustment median `153.47 ms`,
-  and `88.72 ms` measured overhead. This regression is the next optimization
-  target rather than an accepted interactive endpoint.
+- The optimized full-resolution Display P3 JPEG is pixel-identical to
+  `artifacts/color-range-masks/local-display-p3.jpg` at the same quality:
+  ImageMagick `AE 0`, `PAE 0`, `RMSE 0`.
+- Apple M4 Pro / Metal, warm decoded-source cache, 25 paired 2K-long-edge
+  samples: base median `51.98 ms`, sky-local median `68.46 ms`, and full
+  local-adjustment median `82.17 ms`. The measured full-chain overhead is
+  `30.19 ms`, down from the pre-fusion full-chain median of `105.86 ms`.
 - Exported Display P3 JPEGs contain an ICC profile identified as `Display P3`.
 - Comparison artifacts (gitignored):
   `artifacts/color-range-masks/base-display-p3.jpg` and
-  `artifacts/color-range-masks/local-display-p3.jpg`.
+  `artifacts/color-range-masks/local-display-p3.jpg`;
+  `artifacts/mask-optimization/local-fused-display-p3.jpg` is the optimized
+  full-resolution output.
 
 Also render a real RAW sample and validate the exported ICC profile for every
 batch.
