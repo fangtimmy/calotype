@@ -2,7 +2,7 @@
 
 Updated: 2026-11-06
 Branch: `rewrite/rust-core`
-Latest feature commit: `6dc32a2 feat: add typed mask blur`
+Latest feature commit: `3817617 feat: tile mask blur execution`
 
 ## Objective
 
@@ -69,6 +69,13 @@ Iterate toward a general, cross-platform professional RAW grading engine:
   to the image edge, preserving constant full and empty masks at boundaries.
   Input inversion is fused into the final pass, so
   `blur(1 - coverage) = 1 - blur(coverage)` without an extra texture.
+- Mask blur passes execute as non-overlapping 1024-pixel output tiles by
+  default. Each tile's source rectangle expands by the blur radius on every side
+  and clamps to image bounds, so adjacent tiles fetch overlapping halo regions
+  without double-writing output pixels. All tile dispatches for a pass are
+  submitted in one command buffer. Full-frame scheduling remains available as
+  the internal equivalence reference. This first step still allocates
+  full-frame mask textures; tile-local storage is not implemented yet.
 - `invert_mask` is a typed one-input mask node computing `1 - coverage`. It can
   feed mask combination or blending. Renderer lowering folds inversion into the
   consuming operation, cancels consecutive inversions, and avoids materializing
@@ -95,16 +102,16 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 
 ## Next Batch
 
-Turn the neighborhood-filter contract into execution infrastructure:
+Move tiled mask execution from scheduling to bounded storage:
 
-1. Represent a mask-blur halo of `ceil(3 * sigma_pixels)` explicitly in render
-   planning rather than only in documentation.
-2. Add a tiled mask execution path that fetches overlapping source regions and
-   writes non-overlapping output tiles.
-3. Prove full-frame/tiled equivalence for constant fields, impulses, image
-   boundaries, inversion, and mask composition.
-4. Validate a tiled large-image path on real RAW and paired 2K performance before
-   accepting the scheduler.
+1. Allocate each blur tile's intermediate `R32Float` storage locally, including
+   the vertical halo needed by the second separable pass.
+2. Map local tile coordinates back to the global image so edge clamping,
+   inversion, and composition remain identical to full-frame rendering.
+3. Add a mask-work memory budget and deterministic tile-size selection, with
+   equivalence tests across reduced tile sizes and image dimensions.
+4. Validate memory accounting, real RAW output, and paired 2K performance before
+   accepting tile-local resources.
 
 ## Verification
 
@@ -122,29 +129,25 @@ uv run pytest -q
 
 Latest batch verification:
 
-- All Rust, Clippy, Ruff, and pytest gates pass: 37 Rust tests, 17 Python tests.
+- All Rust, Clippy, Ruff, and pytest gates pass: 39 Rust tests, 17 Python tests.
 - Release wheel builds for abi3 Python >= 3.10 and declares `numpy>=2.0`.
 - Real RAW: Sony ILCE-7CM2 `DSC00971.ARW`, 3072x4608. The base used
   `5600 K / +4` white balance, `+0.7 EV` exposure, black/white point, contrast,
   and saturation. A five-point brush mask used radius `0.085`, hardness `0.55`,
   and flow `0.85` for a `-0.65 EV` local adjustment; its blur used sigma `0.006`,
-  or about `18.4 px` on the 3072-pixel short edge.
-- At full resolution, `sigma=0` matched the unblurred brush output exactly:
-  identical SHA-256 and ImageMagick `AE 0`, `PAE 0`, `RMSE 0`.
-- The blurred output changed only the mask transition and had global
-  blurred-vs-direct `RMSE 70.685` (`0.00107858` normalized). Full-resolution mean
-  luminance was `0.1821425` direct and `0.1821476` blurred; low/high output
-  clipping remained `0.0151%` / `0.0195%`.
+  or about `18.4 px` on the 3072-pixel short edge, and a `56 px` halo radius.
+- The full-resolution image produced 15 non-overlapping output tiles per blur
+  pass. Its decoded pixels matched the previous full-frame reference exactly:
+  ImageMagick `AE 0`, `PAE 0`, `RMSE 0`.
+- Full-resolution output remained 3072x4608 with mean luminance `0.1821` and
+  low/high channel clipping at `0.02%` / `0.02%`.
 - The exported JPEG contains an ICC profile identified as `Display P3`.
 - Apple M4 Pro / Metal, warm decoded-source cache, 21 interleaved paired samples
-  at 2K long edge: base `49.50 ms`, brush-only `59.57 ms`, brush plus blur
-  `86.93 ms`, and blur plus combine plus blend `87.85 ms`.
+  at 2K long edge: base `49.27 ms`, brush-only `60.68 ms`, brush plus blur
+  `87.18 ms`, and blur plus combine plus blend `87.92 ms`.
 - Comparison artifacts (gitignored):
-  `artifacts/mask-blur/direct-display-p3.jpg`,
-  `artifacts/mask-blur/identity-sigma-zero-display-p3.jpg`,
-  `artifacts/mask-blur/blurred-display-p3.jpg`,
-  `artifacts/mask-blur/difference-auto-level.jpg`, and
-  `artifacts/mask-blur/direct-vs-blurred-crop.jpg`.
+  full-frame reference `artifacts/mask-blur/blurred-display-p3.jpg` and tiled
+  output `artifacts/mask-tiling/tiled-blurred-display-p3.jpg`.
 
 Also render a real RAW sample and validate the exported ICC profile for every
 batch.
