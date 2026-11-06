@@ -729,6 +729,12 @@ def test_invalid_graph_inputs_fail_at_the_boundary() -> None:
     with pytest.raises(ValueError, match="contrast amount"):
         graph.contrast(source, amount=1.1)
 
+    for method in (graph.shadows, graph.highlights, graph.whites, graph.blacks):
+        with pytest.raises(ValueError, match="tone-zone amount"):
+            method(source, amount=1.01)
+        with pytest.raises(ValueError, match="tone-zone amount"):
+            method(source, amount=float("nan"))
+
     with pytest.raises(ValueError, match="between 2 and 16"):
         graph.log_tone_curve(source, points=[(0.0, 0.0)])
 
@@ -898,6 +904,35 @@ def test_black_white_point_identity_and_endpoint_mapping() -> None:
         assert black_clipped.stats.low_clipping_percent > neutral_stats.low_clipping_percent
         assert white_stretched.stats.mean_luminance > neutral_stats.mean_luminance
         assert white_stretched.stats.high_clipping_percent > neutral_stats.high_clipping_percent
+
+
+def test_tone_zone_identity_rendering_and_serialization() -> None:
+    with ct.Engine() as engine:
+        graph = ct.Graph()
+        source = graph.synthetic_pattern(width=320, height=200)
+        neutral = engine.render(graph.output(source))
+
+        identity_node = graph.blacks(source, amount=0.0)
+        identity_node = graph.shadows(identity_node, amount=0.0)
+        identity_node = graph.highlights(identity_node, amount=0.0)
+        identity_node = graph.whites(identity_node, amount=0.0)
+        identity = engine.render(graph.output(identity_node))
+        assert np.array_equal(identity.to_numpy(), neutral.to_numpy())
+
+        graded_node = graph.blacks(source, amount=-0.35)
+        graded_node = graph.shadows(graded_node, amount=0.45)
+        graded_node = graph.highlights(graded_node, amount=-0.25)
+        graded_node = graph.whites(graded_node, amount=0.2)
+        graded = engine.render(graph.output(graded_node))
+        assert not np.array_equal(graded.to_numpy(), neutral.to_numpy())
+
+        document = graph.to_json()
+        loaded = ct.Graph.from_json(document)
+        assert loaded.to_json() == document
+        assert '"type":"tone.shadows"' in document
+        assert '"type":"tone.highlights"' in document
+        assert '"type":"tone.whites"' in document
+        assert '"type":"tone.blacks"' in document
 
 
 def test_three_way_grade_identity_and_tonal_isolation() -> None:

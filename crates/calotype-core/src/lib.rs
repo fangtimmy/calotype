@@ -1,5 +1,9 @@
 //! Core graph evaluation and GPU rendering.
 
+// The workspace targets Rust 1.89, where this newer Clippy suggestion is not
+// part of the accepted gate. Keep the existing slice checks unchanged for now.
+#![allow(clippy::chunks_exact_to_as_chunks)]
+
 mod color;
 mod encoded;
 mod error;
@@ -16,7 +20,7 @@ pub use graph::{
     BrushMaskSettings, BrushStroke, ColorRangeMaskSettings, ColorSpace, ColorWheelSettings,
     DitherMode, GamutMapping, Graph, LinearGradientMaskSettings, LuminanceRangeMaskSettings,
     MaskBlurSettings, MaskCombineOp, MaskId, NodeId, OutputSettings, RadialMaskSettings,
-    SelectiveColorSettings, ThreeWayGradeSettings,
+    SelectiveColorSettings, ThreeWayGradeSettings, ToneZone,
 };
 pub use lut::{
     CUBE_FORMAT_VERSION, Lut, LutDimension, MAX_CUBE_FILE_BYTES, MAX_LUT_1D_SIZE, MAX_LUT_3D_SIZE,

@@ -1,13 +1,4 @@
 struct ThreeWayGradeParams {
-    to_lms_0: vec4<f32>,
-    to_lms_1: vec4<f32>,
-    to_lms_2: vec4<f32>,
-    oklab_to_lms_0: vec4<f32>,
-    oklab_to_lms_1: vec4<f32>,
-    oklab_to_lms_2: vec4<f32>,
-    lms_to_rec2020_0: vec4<f32>,
-    lms_to_rec2020_1: vec4<f32>,
-    lms_to_rec2020_2: vec4<f32>,
     shadows_hue_degrees: f32,
     shadows_strength: f32,
     midtones_hue_degrees: f32,
@@ -22,51 +13,7 @@ struct ThreeWayGradeParams {
 @group(0) @binding(1) var destination: texture_storage_2d<rgba32float, write>;
 @group(0) @binding(2) var<uniform> params: ThreeWayGradeParams;
 
-const OKLAB_TO_LMS_ROOT_0: vec3<f32> = vec3<f32>(1.0, 0.3963377774, 0.2158037573);
-const OKLAB_TO_LMS_ROOT_1: vec3<f32> = vec3<f32>(1.0, -0.1055613458, -0.0638541728);
-const OKLAB_TO_LMS_ROOT_2: vec3<f32> = vec3<f32>(1.0, -0.0894841775, -1.2914855480);
-const LMS_ROOT_TO_OKLAB_0: vec3<f32> = vec3<f32>(0.2104542553, 0.7936177850, -0.0040720468);
-const LMS_ROOT_TO_OKLAB_1: vec3<f32> = vec3<f32>(1.9779984951, -2.4285922050, 0.4505937099);
-const LMS_ROOT_TO_OKLAB_2: vec3<f32> = vec3<f32>(0.0259040371, 0.7827717662, -0.8086757660);
-const REC2020_LUMA: vec3<f32> = vec3<f32>(0.2627, 0.677998, 0.059302);
-const MIDDLE_GRAY: f32 = 0.18;
 const MAX_CHROMA_OFFSET: f32 = 0.1;
-
-fn signed_cube_root(value: f32) -> f32 {
-    return sign(value) * pow(abs(value), 1.0 / 3.0);
-}
-
-fn rec2020_to_oklab(rgb: vec3<f32>) -> vec3<f32> {
-    let lms = vec3<f32>(
-        dot(params.to_lms_0.xyz, rgb),
-        dot(params.to_lms_1.xyz, rgb),
-        dot(params.to_lms_2.xyz, rgb),
-    );
-    let lms_root = vec3<f32>(
-        signed_cube_root(lms.x),
-        signed_cube_root(lms.y),
-        signed_cube_root(lms.z),
-    );
-    return vec3<f32>(
-        dot(LMS_ROOT_TO_OKLAB_0, lms_root),
-        dot(LMS_ROOT_TO_OKLAB_1, lms_root),
-        dot(LMS_ROOT_TO_OKLAB_2, lms_root),
-    );
-}
-
-fn oklab_to_rec2020(lab: vec3<f32>) -> vec3<f32> {
-    let lms_root = vec3<f32>(
-        dot(OKLAB_TO_LMS_ROOT_0, lab),
-        dot(OKLAB_TO_LMS_ROOT_1, lab),
-        dot(OKLAB_TO_LMS_ROOT_2, lab),
-    );
-    let lms = lms_root * lms_root * lms_root;
-    return vec3<f32>(
-        dot(params.lms_to_rec2020_0.xyz, lms),
-        dot(params.lms_to_rec2020_1.xyz, lms),
-        dot(params.lms_to_rec2020_2.xyz, lms),
-    );
-}
 
 fn wheel_offset(hue_degrees: f32, strength: f32) -> vec2<f32> {
     let hue = radians(hue_degrees);

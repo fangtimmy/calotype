@@ -5,7 +5,8 @@ and JPEG, PNG, and TIFF inputs, takes them into linear Rec.2020 with explicit
 camera or ICC profiling, grades the result through a Rust graph on `wgpu`, then
 exports PNG or JPEG. The grading node set is still intentionally small, with
 exposure, white balance, saturation, and contrast
-plus scene-linear black/white point, log-luminance tone curve, and OKLCh
+plus scene-linear black/white point, log-luminance tone curve, independent
+smooth shadows/highlights/whites/blacks zones, and OKLCh
 selective-color plus three-way color-grade nodes currently available. Typed
 luminance, geometric, OKLCh color-range, and freehand brush masks, mask inversion
 and combination, typed mask blur, and masked blending support local adjustments.
@@ -41,6 +42,8 @@ with ct.Engine() as engine:
     graded = graph.saturation(exposed, amount=1.08)
     graded = graph.black_white_point(graded, black_point=0.004, white_point=0.96)
     graded = graph.contrast(graded, amount=0.12)
+    graded = graph.shadows(graded, amount=0.12)
+    graded = graph.highlights(graded, amount=-0.08)
     graded = graph.three_way_grade(
         graded,
         shadows_hue=240,

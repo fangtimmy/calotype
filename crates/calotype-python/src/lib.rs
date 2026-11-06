@@ -13,7 +13,7 @@ use calotype_core::{
     Lut as CoreLut, MaskAnalysis as CoreMaskAnalysis, MaskBlurSettings, MaskCombineOp, MaskId,
     NodeId, OutputSettings, PatchStatistics as CorePatchStatistics, Photo as CorePhoto,
     RadialMaskSettings, RenderDiagnostics as CoreRenderDiagnostics, SelectiveColorSettings,
-    ThreeWayGradeSettings,
+    ThreeWayGradeSettings, ToneZone,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -622,6 +622,26 @@ impl Graph {
         Ok(self.node(id))
     }
 
+    #[pyo3(signature = (image, *, amount=0.0))]
+    fn shadows(&self, image: &Node, amount: f32) -> PyResult<Node> {
+        self.tone_zone(image, ToneZone::Shadows, amount)
+    }
+
+    #[pyo3(signature = (image, *, amount=0.0))]
+    fn highlights(&self, image: &Node, amount: f32) -> PyResult<Node> {
+        self.tone_zone(image, ToneZone::Highlights, amount)
+    }
+
+    #[pyo3(signature = (image, *, amount=0.0))]
+    fn whites(&self, image: &Node, amount: f32) -> PyResult<Node> {
+        self.tone_zone(image, ToneZone::Whites, amount)
+    }
+
+    #[pyo3(signature = (image, *, amount=0.0))]
+    fn blacks(&self, image: &Node, amount: f32) -> PyResult<Node> {
+        self.tone_zone(image, ToneZone::Blacks, amount)
+    }
+
     #[pyo3(signature = (image, *, points))]
     fn log_tone_curve(&self, image: &Node, points: Vec<(f32, f32)>) -> PyResult<Node> {
         self.ensure_same_graph(image)?;
@@ -1078,6 +1098,17 @@ impl Graph {
 }
 
 impl Graph {
+    fn tone_zone(&self, image: &Node, zone: ToneZone, amount: f32) -> PyResult<Node> {
+        self.ensure_same_graph(image)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .tone_zone(image.id, zone, amount)
+            .map_err(to_value_error)?;
+        Ok(self.node(id))
+    }
+
     fn node(&self, id: NodeId) -> Node {
         Node {
             graph: Arc::clone(&self.inner),

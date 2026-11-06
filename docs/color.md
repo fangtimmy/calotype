@@ -126,6 +126,90 @@ OKLab lightness. All three adjustments scale continuously with the hue-selection
 weight. Pixels outside the selection pass through unchanged, and all shifts at
 zero are an exact identity.
 
+#### B09 grading node contracts
+
+The following eight node types are version `1`. They all accept and produce
+scene-linear Rec.2020 `Image` ports. Their parameters must be finite. They never
+clamp intermediate RGB values and never modify alpha. If an RGB input is
+non-finite, the pixel passes through unchanged unless a type-specific rule below
+says otherwise; this is a deterministic error-preservation policy, not a clamp.
+If finite RGB and finite parameters produce a non-finite intermediate result,
+the original RGB and alpha also pass through unchanged. This fallback prevents
+overflows from turning later negative-value or `>1` processing into NaN input.
+Node parameters, node version, and operation type participate in recursive node
+hashes and render-cache keys.
+
+`tone.shadows`, `tone.highlights`, `tone.whites`, and `tone.blacks` each have one
+`amount` parameter in `-1..=1`. Amount `0` is a bit-identical pass-through. The
+kernel computes Rec.2020 luminance `Y` and tonal position
+`t = log2(Y / 0.18)`. A positive finite `Y` is required for an adjustment; zero,
+negative, and non-finite luminance pass the pixel through unchanged. Each node
+uses a compact raised-cosine zone weight over `t`:
+
+```text
+center(blacks)     = -3 EV
+center(shadows)    = -1 EV
+center(highlights) = +1 EV
+center(whites)     = +3 EV
+distance           = abs(t - center)
+weight             = 0                                      when distance >= 2
+weight             = 0.5 + 0.5 * cos(pi * distance / 2)     otherwise
+```
+
+The luminance ratio is
+`Y' / Y = exp2(2 * amount * weight)`, and RGB is scaled by that ratio. The weight
+is smooth across each zone and reaches zero with zero slope at its 2-EV
+boundaries. No zone clips to zero or one: blacks and whites multiply existing
+positive luminance even at amount extremes, so values below zero and above one
+remain representable for later nodes. A finite-result check passes the original
+pixel through if an extreme arithmetic result becomes non-finite.
+
+`tone.rgb_curve` has three independent channel curves named `red`, `green`, and
+`blue`. Each curve contains 2-32 finite anchors `[x, y]`. Every `x` is in
+`0..=1`; x values within a channel are strictly increasing. Interpolation is
+piecewise linear inside the anchor range. The first and last segment slopes are
+extended outside `0..1`, so negative values and highlights above one are
+evaluated rather than clamped. `y` is any finite value and curve output is not
+clamped. The exact identity curve for each channel is `[[0, 0], [1, 1]]`; an
+identity channel copies the input channel. A non-finite input channel passes
+through unchanged. Alpha is unchanged.
+
+`color.oklch_adjust` has `hue_shift` in `-180..=180` degrees,
+`chroma_scale` in `0..=4`, and `lightness_offset` in `-1..=1`. Identity is
+`0/1/0`. The node converts Rec.2020 to OKLab and then to OKLCh. It applies
+`h' = wrap(h + hue_shift)`, `C' = C * chroma_scale`, and
+`L' = L + lightness_offset`, then converts back without clamping. Hue wraps
+across `0/360`. At chroma `<= 1e-7`, hue is treated as zero so no zero-denominator
+or unstable-hue path exists; chroma scaling and lightness offset still apply.
+
+`color.hue_bands` has exactly eight bands centered at
+`0, 45, 90, 135, 180, 225, 270, 315` degrees. Each band has `hue_shift` in
+`-180..=180`, `chroma_scale` in `0..=4`, and `lightness_offset` in `-1..=1`.
+Identity is all bands at `0/1/0`. The feather is fixed in version 1: each band
+uses a raised-cosine influence over a circular distance of less than 45 degrees,
+which is one half the center spacing. Weights reach zero at adjacent centers and
+sum to one for a finite hue. For each adjusted pixel:
+
+```text
+h' = wrap(h + sum(weight_i * hue_shift_i))
+C' = C * sum(weight_i * chroma_scale_i)
+L' = L + sum(weight_i * lightness_offset_i)
+```
+
+Hue distance wraps across zero. Pixels with OKLCh chroma `<= 1e-7` pass through
+unchanged so neutral hue has no unstable selection. Output RGB is unclamped.
+
+`color.black_white_mix` has one `weights` parameter containing three values.
+Weights must be finite and nonnegative, and an all-zero vector is invalid. The
+default is the Rec.2020 luminance weights
+`[0.2627, 0.677998, 0.059302]`. The core normalizes the weights to sum to one
+before serialization; normalization uses wider accumulation so large finite
+weights do not create an intermediate `f32` sum overflow. For finite RGB input,
+the result is `(dot(weights, RGB), dot(weights, RGB), dot(weights, RGB))` with
+alpha unchanged. Negative values and values above one are mixed without
+clipping. A pixel whose RGB channels are already equal is unchanged apart from
+quantization by the normalized-weight sum.
+
 ### 3.2 Encoded images
 
 JPEG, PNG, TIFF, HEIF, and other encoded inputs are converted to working color

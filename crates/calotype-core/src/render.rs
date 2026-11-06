@@ -10,13 +10,11 @@ use image::ImageEncoder;
 use sha2::{Digest, Sha256};
 use wgpu::util::DeviceExt;
 
-use crate::color::{
-    linear_to_linear, lms_to_rec2020_matrix, oklab_to_lms_matrix, rec2020_luminance_weights,
-    rec2020_to, rec2020_to_lms_matrix,
-};
+use crate::color::{linear_to_linear, rec2020_luminance_weights, rec2020_to};
 use crate::graph::{
     BlendMode, BrushMaskSettings, ColorSpace, DitherMode, GamutMapping, Graph, HaloSemantics,
     MAX_TONE_CURVE_POINTS, MaskBlurSettings, MaskCombineOp, MaskId, Node, NodeId, OutputSettings,
+    ToneZone,
 };
 use crate::lut::{Lut, LutDimension};
 use crate::source::synthetic_pattern_region;
@@ -27,7 +25,8 @@ const DEFAULT_TILE_SIZE: u32 = 1024;
 const WORKGROUP_X: u32 = 8;
 const WORKGROUP_Y: u32 = 8;
 const CACHE_SCHEMA_VERSION: u32 = 3;
-const SHADER_MANIFEST: &str = "calotype-shaders-v3";
+pub(crate) const COLOR_MATH_VERSION: &str = "calotype-color-math-v1";
+const SHADER_MANIFEST: &str = "calotype-shaders-v4+calotype-color-math-v1";
 pub const DEFAULT_MEMORY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_ANALYSIS_BINS: u32 = 256;
 pub const DEFAULT_WAVEFORM_WIDTH: u32 = 256;
@@ -1010,6 +1009,7 @@ struct GpuRenderer {
     contrast: Kernel,
     log_tone_curve: Kernel,
     black_white_point: Kernel,
+    tone_zone: Kernel,
     three_way_grade: Kernel,
     selective_color: Kernel,
     luminance_range_mask: Kernel,
@@ -1220,6 +1220,7 @@ impl GpuRenderer {
         let contrast = Kernel::contrast(&device);
         let log_tone_curve = Kernel::log_tone_curve(&device);
         let black_white_point = Kernel::black_white_point(&device);
+        let tone_zone = Kernel::tone_zone(&device);
         let three_way_grade = Kernel::three_way_grade(&device);
         let selective_color = Kernel::selective_color(&device);
         let luminance_range_mask = Kernel::luminance_range_mask(&device);
@@ -1252,6 +1253,7 @@ impl GpuRenderer {
             contrast,
             log_tone_curve,
             black_white_point,
+            tone_zone,
             three_way_grade,
             selective_color,
             luminance_range_mask,
@@ -2128,6 +2130,18 @@ impl GpuRenderer {
                 let source = self.evaluate_image(context, *input, region)?;
                 self.apply_black_white_point(&source, *settings)
             }
+            Node::ToneZone {
+                input,
+                zone,
+                amount,
+            } => {
+                let source = self.evaluate_image(context, *input, region)?;
+                if *amount == 0.0 {
+                    context.image_cache.insert((node, region), source.clone());
+                    return Ok(source);
+                }
+                self.apply_tone_zone(&source, *zone, *amount)
+            }
             Node::ThreeWayGrade { input, settings } => {
                 let source = self.evaluate_image(context, *input, region)?;
                 self.apply_three_way_grade(&source, *settings)
@@ -2781,6 +2795,54 @@ impl GpuRenderer {
         Ok(destination)
     }
 
+    fn apply_tone_zone(&self, source: &GpuImage, zone: ToneZone, amount: f32) -> Result<GpuImage> {
+        let destination = self.create_float_like(source, "tone zone");
+        let params = ToneZoneParams {
+            amount,
+            zone: zone.shader_id(),
+            _padding: [0.0; 2],
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("tone zone parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let source_view = source
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tone zone bind group"),
+            layout: &self.tone_zone.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: param_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(
+            &self.tone_zone,
+            &bind_group,
+            source.width,
+            source.height,
+            "tone zone",
+        );
+        Ok(destination)
+    }
+
     fn apply_three_way_grade(
         &self,
         source: &GpuImage,
@@ -2788,9 +2850,6 @@ impl GpuRenderer {
     ) -> Result<GpuImage> {
         let destination = self.create_float_like(source, "three-way grade");
         let params = ThreeWayGradeParams {
-            to_lms: matrix_rows(rec2020_to_lms_matrix()),
-            oklab_to_lms: matrix_rows(oklab_to_lms_matrix()),
-            lms_to_rec2020: matrix_rows(lms_to_rec2020_matrix()),
             shadows_hue: settings.shadows.hue,
             shadows_strength: settings.shadows.strength,
             midtones_hue: settings.midtones.hue,
@@ -2998,7 +3057,6 @@ impl GpuRenderer {
     ) -> GpuMask {
         let destination = self.create_mask_like(source.region(), source.canvas, "color range mask");
         let params = ColorRangeMaskParams {
-            to_lms: matrix_rows(rec2020_to_lms_matrix()),
             hue_center_degrees: settings.hue,
             hue_range_degrees: settings.hue_range,
             hue_feather_degrees: settings.hue_feather,
@@ -3774,9 +3832,6 @@ impl GpuRenderer {
     ) -> Result<GpuImage> {
         let destination = self.create_float_like(source, "selective color");
         let params = SelectiveColorUniform {
-            to_lms: matrix_rows(rec2020_to_lms_matrix()),
-            oklab_to_lms: matrix_rows(oklab_to_lms_matrix()),
-            lms_to_rec2020: matrix_rows(lms_to_rec2020_matrix()),
             hue_center_degrees: settings.hue,
             hue_range_degrees: settings.hue_range,
             feather_degrees: settings.feather,
@@ -4409,6 +4464,7 @@ impl RenderDiagnostics {
 }
 
 fn shader_manifest_hash() -> &'static str {
+    debug_assert!(SHADER_MANIFEST.contains(COLOR_MATH_VERSION));
     SHADER_MANIFEST
 }
 
@@ -4616,6 +4672,7 @@ fn cumulative_halo(graph: &Graph, node: NodeId, execution: (u32, u32)) -> Result
         | Node::Contrast { input, .. }
         | Node::LogToneCurve { input, .. }
         | Node::BlackWhitePoint { input, .. }
+        | Node::ToneZone { input, .. }
         | Node::ThreeWayGrade { input, .. }
         | Node::SelectiveColor { input, .. }
         | Node::Lut1d { input, .. }
@@ -4683,6 +4740,7 @@ fn collect_working_set_counts(
         | Node::Contrast { input, .. }
         | Node::LogToneCurve { input, .. }
         | Node::BlackWhitePoint { input, .. }
+        | Node::ToneZone { input, .. }
         | Node::ThreeWayGrade { input, .. }
         | Node::SelectiveColor { input, .. }
         | Node::Lut1d { input, .. }
@@ -4986,6 +5044,7 @@ fn collect_source_kinds(graph: &Graph, node: NodeId, sources: &mut SourceKinds) 
         | Node::Contrast { input, .. }
         | Node::LogToneCurve { input, .. }
         | Node::BlackWhitePoint { input, .. }
+        | Node::ToneZone { input, .. }
         | Node::ThreeWayGrade { input, .. }
         | Node::SelectiveColor { input, .. }
         | Node::Lut1d { input, .. }
@@ -5217,6 +5276,28 @@ impl Kernel {
         )
     }
 
+    fn tone_zone(device: &wgpu::Device) -> Self {
+        let label = "tone zone";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                storage_texture_entry(1, wgpu::TextureFormat::Rgba32Float),
+                uniform_entry(2),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            concat!(
+                include_str!("shaders/color_math.wgsl"),
+                "\n",
+                include_str!("shaders/tone_zone.wgsl")
+            ),
+            bind_group_layout,
+        )
+    }
+
     fn three_way_grade(device: &wgpu::Device) -> Self {
         let label = "three-way grade";
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -5230,7 +5311,11 @@ impl Kernel {
         Self::new(
             device,
             label,
-            include_str!("shaders/three_way_grade.wgsl"),
+            concat!(
+                include_str!("shaders/color_math.wgsl"),
+                "\n",
+                include_str!("shaders/three_way_grade.wgsl")
+            ),
             bind_group_layout,
         )
     }
@@ -5248,7 +5333,11 @@ impl Kernel {
         Self::new(
             device,
             label,
-            include_str!("shaders/selective_color.wgsl"),
+            concat!(
+                include_str!("shaders/color_math.wgsl"),
+                "\n",
+                include_str!("shaders/selective_color.wgsl")
+            ),
             bind_group_layout,
         )
     }
@@ -5318,7 +5407,11 @@ impl Kernel {
         Self::new(
             device,
             label,
-            include_str!("shaders/color_range_mask.wgsl"),
+            concat!(
+                include_str!("shaders/color_math.wgsl"),
+                "\n",
+                include_str!("shaders/color_range_mask.wgsl")
+            ),
             bind_group_layout,
         )
     }
@@ -5638,10 +5731,15 @@ struct BlackWhitePointParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct ToneZoneParams {
+    amount: f32,
+    zone: u32,
+    _padding: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct ThreeWayGradeParams {
-    to_lms: [[f32; 4]; 3],
-    oklab_to_lms: [[f32; 4]; 3],
-    lms_to_rec2020: [[f32; 4]; 3],
     shadows_hue: f32,
     shadows_strength: f32,
     midtones_hue: f32,
@@ -5684,7 +5782,6 @@ struct RadialMaskParams {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ColorRangeMaskParams {
-    to_lms: [[f32; 4]; 3],
     hue_center_degrees: f32,
     hue_range_degrees: f32,
     hue_feather_degrees: f32,
@@ -5792,9 +5889,6 @@ struct MaskedExposureParams {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct SelectiveColorUniform {
-    to_lms: [[f32; 4]; 3],
-    oklab_to_lms: [[f32; 4]; 3],
-    lms_to_rec2020: [[f32; 4]; 3],
     hue_center_degrees: f32,
     hue_range_degrees: f32,
     feather_degrees: f32,
@@ -5997,13 +6091,13 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        AnalysisOptions, AnalysisPatch, CacheKind, CachedResource, Engine, ExecutionMode, Frame,
-        GpuCapabilities, GpuImage, PixelRegion, RenderCache, RenderDiagnostics, RenderSchedule,
-        ResamplingPolicy, TilingContract, cache_key, choose_schedule, cumulative_halo,
-        decoded_sources_fit_tile, encode_icc_profile, estimate_full_frame_bytes,
-        estimate_tiled_bytes, extent, maximum_expanded_tile_extent, patch_pixel_bounds,
-        require_format_usages, required_rgba8unorm_usages, source_region_for_target, srgb_decode,
-        target_dimensions, validate_analysis_options,
+        AnalysisOptions, AnalysisPatch, COLOR_MATH_VERSION, CacheKind, CachedResource, Engine,
+        ExecutionMode, Frame, GpuCapabilities, GpuImage, PixelRegion, RenderCache,
+        RenderDiagnostics, RenderSchedule, ResamplingPolicy, SHADER_MANIFEST, TilingContract,
+        cache_key, choose_schedule, cumulative_halo, decoded_sources_fit_tile, encode_icc_profile,
+        estimate_full_frame_bytes, estimate_tiled_bytes, extent, maximum_expanded_tile_extent,
+        patch_pixel_bounds, require_format_usages, required_rgba8unorm_usages,
+        source_region_for_target, srgb_decode, target_dimensions, validate_analysis_options,
     };
     use crate::color::rec2020_to;
     use crate::source::Image;
@@ -6012,7 +6106,7 @@ mod tests {
         ColorSpace, ColorWheelSettings, DitherMode, Error, GamutMapping, Graph,
         LinearGradientMaskSettings, LuminanceRangeMaskSettings, Lut, MaskBlurSettings,
         MaskCombineOp, OutputSettings, RadialMaskSettings, SelectiveColorSettings,
-        ThreeWayGradeSettings,
+        ThreeWayGradeSettings, ToneZone,
     };
 
     #[test]
@@ -7644,6 +7738,191 @@ mod tests {
     }
 
     #[test]
+    fn shader_manifest_versions_the_shared_color_math_snippet() {
+        assert!(SHADER_MANIFEST.contains(COLOR_MATH_VERSION));
+        assert!(
+            include_str!("shaders/color_math.wgsl").contains(COLOR_MATH_VERSION),
+            "shared WGSL snippet marker and manifest version must stay synchronized"
+        );
+    }
+
+    fn wgsl_vec3_constant(source: &str, name: &str) -> [f32; 3] {
+        let prefix = format!("const {name}: vec3<f32> = vec3<f32>(");
+        let start = source.find(&prefix).unwrap() + prefix.len();
+        let end = source[start..].find(");").unwrap() + start;
+        let values: Vec<f32> = source[start..end]
+            .split(',')
+            .map(|value| value.trim().parse().unwrap())
+            .collect();
+        values.try_into().unwrap()
+    }
+
+    #[test]
+    fn shared_wgsl_color_matrices_match_the_cpu_reference_constants() {
+        let source = include_str!("shaders/color_math.wgsl");
+        let wgsl_rec2020_to_lms = [
+            wgsl_vec3_constant(source, "REC2020_TO_LMS_0"),
+            wgsl_vec3_constant(source, "REC2020_TO_LMS_1"),
+            wgsl_vec3_constant(source, "REC2020_TO_LMS_2"),
+        ];
+        let wgsl_oklab_to_lms = [
+            wgsl_vec3_constant(source, "OKLAB_TO_LMS_ROOT_0"),
+            wgsl_vec3_constant(source, "OKLAB_TO_LMS_ROOT_1"),
+            wgsl_vec3_constant(source, "OKLAB_TO_LMS_ROOT_2"),
+        ];
+        let wgsl_lms_to_rec2020 = [
+            wgsl_vec3_constant(source, "LMS_TO_REC2020_0"),
+            wgsl_vec3_constant(source, "LMS_TO_REC2020_1"),
+            wgsl_vec3_constant(source, "LMS_TO_REC2020_2"),
+        ];
+
+        for (wgsl, cpu) in [
+            (wgsl_rec2020_to_lms, crate::color::rec2020_to_lms_matrix()),
+            (wgsl_oklab_to_lms, crate::color::oklab_to_lms_matrix()),
+            (wgsl_lms_to_rec2020, crate::color::lms_to_rec2020_matrix()),
+        ] {
+            for row in 0..3 {
+                for column in 0..3 {
+                    assert!(
+                        (wgsl[row][column] - cpu[row][column]).abs() < 5.0e-7,
+                        "constant [{row}][{column}] {} != {}",
+                        wgsl[row][column],
+                        cpu[row][column]
+                    );
+                }
+            }
+        }
+    }
+
+    fn median(values: &mut [f64]) -> f64 {
+        values.sort_by(f64::total_cmp);
+        values[values.len() / 2]
+    }
+
+    fn benchmark_cache_diagnostics(frame: &Frame) -> serde_json::Value {
+        let diagnostics = frame.diagnostics();
+        serde_json::json!({
+            "hits": diagnostics.cache_hits,
+            "misses": diagnostics.cache_misses,
+            "evictions": diagnostics.cache_evictions,
+            "used_bytes": diagnostics.cache_used_bytes,
+            "budget_bytes": diagnostics.cache_budget_bytes,
+            "bypassed": diagnostics.cache_bypassed,
+        })
+    }
+
+    #[test]
+    #[ignore = "run explicitly for the common-grading-v1 performance scenario"]
+    fn common_grading_v1_benchmark() {
+        const RUNS: usize = 7;
+        const CACHE_MISS_BUDGET_MS: f64 = 100.0;
+        const LEAF_CHANGE_BUDGET_MS: f64 = 50.0;
+
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(2048, 1365).unwrap();
+        let mut image = graph.blacks(source, -0.35).unwrap();
+        image = graph.shadows(image, 0.45).unwrap();
+        image = graph.highlights(image, -0.25).unwrap();
+        image = graph.whites(image, 0.2).unwrap();
+        image = graph.exposure(image, 0.15).unwrap();
+        let output = graph.output(image, ColorSpace::Srgb).unwrap();
+
+        let _warmup = engine
+            .render_with_cache(&graph, output, None, false)
+            .unwrap();
+        let mut cache_miss_samples = Vec::with_capacity(RUNS);
+        let mut cache_miss_diagnostics = None;
+        for _ in 0..RUNS {
+            let frame = engine
+                .render_with_cache(&graph, output, None, false)
+                .unwrap();
+            cache_miss_samples.push(frame.render_time_ms());
+            cache_miss_diagnostics = Some(benchmark_cache_diagnostics(&frame));
+        }
+
+        // Warm the common upstream branch through the normal cache path.
+        let first_leaf = graph.shadows(source, 0.1).unwrap();
+        let first_leaf_output = graph.output(first_leaf, ColorSpace::Srgb).unwrap();
+        engine.render(&graph, first_leaf_output, None).unwrap();
+
+        let mut leaf_samples = Vec::with_capacity(RUNS);
+        let mut leaf_diagnostics = None;
+        let mut repeated_output = None;
+        for index in 0..RUNS {
+            let amount = 0.12 + index as f32 * 0.1;
+            let leaf = graph.shadows(source, amount).unwrap();
+            let leaf_output = graph.output(leaf, ColorSpace::Srgb).unwrap();
+            let frame = engine.render(&graph, leaf_output, None).unwrap();
+            leaf_samples.push(frame.render_time_ms());
+            leaf_diagnostics = Some(benchmark_cache_diagnostics(&frame));
+            repeated_output = Some(leaf_output);
+        }
+
+        let repeated_output = repeated_output.unwrap();
+        let mut output_hit_samples = Vec::with_capacity(RUNS);
+        let mut output_hit_diagnostics = None;
+        for _ in 0..RUNS {
+            let frame = engine.render(&graph, repeated_output, None).unwrap();
+            output_hit_samples.push(frame.render_time_ms());
+            output_hit_diagnostics = Some(benchmark_cache_diagnostics(&frame));
+        }
+
+        let cache_miss_median_ms = median(&mut cache_miss_samples);
+        let leaf_change_median_ms = median(&mut leaf_samples);
+        let output_cache_hit_median_ms = median(&mut output_hit_samples);
+        let adapter = engine.adapter_info();
+        let within_budget = cache_miss_median_ms < CACHE_MISS_BUDGET_MS
+            && leaf_change_median_ms < LEAF_CHANGE_BUDGET_MS;
+        let budget_profile = "Apple M4 Pro / Metal";
+        let enforce_budget = adapter.name.contains("Apple M4 Pro")
+            || std::env::var_os("CALOTYPE_ENFORCE_BENCHMARK_BUDGET").is_some();
+        let report = serde_json::json!({
+            "scenario": "common-grading-v1",
+            "runs": RUNS,
+            "warmup_excluded": true,
+            "adapter": adapter.name,
+            "backend": adapter.backend,
+            "device_type": adapter.device_type,
+            "driver": adapter.driver,
+            "execution_dimensions": [2048, 1365],
+            "graph_shape": [
+                "source.synthetic",
+                "tone.blacks",
+                "tone.shadows",
+                "tone.highlights",
+                "tone.whites",
+                "tone.exposure",
+                "output.display"
+            ],
+            "cache_miss_graph_median_ms": cache_miss_median_ms,
+            "cache_miss_budget_ms": CACHE_MISS_BUDGET_MS,
+            "single_leaf_change_median_ms": leaf_change_median_ms,
+            "single_leaf_change_budget_ms": LEAF_CHANGE_BUDGET_MS,
+            "output_cache_hit_median_ms": output_cache_hit_median_ms,
+            "output_cache_hit_is_graph_execution": false,
+            "budget_profile": budget_profile,
+            "within_budget": within_budget,
+            "budget_enforced": enforce_budget,
+            "cache_miss_diagnostics": cache_miss_diagnostics,
+            "leaf_change_diagnostics": leaf_diagnostics,
+            "output_cache_hit_diagnostics": output_hit_diagnostics,
+        });
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+
+        if enforce_budget {
+            assert!(
+                cache_miss_median_ms < CACHE_MISS_BUDGET_MS,
+                "common-grading-v1 cache-miss median {cache_miss_median_ms:.3} ms exceeded {CACHE_MISS_BUDGET_MS} ms"
+            );
+            assert!(
+                leaf_change_median_ms < LEAF_CHANGE_BUDGET_MS,
+                "common-grading-v1 leaf-change median {leaf_change_median_ms:.3} ms exceeded {LEAF_CHANGE_BUDGET_MS} ms"
+            );
+        }
+    }
+
+    #[test]
     fn cache_reuses_siblings_and_only_recomputes_changed_downstream_nodes() {
         let engine = Engine::with_memory_budget(16 * 1024 * 1024).unwrap();
         let mut graph = Graph::new();
@@ -8230,6 +8509,189 @@ mod tests {
         let graded = graph.three_way_grade(source, settings).unwrap();
         let output = graph.output(graded, ColorSpace::Srgb).unwrap();
         engine.render(&graph, output, None).unwrap()
+    }
+
+    fn analyze_tone_pixel(
+        engine: &Engine,
+        rgb: [f32; 3],
+        alpha: f32,
+        zone: ToneZone,
+        amount: f32,
+    ) -> crate::PatchStatistics {
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(test_image(1, 1, move |_, _| {
+            [rgb[0], rgb[1], rgb[2], alpha]
+        }));
+        let adjusted = graph.tone_zone(source, zone, amount).unwrap();
+        let options = AnalysisOptions {
+            patches: vec![AnalysisPatch {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            }],
+            ..AnalysisOptions::default()
+        };
+        engine
+            .analyze_image(&graph, adjusted, &options, None)
+            .unwrap()
+            .patches
+            .remove(0)
+    }
+
+    fn tone_zone_center_luminance(zone: ToneZone) -> f32 {
+        let center_ev: f32 = match zone {
+            ToneZone::Blacks => -3.0,
+            ToneZone::Shadows => -1.0,
+            ToneZone::Highlights => 1.0,
+            ToneZone::Whites => 3.0,
+        };
+        0.18 * center_ev.exp2()
+    }
+
+    #[test]
+    fn tone_zones_scale_luminance_at_their_zones_and_preserve_neutrality() {
+        let engine = Engine::new().unwrap();
+        for zone in [
+            ToneZone::Blacks,
+            ToneZone::Shadows,
+            ToneZone::Highlights,
+            ToneZone::Whites,
+        ] {
+            let luminance = tone_zone_center_luminance(zone);
+            let raised = analyze_tone_pixel(&engine, [luminance; 3], 0.37, zone, 0.5);
+            for channel in raised.rgb_mean {
+                assert!(
+                    (channel - f64::from(luminance * 2.0)).abs() < 2.0e-5,
+                    "{zone:?}: {channel} != {}",
+                    luminance * 2.0
+                );
+            }
+            assert!((raised.luminance_mean - f64::from(luminance * 2.0)).abs() < 2.0e-5);
+        }
+
+        let base = [0.2, 0.1, 0.05];
+        let base_luminance = 0.2627 * base[0] + 0.677998 * base[1] + 0.059302 * base[2];
+        let target_luminance = tone_zone_center_luminance(ToneZone::Shadows);
+        let colored: [f32; 3] = base.map(|channel| channel * target_luminance / base_luminance);
+        let adjusted = analyze_tone_pixel(&engine, colored, 0.37, ToneZone::Shadows, 0.5);
+        for (actual, source) in adjusted.rgb_mean.into_iter().zip(colored) {
+            assert!((actual - f64::from(source * 2.0)).abs() < 2.0e-5);
+        }
+    }
+
+    #[test]
+    fn tone_zones_preserve_negative_inputs_and_unclamped_highlights() {
+        let engine = Engine::new().unwrap();
+        let negative = [-0.2, -0.1, -0.05];
+        let unchanged = analyze_tone_pixel(&engine, negative, 0.2, ToneZone::Blacks, 1.0);
+        for (actual, expected) in unchanged.rgb_mean.into_iter().zip(negative) {
+            assert!((actual - f64::from(expected)).abs() < 1.0e-6);
+        }
+
+        let highlight = tone_zone_center_luminance(ToneZone::Whites);
+        let adjusted = analyze_tone_pixel(&engine, [highlight; 3], 0.2, ToneZone::Whites, 0.5);
+        assert!(adjusted.rgb_mean.iter().all(|channel| *channel > 1.0));
+        assert!((adjusted.rgb_mean[0] - f64::from(highlight * 2.0)).abs() < 2.0e-5);
+
+        let edge_luminance = tone_zone_center_luminance(ToneZone::Shadows) * 4.0;
+        let at_edge = analyze_tone_pixel(&engine, [edge_luminance; 3], 1.0, ToneZone::Shadows, 1.0);
+        assert!((at_edge.rgb_mean[0] - f64::from(edge_luminance)).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn tone_zone_identity_alpha_and_serialization_are_stable() {
+        let engine = Engine::new().unwrap();
+        let mut base_graph = Graph::new();
+        let source = base_graph.synthetic_pattern(160, 100).unwrap();
+        let base_output = base_graph.output(source, ColorSpace::Srgb).unwrap();
+        let base = engine.render(&base_graph, base_output, None).unwrap();
+
+        let mut identity_graph = Graph::new();
+        let source = identity_graph.synthetic_pattern(160, 100).unwrap();
+        let mut image = identity_graph.shadows(source, 0.0).unwrap();
+        image = identity_graph.highlights(image, 0.0).unwrap();
+        image = identity_graph.whites(image, -0.0).unwrap();
+        image = identity_graph.blacks(image, 0.0).unwrap();
+        let output = identity_graph.output(image, ColorSpace::Srgb).unwrap();
+        let identity = engine.render(&identity_graph, output, None).unwrap();
+        assert_eq!(identity.pixels, base.pixels);
+
+        let json = identity_graph.canonical_bytes().unwrap();
+        let loaded = Graph::from_json(&json, &[], &[]).unwrap();
+        assert_eq!(loaded.canonical_bytes().unwrap(), json);
+
+        let mut alpha_graph = Graph::new();
+        let source = alpha_graph.decoded_for_test(test_image(8, 8, |x, _| {
+            [0.08 + x as f32 * 0.01, 0.08, 0.06, 0.37]
+        }));
+        let adjusted = alpha_graph.shadows(source, 0.75).unwrap();
+        let output = alpha_graph.output(adjusted, ColorSpace::Srgb).unwrap();
+        let frame = engine.render(&alpha_graph, output, None).unwrap();
+        let neutral_output = alpha_graph.output(source, ColorSpace::Srgb).unwrap();
+        let neutral_alpha = engine.render(&alpha_graph, neutral_output, None).unwrap();
+        assert!(
+            frame
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 94)
+        );
+        assert!(
+            neutral_alpha
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 94)
+        );
+        assert_ne!(pixel(&frame, 0, 0), pixel(&neutral_alpha, 0, 0));
+    }
+
+    #[test]
+    fn tone_zone_amount_validation_rejects_nonfinite_and_out_of_range_values() {
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(8, 8).unwrap();
+        for amount in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.01, -1.01] {
+            assert!(graph.shadows(source, amount).is_err(), "{amount}");
+        }
+        for amount in [-1.0, -0.0, 0.0, 1.0] {
+            assert!(graph.highlights(source, amount).is_ok(), "{amount}");
+        }
+    }
+
+    #[test]
+    fn tone_zone_cache_invalidation_and_tiling_match_full_frame() {
+        let engine = Engine::new().unwrap();
+        let tiled_engine = Engine::with_memory_budget(512 * 1024).unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(320, 200).unwrap();
+        let first_leaf = graph.shadows(source, 0.25).unwrap();
+        let second_leaf = graph.shadows(source, 0.75).unwrap();
+        let first_output = graph.output(first_leaf, ColorSpace::Srgb).unwrap();
+        let second_output = graph.output(second_leaf, ColorSpace::Srgb).unwrap();
+
+        let first = engine.render(&graph, first_output, None).unwrap();
+        let changed = engine.render(&graph, second_output, None).unwrap();
+        assert!(changed.diagnostics().cache_hits >= 1);
+        assert_ne!(first.pixels, changed.pixels);
+        assert_ne!(
+            graph.node_hash(first_leaf).unwrap(),
+            graph.node_hash(second_leaf).unwrap()
+        );
+
+        let mut chained_graph = Graph::new();
+        let source = chained_graph.synthetic_pattern(320, 200).unwrap();
+        let mut image = chained_graph.blacks(source, -0.4).unwrap();
+        image = chained_graph.shadows(image, 0.5).unwrap();
+        image = chained_graph.highlights(image, -0.3).unwrap();
+        image = chained_graph.whites(image, 0.2).unwrap();
+        let output = chained_graph.output(image, ColorSpace::Srgb).unwrap();
+        let full = engine.render(&chained_graph, output, None).unwrap();
+        let tiled = tiled_engine.render(&chained_graph, output, None).unwrap();
+        assert_eq!(tiled.diagnostics().execution_mode, ExecutionMode::Tiled);
+        assert_eq!(tiled.pixels, full.pixels);
     }
 
     fn pixel(frame: &Frame, x: u32, y: u32) -> [u8; 4] {

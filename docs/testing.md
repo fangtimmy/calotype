@@ -444,6 +444,30 @@ Record at least:
 Performance regressions should be compared against the same hardware class.
 Cross-hardware comparisons are informative, not release gates.
 
+The internal `common-grading-v1` scenario builds a 2048x1365 synthetic source
+through the blacks, shadows, highlights, whites, exposure, and display-output
+nodes. It discards one pipeline-compilation warmup, takes seven-run medians, and
+records adapter, backend, dimensions, graph shape, and cache diagnostics. The
+three measurements are deliberately separate:
+
+- Full graph execution with lookup and insertion disabled, including source
+  upload, output encoding, and readback: budget under `100 ms`.
+- A new single-leaf node sharing an already cached upstream branch: budget under
+  `50 ms`.
+- A repeated unchanged output served by the encoded-output cache: recorded for
+  latency only and never reported as graph-execution performance.
+
+Run it in release mode:
+
+```bash
+cargo test -p calotype-core --release common_grading_v1_benchmark -- --ignored --nocapture
+```
+
+The performance gate profile is Apple M4 Pro/Metal. Unprofiled adapters still
+emit the complete report and `within_budget` result but do not fail the test.
+Set `CALOTYPE_ENFORCE_BENCHMARK_BUDGET=1` to enforce the same budgets on another
+same-class profiling host.
+
 ## 10. Fixture policy
 
 Committed test data must be:

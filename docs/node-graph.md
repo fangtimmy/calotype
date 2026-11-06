@@ -333,6 +333,10 @@ The implemented node registry is:
 | `tone.contrast` | Image | Image |
 | `tone.log_curve` | Image | Image |
 | `tone.black_white_point` | Image | Image |
+| `tone.shadows` | Image | Image |
+| `tone.highlights` | Image | Image |
+| `tone.whites` | Image | Image |
+| `tone.blacks` | Image | Image |
 | `color.three_way_grade` | Image | Image |
 | `color.selective` | Image | Image |
 | `color.lut_1d` | Image, Lut | Image |
@@ -356,6 +360,16 @@ version 2 adds output gamut/dither policy and built-in profile metadata. Their
 versions are independent: upgrading one row does not change or invalidate any
 other row. A document using the previous `output.display` version is rejected
 rather than migrated implicitly.
+
+The remaining B09 types are contract-frozen at version 1 but enter this registry
+as their implementation slices land: `tone.rgb_curve`,
+`color.oklch_adjust`, `color.hue_bands`, and
+`color.black_white_mix`. Their parameter objects are respectively
+`{"red": [[x, y], ...], "green": [[x, y], ...], "blue": [[x, y], ...]}`,
+`{"hue_shift": f32, "chroma_scale": f32, "lightness_offset": f32}`,
+`{"bands": [{"hue_shift": f32, "chroma_scale": f32, "lightness_offset": f32}; 8]}`,
+and `{"weights": [f32; 3]}`. Units, ranges, identity, alpha, non-finite input,
+and out-of-range behavior are specified in [color.md](color.md).
 
 Source nodes persist a content and decoder identity, never a path or process
 identity:

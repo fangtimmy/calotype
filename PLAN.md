@@ -13,13 +13,18 @@ document may maintain a competing "next steps" list.
 
 - Treat B01-B12 as milestones. Numbered slices such as `B09.2` are the
   implementation batches and always execute in order.
-- Work on exactly one slice at a time. The first incomplete, unblocked slice is
-  active; the milestone status remains `Next` until its final slice closes it.
-- A slice is complete only after its exit criteria pass, its affected public
-  docs and Python stubs are updated, and `WORKSTATE.md` is refreshed. A milestone
-  is marked complete only in the commit that closes its final slice.
-- Every slice is an independently revertible commit. Do not mix unfinished work
-  from the next slice into it.
+- Execute adjacent slices in waves. A normal coding wave contains two slices;
+  only a slice explicitly marked as double-sized in this plan occupies a wave
+  by itself. Do not add a third slice when a wave finishes early.
+- The active slice is the first incomplete slice in the active wave. The
+  milestone status remains `Next` until its final wave closes it.
+- A wave is complete only after both slices' exit criteria pass, affected
+  public docs and Python stubs are updated, the wave diff is reviewed once, and
+  one full portable gate passes. A milestone is marked complete only in the
+  commit that closes its final wave.
+- One accepted wave produces one cohesive, independently revertible commit.
+  Split it into two commits only when both halves are genuinely independent and
+  both have passed the wave gate.
 - Public behavior is specified before or with its implementation. Tests use
   synthetic fixtures first; private RAW files are supplementary acceptance
   evidence, never product definitions.
@@ -55,7 +60,7 @@ Statuses are `Next`, `Pending`, `Complete`, or `Blocked`. Exactly one incomplete
 milestone may be `Next`; later milestones are promoted only after the current
 milestone is accepted.
 
-Active execution slice: `B09.1`.
+Active execution slice: `B09.3` (Wave 2, with `B09.4`).
 
 ## Milestone A: general execution core
 
@@ -333,24 +338,26 @@ Frozen node set for B09:
   a second luminance curve or duplicate HSV/HSL and OKLCh control families.
   Vibrance and reusable graph-building helpers are explicitly outside B09.
 
-Implementation slices:
+Implementation waves:
 
-- `B09.1`: Freeze node identifiers, parameter schemas, units, bounds, identity
-  values, extrapolation, alpha, non-finite, and out-of-range behavior in the
-  design docs. Extract a shared pure-function WGSL color-math snippet for RGB
-  and OKLab conversion, include its version in the shader manifest, and add the
-  executable `common-grading-v1` benchmark scenario described below.
-- `B09.2`: Implement the four tone-zone nodes over one shared kernel. Define
-  smooth log-luminance zone weights, preserve chromaticity by scaling RGB, leave
-  alpha unchanged, and do not clip whites or blacks.
-- `B09.3`: Implement `tone.rgb_curve` with bounded per-channel anchor counts and
-  an independent CPU reference evaluator used only by tests and documentation.
-- `B09.4`: Implement the shared OKLab path, `color.oklch_adjust`, and
+- `B09.1` (Wave 1, complete): Freeze node identifiers, parameter schemas, units,
+  bounds, identity values, extrapolation, alpha, non-finite, and out-of-range
+  behavior in the design docs. Extract a shared pure-function WGSL color-math
+  snippet for RGB and OKLab conversion, include its version in the shader
+  manifest, and add the executable `common-grading-v1` benchmark scenario
+  described below.
+- `B09.2` (Wave 1, complete): Implement the four tone-zone nodes over one shared
+  kernel. Define smooth log-luminance zone weights, preserve chromaticity by
+  scaling RGB, leave alpha unchanged, and do not clip whites or blacks.
+- `B09.3` (Wave 2, active): Implement `tone.rgb_curve` with bounded per-channel
+  anchor counts and an independent CPU reference evaluator used only by tests
+  and documentation.
+- `B09.4` (Wave 2): Implement the shared OKLab path, `color.oklch_adjust`, and
   `color.hue_bands`. Freeze all eight band centers and wrap/feather behavior.
-- `B09.5`: Implement `color.black_white_mix`. A zero-weight vector is invalid;
-  output RGB channels are identical and alpha is preserved.
-- `B09.6`: Integrate arbitrary-order and branch-reuse coverage, extend the
-  conformance fixture to `grading-mask-chain-v3`, run the exact performance
+- `B09.5` (Wave 3): Implement `color.black_white_mix`. A zero-weight vector is
+  invalid; output RGB channels are identical and alpha is preserved.
+- `B09.6` (Wave 3): Integrate arbitrary-order and branch-reuse coverage, extend
+  the conformance fixture to `grading-mask-chain-v3`, run the exact performance
   scenarios, update public docs/examples/stubs, run the final macOS gate and one
   Linux acceptance, then mark B09 complete.
 
@@ -378,26 +385,26 @@ Why:
   transforms. Combining them with imported masks and geometry in one commit
   would make failures difficult to isolate.
 
-Implementation slices:
+Implementation waves:
 
-- `B10.1`: Freeze and implement the spatial-filter set. Start with separable
-  Gaussian blur as the halo foundation, then implement one parameterized local
-  contrast/unsharp node rather than separate clarity and texture aliases.
-  Implement noise reduction only with one documented edge-aware algorithm.
-  Every filter declares a normalized radius, halo, border policy, and exact
-  identity.
-- `B10.2`: Add imported raster masks as content-addressed typed Mask resources
-  with explicit bind-on-load behavior, grayscale/alpha interpretation, and
-  orientation normalization. Benchmark the current 1024-point brush before
-  choosing bounded segment indexing or cached rasterization; optimize only if
-  the agreed interactive budget is missed.
-- `B10.3`: Write the geometry contract first, including output dimensions,
-  origin, crop coordinates, rotation bounds, resampling, border behavior, and
-  preview/export scaling. Then implement crop, rotate, and scale on definition
-  geometry while preserving the separate execution geometry used by tiling.
-  Masks bind to an explicit image coordinate frame; a mask used across geometry
-  must pass through an explicit transform node rather than being resampled
-  implicitly.
+- `B10.1` (Wave 1): Freeze and implement the spatial-filter set. Start with
+  separable Gaussian blur as the halo foundation, then implement one
+  parameterized local contrast/unsharp node rather than separate clarity and
+  texture aliases. Implement noise reduction only with one documented
+  edge-aware algorithm. Every filter declares a normalized radius, halo,
+  border policy, and exact identity.
+- `B10.2` (Wave 1): Add imported raster masks as content-addressed typed Mask
+  resources with explicit bind-on-load behavior, grayscale/alpha
+  interpretation, and orientation normalization. Benchmark the current
+  1024-point brush before choosing bounded segment indexing or cached
+  rasterization; optimize only if the agreed interactive budget is missed.
+- `B10.3` (Wave 2, double-sized): Write the geometry contract first, including
+  output dimensions, origin, crop coordinates, rotation bounds, resampling,
+  border behavior, and preview/export scaling. Then implement crop, rotate, and
+  scale on definition geometry while preserving the separate execution geometry
+  used by tiling. Masks bind to an explicit image coordinate frame; a mask used
+  across geometry must pass through an explicit transform node rather than being
+  resampled implicitly.
 
 Exit criteria:
 
@@ -479,7 +486,8 @@ change the engine, graph semantics, or public package architecture:
 
 ## Slice and milestone verification
 
-Run the portable gate once for every slice:
+Run the portable gate once for every wave, after both slices have completed
+their focused implementation tests:
 
 ```bash
 cargo fmt --all -- --check
@@ -491,17 +499,19 @@ uv run maturin develop --release
 uv run pytest -q
 ```
 
-Also run the slice-specific focused tests while implementing. Do not have a
-separate review agent rerun the same full suite; review the diff directly and
-use the single full gate as the acceptance run.
+Run slice-specific focused tests while implementing. Do not have a separate
+review agent rerun the same full suite; review the wave diff directly and use
+the single full gate as the acceptance run. If the gate fails, reproduce only
+the failing and directly related tests, fix the root cause, then run the full
+gate once more.
 
-Each accepted slice must:
+Each accepted wave must:
 
-- Update its affected public API docs, type stubs, examples, and
+- Update the affected public API docs, type stubs, examples, `PLAN.md`, and
   `WORKSTATE.md`.
 - Leave the worktree clean after committing.
 
-The final slice of a milestone must additionally:
+The final wave of a milestone must additionally:
 
 - Render one real RAW file and verify orientation, color metadata, and ICC.
 - Run one Linux container acceptance for the current tree.

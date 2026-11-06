@@ -10,7 +10,7 @@ use crate::graph::{
     BrushMaskSettings, BrushStroke, ColorRangeMaskSettings, ColorSpace, ColorWheelSettings,
     DitherMode, GamutMapping, Graph, LinearGradientMaskSettings, LuminanceRangeMaskSettings,
     MaskBlurSettings, MaskCombineOp, MaskId, Node, NodeId, OutputSettings, RadialMaskSettings,
-    SelectiveColorSettings, ThreeWayGradeSettings,
+    SelectiveColorSettings, ThreeWayGradeSettings, ToneZone,
 };
 use crate::lut::{CUBE_FORMAT_VERSION, Lut};
 use crate::raw::{SourceIdentity, SourceProfile};
@@ -197,6 +197,10 @@ fn node_spec(node_type: &str) -> Result<NodeSpec> {
         | "tone.contrast"
         | "tone.log_curve"
         | "tone.black_white_point"
+        | "tone.shadows"
+        | "tone.highlights"
+        | "tone.whites"
+        | "tone.blacks"
         | "color.three_way_grade"
         | "color.selective" => (IMAGE_INPUT, PortKind::Image, 1),
         "color.convert" => (IMAGE_INPUT, PortKind::Image, 1),
@@ -427,6 +431,12 @@ struct LogToneCurveParams {
 struct BlackWhitePointParams {
     black_point: f32,
     white_point: f32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToneZoneParams {
+    amount: f32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -677,6 +687,21 @@ fn encode_node(graph: &Graph, node: &Node, id: NodeId) -> Result<NodeDocument> {
                 black_point: settings.black_point,
                 white_point: settings.white_point,
             })?,
+        ),
+        Node::ToneZone {
+            input,
+            zone,
+            amount,
+        } => (
+            match zone {
+                ToneZone::Blacks => "tone.blacks",
+                ToneZone::Shadows => "tone.shadows",
+                ToneZone::Highlights => "tone.highlights",
+                ToneZone::Whites => "tone.whites",
+            },
+            vec![input_document("image", PortKind::Image, *input)],
+            PortKind::Image,
+            to_params(ToneZoneParams { amount: *amount })?,
         ),
         Node::ThreeWayGrade { input, settings } => (
             "color.three_way_grade",
@@ -1067,6 +1092,17 @@ pub(crate) fn from_bytes(json: &[u8], sources: &[Photo], luts: &[Lut]) -> Result
                         white_point: params.white_point,
                     },
                 )?;
+            }
+            "tone.shadows" | "tone.highlights" | "tone.whites" | "tone.blacks" => {
+                let params: ToneZoneParams = parse_params(&node.params, &node.id)?;
+                let zone = match node.node_type.as_str() {
+                    "tone.shadows" => ToneZone::Shadows,
+                    "tone.highlights" => ToneZone::Highlights,
+                    "tone.whites" => ToneZone::Whites,
+                    "tone.blacks" => ToneZone::Blacks,
+                    _ => unreachable!("tone-zone type was matched above"),
+                };
+                graph.tone_zone(input_id(node, "image")?, zone, params.amount)?;
             }
             "color.three_way_grade" => {
                 let params: ThreeWayGradeParams = parse_params(&node.params, &node.id)?;
@@ -1585,6 +1621,10 @@ mod tests {
                 },
             )
             .unwrap();
+        image = graph.shadows(image, 0.15).unwrap();
+        image = graph.highlights(image, -0.1).unwrap();
+        image = graph.whites(image, 0.2).unwrap();
+        image = graph.blacks(image, -0.05).unwrap();
         image = graph
             .three_way_grade(
                 image,
@@ -1786,10 +1826,14 @@ mod tests {
             .iter()
             .map(|node| node["type"].as_str().unwrap())
             .collect();
-        assert_eq!(types.len(), 20);
+        assert_eq!(types.len(), 24);
         assert!(types.contains("source.photo"));
         assert!(types.contains("color.white_balance"));
         assert!(types.contains("color.saturation"));
+        assert!(types.contains("tone.shadows"));
+        assert!(types.contains("tone.highlights"));
+        assert!(types.contains("tone.whites"));
+        assert!(types.contains("tone.blacks"));
     }
 
     #[test]

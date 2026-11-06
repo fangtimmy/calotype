@@ -6,12 +6,14 @@ pub(crate) const REC2020_TO_XYZ: [[f32; 3]; 3] = [
     [0.000_000, 0.028_073, 1.060_985],
 ];
 
+#[cfg(test)]
 const OKLAB_M1: [[f32; 3]; 3] = [
     [0.818_933_04, 0.361_866_75, -0.128_859_71],
     [0.032_984_546, 0.929_311_9, 0.036_145_64],
     [0.048_200_3, 0.264_366_27, 0.633_851_7],
 ];
 
+#[cfg(test)]
 const OKLAB_M2: [[f32; 3]; 3] = [
     [0.210_454_26, 0.793_617_8, -0.004_072_047],
     [1.977_998_5, -2.428_592_2, 0.450_593_7],
@@ -114,14 +116,17 @@ pub(crate) fn saturation_matrix(amount: f32) -> [[f32; 3]; 3] {
     matrix
 }
 
+#[cfg(test)]
 pub(crate) fn rec2020_to_lms_matrix() -> [[f32; 3]; 3] {
     multiply(OKLAB_M1, REC2020_TO_XYZ)
 }
 
+#[cfg(test)]
 pub(crate) fn oklab_to_lms_matrix() -> [[f32; 3]; 3] {
     inverse(OKLAB_M2)
 }
 
+#[cfg(test)]
 pub(crate) fn lms_to_rec2020_matrix() -> [[f32; 3]; 3] {
     inverse(rec2020_to_lms_matrix())
 }

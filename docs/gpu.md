@@ -131,7 +131,22 @@ required.
 There is no public precision setting. An internal behavior-preserving storage
 optimization must invalidate affected cache entries.
 
-### 5.1 Analysis reductions
+### 5.1 Shared color math
+
+`shaders/color_math.wgsl` contains side-effect-free Rec.2020 luminance,
+Rec.2020-to-OKLab, OKLab-to-Rec.2020, OKLab/OKLCh conversion, signed cube-root,
+hue-wrap, hue-distance, and finite-value helpers. Grading kernels concatenate
+this source fragment before their node entry point; there is no runtime shader
+framework or dynamic include system.
+
+The fragment carries the marker `calotype-color-math-v1`. That exact version is
+part of `SHADER_MANIFEST` and therefore every Image, Mask, Source, and Output
+cache key. Editing the shared conversion constants or helpers without advancing
+the fragment and manifest versions is a cache-correctness bug. Three-way grade,
+selective color, color-range masks, and tone-zone nodes use the same conversion
+functions.
+
+### 5.2 Analysis reductions
 
 Inspection uses the same graph planner and WGSL node pipeline but stops at the
 requested Image or Mask node. It does not require an Output node and never reads

@@ -12,7 +12,9 @@ with ct.Engine() as engine:
     graph = ct.Graph()
     source = graph.synthetic_pattern(width=1600, height=1000)
     exposed = graph.exposure(source, ev=0.35)
-    result = graph.output(exposed, color_space="display-p3")
+    shaded = graph.shadows(exposed, amount=0.15)
+    graded = graph.highlights(shaded, amount=-0.1)
+    result = graph.output(graded, color_space="display-p3")
 
     analysis = engine.analyze(
         result,

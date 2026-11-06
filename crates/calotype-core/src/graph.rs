@@ -15,6 +15,34 @@ pub const MAX_MASK_BLUR_SIGMA: f32 = 0.02;
 pub const BUILTIN_COLOR_PROFILE: &str = "calotype-builtin-matrix-shaper";
 pub const BUILTIN_COLOR_PROFILE_VERSION: u32 = 1;
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ToneZone {
+    Blacks,
+    Shadows,
+    Highlights,
+    Whites,
+}
+
+impl ToneZone {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Blacks => "blacks",
+            Self::Shadows => "shadows",
+            Self::Highlights => "highlights",
+            Self::Whites => "whites",
+        }
+    }
+
+    pub(crate) fn shader_id(self) -> u32 {
+        match self {
+            Self::Blacks => 0,
+            Self::Shadows => 1,
+            Self::Highlights => 2,
+            Self::Whites => 3,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MaskId(NodeId);
 
@@ -377,6 +405,11 @@ pub(crate) enum Node {
         input: NodeId,
         settings: BlackWhitePointSettings,
     },
+    ToneZone {
+        input: NodeId,
+        zone: ToneZone,
+        amount: f32,
+    },
     ThreeWayGrade {
         input: NodeId,
         settings: ThreeWayGradeSettings,
@@ -481,6 +514,7 @@ impl Node {
                 | Self::Contrast { .. }
                 | Self::LogToneCurve { .. }
                 | Self::BlackWhitePoint { .. }
+                | Self::ToneZone { .. }
                 | Self::ThreeWayGrade { .. }
                 | Self::Blend { .. }
                 | Self::SelectiveColor { .. }
@@ -596,6 +630,32 @@ impl Graph {
         self.require_working_image(input)?;
         validate_black_white_point(settings)?;
         Ok(self.push(Node::BlackWhitePoint { input, settings }))
+    }
+
+    pub fn tone_zone(&mut self, input: NodeId, zone: ToneZone, amount: f32) -> Result<NodeId> {
+        self.require_working_image(input)?;
+        validate_tone_zone_amount(amount)?;
+        Ok(self.push(Node::ToneZone {
+            input,
+            zone,
+            amount,
+        }))
+    }
+
+    pub fn shadows(&mut self, input: NodeId, amount: f32) -> Result<NodeId> {
+        self.tone_zone(input, ToneZone::Shadows, amount)
+    }
+
+    pub fn highlights(&mut self, input: NodeId, amount: f32) -> Result<NodeId> {
+        self.tone_zone(input, ToneZone::Highlights, amount)
+    }
+
+    pub fn whites(&mut self, input: NodeId, amount: f32) -> Result<NodeId> {
+        self.tone_zone(input, ToneZone::Whites, amount)
+    }
+
+    pub fn blacks(&mut self, input: NodeId, amount: f32) -> Result<NodeId> {
+        self.tone_zone(input, ToneZone::Blacks, amount)
     }
 
     pub fn three_way_grade(
@@ -975,6 +1035,7 @@ impl Graph {
             | Node::Contrast { input, .. }
             | Node::LogToneCurve { input, .. }
             | Node::BlackWhitePoint { input, .. }
+            | Node::ToneZone { input, .. }
             | Node::ThreeWayGrade { input, .. }
             | Node::Blend { base: input, .. }
             | Node::SelectiveColor { input, .. }
@@ -1048,6 +1109,7 @@ impl Graph {
             | Node::Contrast { .. }
             | Node::LogToneCurve { .. }
             | Node::BlackWhitePoint { .. }
+            | Node::ToneZone { .. }
             | Node::ThreeWayGrade { .. }
             | Node::SelectiveColor { .. } => Ok(ColorSpace::Rec2020Linear),
             Node::Blend { base, .. } | Node::Opacity { input: base, .. } => {
@@ -1355,6 +1417,15 @@ fn validate_black_white_point(settings: BlackWhitePointSettings) -> Result<()> {
     {
         return Err(Error::graph(
             "white point must be finite, greater than black point, and at most 1",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_tone_zone_amount(amount: f32) -> Result<()> {
+    if !amount.is_finite() || !(-1.0..=1.0).contains(&amount) {
+        return Err(Error::graph(
+            "tone-zone amount must be finite and between -1 and 1",
         ));
     }
     Ok(())

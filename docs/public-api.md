@@ -200,6 +200,10 @@ Implemented numerical nodes currently include:
 | `graph.contrast(image, amount=...)` | `-1..1`, identity `0` | Log-luminance contrast around linear middle gray |
 | `graph.log_tone_curve(image, points=...)` | 2–16 finite, strictly increasing EV points | Piecewise-linear luminance curve in stops around middle gray |
 | `graph.black_white_point(image, black_point=..., white_point=...)` | `0 <= black < white <= 1`, identity `0/1` | Scene-linear luminance interval mapping |
+| `graph.shadows(image, amount=...)` | `-1..1`, identity `0` | Smooth raised-cosine shadow-zone luminance scale |
+| `graph.highlights(image, amount=...)` | `-1..1`, identity `0` | Smooth raised-cosine highlight-zone luminance scale |
+| `graph.whites(image, amount=...)` | `-1..1`, identity `0` | Smooth raised-cosine white-zone luminance scale without endpoint clipping |
+| `graph.blacks(image, amount=...)` | `-1..1`, identity `0` | Smooth raised-cosine black-zone luminance scale without endpoint clipping |
 | `graph.three_way_grade(image, shadows_hue=..., midtones_hue=..., highlights_hue=...)` | OKLab hue in degrees, per-range strength `0..1`, identity `0` | Smooth shadow/midtone/highlight color wheels |
 | `graph.selective_color(image, hue=..., ...)` | OKLCh angle in degrees, selectable width/feather, hue/saturation/lightness shifts | Circular hue-band grading in OKLab |
 | `graph.luminance_range_mask(image, low_ev=..., high_ev=..., feather_ev=...)` | Scene-linear EV relative to middle gray | Typed scalar luminance-range mask |
