@@ -72,10 +72,11 @@ rather than `wgpu`'s conservative default limits. Engine setup records at least:
 
 The current image path requires `Rgba32Float` upload, texture binding, and
 storage access; `R32Float` texture and storage access for masks; and
-`Rgba8Unorm` storage access plus copy-source access for encoded output. Missing
-required usages raise the typed capability error during engine creation. Filter
-support is reported rather than assumed; current resampling uses explicit
-texture loads and does not depend on a hardware filtering sampler.
+`Rgba8Unorm` texture-binding, storage, and copy-source access for encoded output
+and analysis. Missing required usages raise the typed capability error during
+engine creation. Filter support is reported rather than assumed; current
+resampling uses explicit texture loads and does not depend on a hardware
+filtering sampler.
 
 Each render plan declares requirements such as:
 
@@ -117,6 +118,60 @@ profile does not require shader `f16` support.
 
 There is no public precision setting. An internal behavior-preserving storage
 optimization must invalidate affected cache entries.
+
+### 5.1 Analysis reductions
+
+Inspection uses the same graph planner and WGSL node pipeline but stops at the
+requested Image or Mask node. It does not require an Output node and never reads
+back an image-sized RGBA frame.
+
+For an Image node, the selected execution texture is reduced by `scope.wgsl`
+into one storage buffer containing:
+
+- Three channel histograms.
+- One luminance histogram.
+- Waveform and vectorscope bins.
+- Per-channel low and high clipping counters.
+
+Output-node analysis invokes the same output kernel into one transient
+`Rgba8Unorm` analysis texture, then reads normalized stored levels in the scope
+and patch reductions. This is intentionally the same pipeline and storage
+conversion used by rendering, including NaN and infinity handling, so a
+same-build analysis cannot drift at quantization boundaries. The encoded
+analysis texture is not copied back to Rust. Image-node analysis uses shared
+non-finite detection to reject NaN or infinity with `AnalysisError`.
+`patch_stats.wgsl` uses the same execution texture to accumulate normalized
+patch count, min, max, and sum. `mask_analysis.wgsl` performs the equivalent
+coverage reduction for `R32Float` masks.
+
+Storage atomics are `uint32`, while Python receives `uint64` counters so sums do
+not overflow during array construction. Analysis rejects execution images above
+the `uint32` pixel-count limit before dispatch. Bin counts and buffer sizes are
+validated in Rust against fixed API limits and the selected adapter's maximum
+storage-buffer binding size. On the normal finite Image/Output path, one scope
+pixel contributes at most nine atomic increments; Image analysis adds one
+non-finite detection atomic on its error path.
+
+For identical execution pixels, integer scope counters and histogram-derived
+percentiles are exact across backends. Normal grading outputs in the conformance
+fixture are byte-identical across the tested Metal and Vulkan builds. The
+quantization-boundary fixture can store adjacent `u8` levels because upstream
+`f32` evaluation and fused operations are backend-dependent; each build's
+analysis must match its own actual frame, and integer scopes are not required to
+match when their execution pixels differ. Patch and mask workgroups reduce local
+`f32` sums, write one small partial record per 64x64 tile, and Rust combines the
+partials in `f64` before division. Patches are dispatched sequentially, so
+partial memory is bounded by one patch rather than growing with patch count and
+never requires reading back the full frame. It still grows linearly with the
+number of 64x64 workgroups, and therefore with execution-image area.
+Backend-dependent local addition order remains why cross-platform conformance
+treats scalar summaries as tolerance-bounded.
+
+Only the counters and patch summaries are read back. Full image pixels never
+cross the analysis boundary. Output analysis has one `Rgba8Unorm` temporary
+texture at execution-image size but no frame-sized mapping or copy. Dispatch
+counts and workgroup size derive from the validated output-bin count, so shaders
+always write inside allocated storage.
 
 ## 6. Render plan
 
@@ -236,7 +291,7 @@ GPU work:
 - Spatial filters and detail operations.
 - Statistics and scope generation where practical.
 
-Only small analysis data and encoded output cross back to the CPU.
+Only bounded analysis reductions and encoded output cross back to the CPU.
 
 ## 9. Shader organization
 

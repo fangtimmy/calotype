@@ -9,7 +9,8 @@ the other way around.
 2. [Public Python API](public-api.md)
 3. [Typed image graph](node-graph.md)
 4. [Color management](color.md)
-5. [RAW and decoded image ingestion](raw.md)
+5. [Inspection and scopes](inspection.md)
+6. [RAW and decoded image ingestion](raw.md)
 
 ## Why these boundaries exist
 
@@ -36,6 +37,7 @@ The following rules apply throughout the documentation:
 | [public-api.md](public-api.md) | Python SDK contract and error model |
 | [node-graph.md](node-graph.md) | Free-form typed DAG model, evaluation, caches, and serialization |
 | [color.md](color.md) | Color spaces, transforms, precision, and output policy |
+| [inspection.md](inspection.md) | GPU scope and patch semantics, analysis spaces, and limits |
 | [raw.md](raw.md) | Format-independent RAW metadata, decoding, demosaicing, and profiles |
 | [gpu.md](gpu.md) | GPU resource model, portability rules, and performance targets |
 | [testing.md](testing.md) | Correctness, portability, RAW coverage, and benchmark strategy |

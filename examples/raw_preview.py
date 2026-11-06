@@ -22,6 +22,16 @@ with ct.Engine() as engine:
     exposed = graph.exposure(source, ev=0.7)
     result = graph.output(exposed, color_space="display-p3")
 
+    before = engine.analyze(source, long_edge=1200)
+    after = engine.analyze(
+        exposed,
+        long_edge=1200,
+        patches=[(0.35, 0.25, 0.30, 0.30)],
+    )
+    print(before.diagnostics.analysis_space, before.rgb_percentiles)
+    print(after.diagnostics.analysis_space, after.rgb_percentiles)
+    print(after.patches[0].rgb_mean, after.patches[0].luminance_mean)
+
     preview = engine.render(result, long_edge=1200)
     print(preview.diagnostics)
     preview.save(output)

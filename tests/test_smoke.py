@@ -1,5 +1,7 @@
 import copy
+import importlib.util
 import json
+import math
 from pathlib import Path
 
 import calotype as ct
@@ -77,6 +79,421 @@ def test_render_statistics_and_numpy_view() -> None:
 
         with pytest.raises(ValueError, match="max_edge"):
             result.to_numpy(max_edge=0)
+
+
+def test_analysis_inspects_upstream_nodes_and_outputs_with_bounded_arrays() -> None:
+    with ct.Engine() as engine:
+        graph = ct.Graph()
+        source = graph.synthetic_pattern(width=64, height=48)
+        adjusted = graph.exposure(source, ev=0.5)
+        output = graph.output(adjusted, color_space="display-p3")
+        patch = (0.25, 0.25, 0.5, 0.5)
+
+        image_analysis = engine.analyze(
+            adjusted,
+            bins=8,
+            waveform_width=16,
+            waveform_levels=12,
+            vectorscope_size=12,
+            patches=[patch],
+        )
+
+        assert isinstance(image_analysis, ct.ImageAnalysis)
+        assert image_analysis.target_kind == "image"
+        assert image_analysis.diagnostics.analysis_space == "rec2020-linear"
+        assert image_analysis.diagnostics.execution_width == 64
+        assert image_analysis.diagnostics.execution_height == 48
+        assert image_analysis.diagnostics.resampling_policy == "none"
+        assert image_analysis.rgb_histogram.shape == (3, 8)
+        assert image_analysis.rgb_histogram.dtype == np.uint64
+        assert image_analysis.luminance_histogram.shape == (8,)
+        assert image_analysis.luminance_histogram.sum() == 64 * 48
+        assert image_analysis.rgb_histogram.sum() == 3 * 64 * 48
+        assert image_analysis.waveform.shape == (12, 16)
+        assert image_analysis.waveform.dtype == np.uint64
+        assert image_analysis.waveform.sum() == 64 * 48
+        assert image_analysis.vectorscope.shape == (12, 12)
+        assert image_analysis.vectorscope.sum() == 64 * 48
+        assert image_analysis.low_clipping_counts.shape == (3,)
+        assert image_analysis.low_clipping_percent.dtype == np.float64
+        assert image_analysis.percentile_levels == (0.01, 0.5, 0.99)
+        assert image_analysis.rgb_percentiles.shape == (3, 3)
+        assert image_analysis.luminance_percentiles.shape == (3,)
+        assert len(image_analysis.patches) == 1
+        assert image_analysis.patches[0].pixel_count == 32 * 24
+
+        output_analysis = engine.analyze(
+            output,
+            bins=8,
+            waveform_width=8,
+            waveform_levels=8,
+            vectorscope_size=8,
+            patches=[patch],
+        )
+        assert output_analysis.target_kind == "output"
+        assert output_analysis.diagnostics.analysis_space == "display-p3-encoded"
+        assert not np.array_equal(
+            output_analysis.patches[0].rgb_mean,
+            image_analysis.patches[0].rgb_mean,
+        )
+
+
+def test_analysis_uses_preview_execution_size_and_does_not_require_an_output() -> None:
+    with ct.Engine() as engine:
+        graph = ct.Graph()
+        source = graph.synthetic_pattern(width=80, height=48)
+        adjusted = graph.exposure(source, ev=-0.5)
+        graph.output(graph.contrast(adjusted, amount=0.2), color_space="srgb")
+
+        analysis = engine.analyze(
+            adjusted,
+            bins=8,
+            waveform_width=8,
+            waveform_levels=8,
+            vectorscope_size=8,
+            long_edge=40,
+        )
+
+        assert analysis.diagnostics.definition_width == 80
+        assert analysis.diagnostics.definition_height == 48
+        assert analysis.diagnostics.execution_width == 40
+        assert analysis.diagnostics.execution_height == 24
+        assert analysis.diagnostics.resampling_policy == "procedural"
+        assert analysis.pixel_count == 40 * 24
+        assert analysis.luminance_histogram.sum() == 40 * 24
+
+
+def test_analysis_repeatability_uses_exact_counts_and_bounded_scalar_tolerance() -> None:
+    with ct.Engine() as engine:
+        graph = ct.Graph()
+        source = graph.synthetic_pattern(width=96, height=64)
+        output = graph.output(
+            graph.selective_color(source, hue=30.0, saturation_shift=8.0),
+            color_space="display-p3",
+        )
+        kwargs = {
+            "bins": 16,
+            "waveform_width": 16,
+            "waveform_levels": 12,
+            "vectorscope_size": 12,
+            "patches": [(0.2, 0.2, 0.4, 0.3)],
+        }
+
+        first = engine.analyze(output, **kwargs)
+        second = engine.analyze(output, **kwargs)
+
+        assert np.array_equal(first.rgb_histogram, second.rgb_histogram)
+        assert np.array_equal(first.luminance_histogram, second.luminance_histogram)
+        assert np.array_equal(first.waveform, second.waveform)
+        assert np.array_equal(first.vectorscope, second.vectorscope)
+        assert np.array_equal(first.low_clipping_counts, second.low_clipping_counts)
+        assert np.array_equal(first.high_clipping_counts, second.high_clipping_counts)
+        assert np.allclose(
+            first.patches[0].rgb_mean,
+            second.patches[0].rgb_mean,
+            rtol=0.0,
+            atol=2.0e-5,
+        )
+
+
+def test_mask_analysis_is_typed_and_reports_coverage() -> None:
+    with ct.Engine() as engine:
+        graph = ct.Graph()
+        source = graph.synthetic_pattern(width=64, height=48)
+        mask = graph.radial_mask(
+            source,
+            center_x=0.5,
+            center_y=0.5,
+            radius_x=0.25,
+            radius_y=0.25,
+            feather=0.5,
+        )
+
+        analysis = engine.analyze(mask, bins=8)
+
+        assert isinstance(analysis, ct.MaskAnalysis)
+        assert analysis.diagnostics.analysis_space == "mask-coverage"
+        assert analysis.bins == 8
+        assert analysis.pixel_count == 64 * 48
+        assert analysis.coverage_histogram.shape == (8,)
+        assert analysis.coverage_histogram.dtype == np.uint64
+        assert analysis.coverage_histogram.sum() == 64 * 48
+        assert 0.0 <= analysis.coverage_min <= analysis.coverage_mean
+        assert analysis.coverage_mean <= analysis.coverage_max <= 1.0
+        assert repr(analysis).startswith("<calotype.MaskAnalysis")
+
+
+def test_analysis_rejects_invalid_targets_limits_and_patches() -> None:
+    with ct.Engine() as engine:
+        graph = ct.Graph()
+        source = graph.synthetic_pattern(width=32, height=24)
+        mask = graph.radial_mask(source, feather=0.2)
+
+        for kwargs, message in [
+            ({"bins": -1}, "bins"),
+            ({"bins": 3}, "bins"),
+            ({"waveform_width": 1}, "waveform_width"),
+            ({"waveform_levels": 1025}, "waveform_levels"),
+            ({"vectorscope_size": 1025}, "vectorscope_size"),
+            (
+                {
+                    "waveform_width": 1024,
+                    "waveform_levels": 1024,
+                    "vectorscope_size": 1024,
+                },
+                "element limit",
+            ),
+            ({"patches": [(0.0, 0.0, 0.0, 0.2)]}, "positive"),
+            ({"patches": [(float("nan"), 0.0, 0.2, 0.2)]}, "finite"),
+            ({"patches": [(0.8, 0.0, 0.4, 0.2)]}, "inside"),
+            ({"patches": [(0.0, 0.0, 0.1, 0.1)] * 33}, "at most"),
+            ({"long_edge": -1}, "long_edge"),
+            ({"long_edge": 0}, "long_edge"),
+        ]:
+            with pytest.raises(ct.AnalysisError, match=message):
+                engine.analyze(source, **kwargs)
+
+        assert isinstance(engine.analyze(mask, patches=[]), ct.MaskAnalysis)
+        with pytest.raises(ct.AnalysisError, match="patch analysis"):
+            engine.analyze(mask, patches=[(0.0, 0.0, 1.0, 1.0)])
+        with pytest.raises(TypeError, match="Node or calotype.Mask"):
+            engine.analyze("not a target")  # type: ignore[arg-type]
+
+
+def test_analysis_non_finite_semantics_are_typed_and_match_output_storage() -> None:
+    with ct.Engine() as engine:
+        graph = ct.Graph()
+        source = graph.synthetic_pattern(width=32, height=24)
+        non_finite = graph.exposure(source, ev=300.0)
+
+        with pytest.raises(ct.AnalysisError, match="non-finite"):
+            engine.analyze(non_finite)
+
+        output = graph.output(non_finite, color_space="srgb")
+        frame = engine.render(output)
+        actual = frame.to_numpy()
+        analysis = engine.analyze(
+            output,
+            bins=256,
+            waveform_width=8,
+            waveform_levels=8,
+            vectorscope_size=8,
+            patches=[(0.0, 0.0, 1.0, 1.0)],
+        )
+
+        expected_histogram = np.zeros((3, 256), dtype=np.uint64)
+        for channel in range(3):
+            indices = np.minimum(
+                actual[:, :, channel].astype(np.uint64) * 256 // 255,
+                255,
+            )
+            expected_histogram[channel] = np.bincount(indices.ravel(), minlength=256).astype(
+                np.uint64
+            )
+        assert np.array_equal(analysis.rgb_histogram, expected_histogram)
+        expected_patch = actual.astype(np.float64) / 255.0
+        assert np.allclose(
+            analysis.patches[0].rgb_mean,
+            expected_patch.mean(axis=(0, 1)),
+            rtol=0.0,
+            atol=2.0e-5,
+        )
+        assert np.array_equal(
+            analysis.patches[0].rgb_max,
+            expected_patch.max(axis=(0, 1)),
+        )
+
+
+def test_analysis_matches_same_build_output_at_a_quantization_boundary() -> None:
+    with ct.Engine() as engine:
+        graph = ct.Graph()
+        source = graph.synthetic_pattern(width=97, height=61)
+        output = graph.output(graph.exposure(source, ev=-0.5), color_space="srgb")
+
+        actual = engine.render(output).to_numpy()
+        analysis = engine.analyze(
+            output,
+            bins=256,
+            waveform_width=8,
+            waveform_levels=8,
+            vectorscope_size=8,
+            patches=[(76.01 / 97.0, 55.01 / 61.0, 0.99 / 97.0, 0.99 / 61.0)],
+        )
+
+        expected_histogram = np.zeros((3, 256), dtype=np.uint64)
+        for channel in range(3):
+            indices = np.minimum(
+                actual[:, :, channel].astype(np.uint64) * 256 // 255,
+                255,
+            )
+            expected_histogram[channel] = np.bincount(indices.ravel(), minlength=256).astype(
+                np.uint64
+            )
+        assert np.array_equal(analysis.rgb_histogram, expected_histogram)
+        assert analysis.patches[0].pixel_count == 1
+        assert np.array_equal(
+            np.rint(np.asarray(analysis.patches[0].rgb_mean) * 255.0).astype(np.int64),
+            actual[55, 76, :3].astype(np.int64),
+        )
+
+
+def test_analysis_patch_at_right_and_bottom_edge_selects_one_pixel() -> None:
+    with ct.Engine() as engine:
+        graph = ct.Graph()
+        source = graph.synthetic_pattern(width=2, height=2)
+        analysis = engine.analyze(
+            source,
+            patches=[
+                (0.99999999, 0.0, 1.0e-8, 0.5),
+                (0.0, 0.99999999, 0.5, 1.0e-8),
+            ],
+        )
+
+        assert [patch.pixel_count for patch in analysis.patches] == [1, 1]
+
+
+def test_conformance_close_rejects_unexpected_non_finite_values() -> None:
+    compare_path = Path(__file__).parent / "conformance" / "compare.py"
+    spec = importlib.util.spec_from_file_location("calotype_conformance_compare", compare_path)
+    assert spec is not None and spec.loader is not None
+    compare = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(compare)
+
+    compare.require_close("same infinity", [math.inf], [math.inf], 0.0)
+    compare.require_close("same negative infinity", -math.inf, -math.inf, 0.0)
+    compare.require_close("same nan", math.nan, math.nan, 0.0)
+    for reference, candidate in [
+        (math.nan, 0.0),
+        (math.inf, -math.inf),
+        (1.0, math.nan),
+    ]:
+        with pytest.raises(SystemExit):
+            compare.require_close("mismatch", reference, candidate, 1.0)
+
+
+def test_conformance_compare_rejects_swapped_waveform_dimensions() -> None:
+    compare_path = Path(__file__).parent / "conformance" / "compare.py"
+    spec = importlib.util.spec_from_file_location("calotype_conformance_compare", compare_path)
+    assert spec is not None and spec.loader is not None
+    compare = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(compare)
+
+    analysis = {
+        "target_kind": "output",
+        "diagnostics": {},
+        "bins": 4,
+        "pixel_count": 4,
+        "waveform_width": 4,
+        "waveform_levels": 2,
+        "vectorscope_size": 4,
+        "rgb_histogram": [[4, 0, 0, 0]] * 3,
+        "luminance_histogram": [4, 0, 0, 0],
+        "low_clipping_counts": [0, 0, 0],
+        "high_clipping_counts": [0, 0, 0],
+        "percentile_levels": [0.01, 0.5, 0.99],
+        "rgb_percentiles": [[0.125, 0.125, 0.125]] * 3,
+        "luminance_percentiles": [0.125, 0.125, 0.125],
+        "waveform": [[4, 0, 0, 0], [0, 0, 0, 0]],
+        "vectorscope": [[4, 0, 0, 0]] + [[0, 0, 0, 0]] * 3,
+        "patches": [],
+    }
+    candidate = copy.deepcopy(analysis)
+    candidate["waveform_width"], candidate["waveform_levels"] = (2, 4)
+
+    with pytest.raises(SystemExit, match="waveform"):
+        compare.compare_image_analysis("swapped", analysis, candidate)
+
+
+def test_conformance_oracle_rejects_analysis_that_disagrees_with_real_bytes() -> None:
+    fixture_path = Path(__file__).parent / "conformance" / "render_fixture.py"
+    spec = importlib.util.spec_from_file_location("calotype_conformance_fixture", fixture_path)
+    assert spec is not None and spec.loader is not None
+    fixture = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fixture)
+
+    pixels = np.array(
+        [
+            [[0, 153, 159], [1, 2, 3]],
+            [[254, 255, 128], [64, 65, 66]],
+        ],
+        dtype=np.uint8,
+    )
+    patches = [(0.0, 0.0, 1.0, 1.0)]
+    oracle = fixture.output_analysis_oracle(
+        pixels,
+        "srgb",
+        8,
+        patches,
+        waveform_width=4,
+        waveform_levels=4,
+        vectorscope_size=4,
+    )
+    analysis_fields = (
+        "bins",
+        "pixel_count",
+        "percentile_levels",
+        "waveform_width",
+        "waveform_levels",
+        "vectorscope_size",
+        "rgb_histogram",
+        "luminance_histogram",
+        "low_clipping_counts",
+        "high_clipping_counts",
+        "rgb_percentiles",
+        "luminance_percentiles",
+        "waveform",
+        "vectorscope",
+        "patches",
+    )
+    analysis = {field: copy.deepcopy(oracle[field]) for field in analysis_fields}
+    fixture.validate_output_analysis("matching", analysis, oracle, strict_luma=True)
+
+    wrong_histogram = copy.deepcopy(analysis)
+    wrong_histogram["rgb_histogram"][1][0] += 1
+    with pytest.raises(ValueError, match="rgb_histogram"):
+        fixture.validate_output_analysis(
+            "wrong-histogram", wrong_histogram, oracle, strict_luma=True
+        )
+
+    wrong_waveform = copy.deepcopy(analysis)
+    wrong_waveform["waveform"][0][0] += 1
+    wrong_waveform["waveform"][0][1] -= 1
+    with pytest.raises(ValueError, match="waveform"):
+        fixture.validate_output_analysis("wrong-waveform", wrong_waveform, oracle, strict_luma=True)
+
+    wrong_luminance_percentiles = copy.deepcopy(analysis)
+    wrong_luminance_percentiles["luminance_percentiles"][0] += 1.0 / 8.0
+    with pytest.raises(ValueError, match="luminance_percentiles"):
+        fixture.validate_output_analysis(
+            "wrong-luminance-percentiles",
+            wrong_luminance_percentiles,
+            oracle,
+            strict_luma=True,
+        )
+
+    wrong_patch = copy.deepcopy(analysis)
+    wrong_patch["patches"][0]["rgb_min"][1] += 1.0 / 255.0
+    with pytest.raises(ValueError, match="rgb_min"):
+        fixture.validate_output_analysis("wrong-patch", wrong_patch, oracle, strict_luma=True)
+
+    wrong_dimensions = copy.deepcopy(analysis)
+    wrong_dimensions["waveform_width"] += 1
+    with pytest.raises(ValueError, match="waveform"):
+        fixture.validate_output_analysis(
+            "wrong-dimensions", wrong_dimensions, oracle, strict_luma=True
+        )
+
+    fixture.validate_output_analysis("bounded-matching", analysis, oracle, strict_luma=False)
+
+
+def test_closed_engine_cannot_analyze() -> None:
+    engine = ct.Engine()
+    graph = ct.Graph()
+    source = graph.synthetic_pattern(width=32, height=24)
+    engine.close()
+
+    with pytest.raises(RuntimeError, match="closed"):
+        engine.analyze(source)
 
 
 def test_direct_output_branching_and_jpeg(tmp_path: Path) -> None:

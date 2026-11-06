@@ -9,7 +9,9 @@ selective-color plus three-way color-grade nodes currently available. Typed
 luminance, geometric, OKLCh color-range, and freehand brush masks, mask inversion
 and combination, typed mask blur, and masked blending support local adjustments.
 Graphs serialize as deterministic, versioned JSON and rebind RAW sources by
-content hash when loaded.
+content hash when loaded. Any Image or Output node can be inspected directly
+with bounded GPU histograms, waveform and vectorscope reductions, clipping and
+percentiles, normalized patch statistics, and typed mask coverage summaries.
 
 calotype is a local, deterministic, non-destructive image color-grading engine
 designed to be driven by AI-written Python programs.
@@ -66,6 +68,16 @@ with ct.Engine() as engine:
     result = engine.render(output, long_edge=1200)
     result.save("preview.jpg")
     print(result.stats.mean_luminance)
+
+    before = engine.analyze(balanced, long_edge=1200)
+    after = engine.analyze(
+        localized,
+        long_edge=1200,
+        patches=[(0.35, 0.25, 0.15, 0.20)],
+    )
+    print(before.diagnostics.analysis_space)  # rec2020-linear
+    print(before.high_clipping_percent)
+    print(after.patches[0].rgb_mean)
 ```
 
 The SDK remains an early API. The rest of the documentation describes the target
@@ -154,6 +166,7 @@ wgpu
 - [Documentation index](docs/README.md)
 - [Architecture](docs/architecture.md)
 - [Public Python API](docs/public-api.md)
+- [Inspection and scopes](docs/inspection.md)
 - [Typed image graph](docs/node-graph.md)
 - [Color management](docs/color.md)
 - [RAW and decoded image ingestion](docs/raw.md)

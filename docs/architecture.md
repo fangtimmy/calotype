@@ -246,6 +246,8 @@ Errors are grouped by stable, user-actionable categories:
 - Decoder failure or missing camera profile.
 - Invalid graph structure.
 - Invalid node parameter or incompatible port type.
+- Invalid inspection target type (`TypeError`).
+- Invalid inspection bins, scope dimensions, or patch geometry (`AnalysisError`).
 - Unsupported color transform.
 - GPU adapter unavailable or required capability missing.
 - Out-of-memory or image too large for the current scheduling limit.
@@ -257,7 +259,9 @@ interpretation.
 
 The Python binding maps missing required adapter features to `CapabilityError`.
 An image or dispatch extent beyond the current device limit maps to
-`ImageTooLargeError`, which subclasses `CapabilityError`.
+`ImageTooLargeError`, which subclasses `CapabilityError`. Invalid analysis
+parameters and options map to `AnalysisError`, which subclasses `ValueError`.
+Invalid target types map to `TypeError`.
 
 ## 11. Dependency direction
 

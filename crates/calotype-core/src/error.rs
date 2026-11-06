@@ -6,6 +6,8 @@ pub enum Error {
     Graph(String),
     #[error("render error: {0}")]
     Render(String),
+    #[error("analysis error: {0}")]
+    Analysis(String),
     #[error("decode error: {0}")]
     Decode(String),
     #[error("unsupported GPU capability: {0}")]
@@ -27,6 +29,10 @@ impl Error {
 
     pub(crate) fn render(message: impl fmt::Display) -> Self {
         Self::Render(message.to_string())
+    }
+
+    pub(crate) fn analysis(message: impl fmt::Display) -> Self {
+        Self::Analysis(message.to_string())
     }
 
     pub(crate) fn decode(message: impl fmt::Display) -> Self {

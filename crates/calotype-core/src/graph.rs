@@ -250,7 +250,7 @@ pub(crate) enum Node {
 }
 
 impl Node {
-    fn is_image(&self) -> bool {
+    pub(crate) fn is_image(&self) -> bool {
         matches!(
             self,
             Self::Synthetic { .. }

@@ -59,7 +59,7 @@ Cover:
 - GIL release during long operations.
 - Deterministic render results.
 - Graph save/load round trips.
-- Diagnostic NumPy export.
+- Bounded analysis NumPy export.
 - Multiple engines and images in one process.
 
 ### 3.3 Graph tests
@@ -132,6 +132,10 @@ Cover:
 - Cache reuse and eviction.
 - Device-loss error handling.
 - Out-of-memory behavior.
+- GPU scope, waveform, vectorscope, patch, and mask reduction correctness.
+- Reachable-subgraph analysis without an Output node.
+- Analysis readback bounds and absence of a frame-sized encoded-output readback.
+- Invalid analysis bins, dimensions, patch counts, and returned element totals.
 
 ## 4. Cross-platform conformance
 
@@ -141,7 +145,7 @@ correctness but contributes no performance result.
 
 ### 4.1 Deterministic fixture
 
-`tests/conformance/render_fixture.py` builds `grading-mask-chain-v1` entirely
+`tests/conformance/render_fixture.py` builds `grading-mask-chain-v2` entirely
 from the SDK's procedural test pattern. The graph includes white balance,
 exposure, contrast, three-way grading, selective color, brush and radial masks,
 mask combination, mask blur, masked exposure fusion, and sRGB/Display P3 output.
@@ -154,6 +158,10 @@ The script writes:
 - Output dimensions, color space, definition/execution size, and resampling.
 - Adapter, driver, backend, and capability limits.
 - Channel range, luminance, and clipping statistics.
+- A selected scene-linear upstream Image analysis and per-output RGB/luminance
+  histograms, waveform, vectorscope, clipping counts, percentiles, and patch
+  summaries.
+- Typed mask coverage extrema, mean, and histogram.
 - ICC profile size and semantic hash.
 
 The ICC creation timestamp at header bytes 24 through 35 is excluded from the
@@ -174,15 +182,44 @@ must match exactly. Pixel and statistic differences must satisfy all of:
 | Channel min/max statistic | 1 level |
 | Mean luminance | 1/255 |
 | Low/high clipping percentage | 0.1 percentage point |
+| Patch/mask scalar summaries | `2e-5` absolute |
 
 A same-platform comparison between a source build and an installed wheel must
-be pixel-identical. Cross-platform differences outside the table above are a
-release blocker.
+be pixel-identical. For identical execution pixels, RGB/luminance histogram,
+waveform, vectorscope, clipping, percentile, and mask-histogram counts are exact
+integer reductions and must match exactly. Patch and mask scalar extrema/means
+may differ by at most `2e-5` because workgroup-local `f32` sums can be ordered
+differently by conforming backends. Cross-platform differences outside the table
+above are a release blocker.
+
+Every conformance output manifest also contains an `analysis_oracle` derived
+from that same build's actual RGBA8 output bytes. The fixture and comparator
+require the analysis RGB and luminance histograms, clipping counts, all
+percentiles, waveform, vectorscope, scope dimensions, and patch
+count/min/max/means to agree with that oracle. This avoids accepting a buggy
+analysis merely because two backends share the same bug. The fixture includes a
+97x61 exposure case with a patch on the known 8-bit rounding boundary.
+
+The quantization-boundary case is checked against each build's own RGBA8 bytes.
+Its scene-linear input sits at a transfer-function rounding boundary, so
+conforming Metal and Vulkan `f32` evaluation can store adjacent 8-bit levels
+(the current acceptance builds produce 153 versus 154). Luma-dependent fields
+use a bounded oracle check in this one fixture: dimensions and totals must be
+exact, and the L1 distance from the NumPy reference is bounded by the number of
+pixels near a luma or chroma bin boundary. The fixture uses a conservative
+`4e-6` absolute luma error envelope and allows at most two changed vectorscope
+cells per uncertain pixel. Luma percentiles are checked against the analysis's
+own exact luminance histogram. RGB histograms, clipping, RGB percentiles,
+selected patch pixels, and patch byte extrema remain exact; patch scalar means
+retain the documented `2e-5` tolerance. Normal sRGB and Display P3 outputs do
+not use this exception: every waveform, vectorscope, and luminance-percentile
+value must exactly match their same-build RGBA8 oracle.
 
 The B02 acceptance run between `macos-m4pro-metal` and
 `linux-bookworm-arm64-lavapipe` produced identical RGB bytes for both outputs
-(maximum channel delta 0, normalized RMSE 0). The tolerance remains as headroom
-for other conforming floating-point implementations.
+(maximum channel delta 0, normalized RMSE 0). The quantization-boundary fixture
+is the deliberate exception: its actual RGBA8 bytes can differ by one level
+between backends, while each build's analysis must match its own frame.
 
 ### 4.3 Reproducing locally
 
@@ -250,6 +287,44 @@ Private corpus acceptance saves a real Sony RAW graph, reloads it with the same
 opened `Photo`, and compares both output color spaces pixel-for-pixel. The
 normalized ICC-profile hashes must match. Test files and camera names are
 evidence only; no source path or camera identity enters public defaults.
+
+### 4.5 Analysis acceptance
+
+B04 uses analytic procedural fixtures with values placed in known histogram,
+waveform, and vectorscope bins. Rust tests verify:
+
+- Exact RGB and luminance counts, clipping counts, and histogram percentile
+  midpoints for Image and Output targets.
+- The declared scene-linear Rec.2020 versus encoded target space.
+- Output analysis quantization and clipping agreement with the actual
+  same-build `Rgba8Unorm` output frame.
+- Analysis agreement with an oracle reconstructed from the same-build RGBA8
+  bytes, including exact RGB histogram counts and patch values at 8-bit
+  rounding boundaries.
+- Exact waveform and vectorscope placements and total counts.
+- Patch pixel bounds and mean/min/max values, including negative and HDR
+  scene-linear values.
+- Non-finite rules: Image analysis rejects NaN and infinities; Output analysis
+  matches the stored frame's NaN-to-zero and infinity saturation behavior.
+- Workgroup-local scalar reduction precision at 4097x4097 and 12000x9000, with
+  `f64` CPU aggregation and no finite sentinels.
+- Constant, hard-edge, and soft-edge mask coverage.
+- Selected upstream points on branched graphs without an Output node.
+- Analysis limits, normalized patch validation, storage-buffer limits, and
+  `uint32` pixel-count rejection.
+- Right/bottom-edge patches still select one pixel after normalized float
+  rectangle rounding.
+
+The GPU test harness records each readback's label and byte count. A normal
+inspection may read back bounded scope counters and patch summary buffers and
+may allocate one `Rgba8Unorm` analysis texture, but it creates no frame-sized
+encoded-output readback. Instrumentation is test-only; production code does not
+expose a diagnostic flag.
+
+Python tests exercise the same API with preview `long_edge`, selected upstream
+Image nodes, Display P3 Output nodes, typed masks, NumPy shapes and dtypes, and
+typed validation errors. Real-camera RAW files are manual acceptance evidence;
+generic tests use synthetic fixtures.
 
 ## 5. Reference implementation
 

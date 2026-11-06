@@ -2,7 +2,7 @@
 
 Updated: 2026-11-06
 Branch: `rewrite/rust-core`
-Latest feature commit: `feat: persist graph definitions` (B03).
+Latest feature commit: `feat: add GPU inspection and scopes (B04).`
 
 ## Objective
 
@@ -17,6 +17,27 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 
 ## Current State
 
+- B04 adds `Engine.analyze(target, ...)` for any Image node, Output node, or
+  typed Mask. Image nodes report unclamped scene-linear Rec.2020; Output nodes
+  report quantized encoded sRGB or Display P3; masks report coverage. Results
+  include RGB and luminance histograms, per-channel clipping, `0.01/0.50/0.99`
+  histogram percentiles, waveform, vectorscope, normalized patch statistics,
+  and mask coverage summaries.
+- Inspection evaluates only the requested node's reachable subgraph and does
+  not require or serialize an Output node. Image analysis writes one reusable
+  scene-linear analysis texture and bounded counter buffers; Output analysis
+  runs the exact output pass into one transient `Rgba8Unorm` analysis texture
+  and reduces its stored levels without a frame-sized CPU readback.
+- Scope and mask histogram counters are exact `uint32` GPU atomics returned as
+  NumPy `uint64`. Patch and mask means use workgroup-local `f32` sums followed
+  by `f64` CPU aggregation, so cross-backend conformance allows `2e-5`
+  absolute error only for those scalar summaries. No full-resolution analysis
+  pixels cross to Python.
+- Analysis bounds are 4-1024 histogram bins, 2-1024 waveform width/levels and
+  vectorscope size, 32 patches, 1,048,576 total returned elements, and at most
+  `u32::MAX` execution pixels. Invalid options raise `AnalysisError`, a
+  `ValueError` subclass. Preview `long_edge` uses the B01 source-resampling and
+  normalized spatial semantics.
 - B02 adds a reproducible Debian/Linux container with Mesa lavapipe, a shared
   macOS/Linux verification script, deterministic cross-backend conformance
   fixture and comparison, abi3 wheel installation smoke tests, and a GitHub
@@ -55,8 +76,9 @@ Iterate toward a general, cross-platform professional RAW grading engine:
   scene-linear black/white point, log-luminance contrast, log-luminance tone
   curve, OKLCh selective color, three-way color grading, typed luminance,
   geometric, OKLCh color-range and freehand brush masks, typed mask blur,
-  inversion and combination, masked blending, sRGB/Display P3 export, render
-  analysis, a bounded diagnostic RGB view, and a one-image decoded-source cache.
+  inversion and combination, masked blending, sRGB/Display P3 export, bounded
+  node and mask inspection, a bounded diagnostic RGB view, and a one-image
+  decoded-source cache.
 - B01 separates graph definition dimensions from render execution dimensions.
   A preview uploads the cached decoded source once, applies an exact GPU
   area-average box filter in scene-linear RGBA, and executes every reachable
@@ -155,7 +177,7 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 ## Next Batch
 
 The authoritative execution queue is [PLAN.md](PLAN.md). The next batch is
-`B04: Inspection and scopes`.
+`B05: Cross-render caches and memory budget`. B05 has not been started.
 
 ## Verification
 
@@ -173,10 +195,25 @@ uv run pytest -q
 
 Latest batch verification:
 
-- `scripts/verify.sh` passes from the same source on macOS Metal and in the
-  Debian 12 arm64 Linux container.
-- B03 passes `cargo fmt`, Clippy with `-D warnings`, 54 Rust tests, Ruff
-  check/format, release `maturin develop`, and 22 Python tests.
+- B04 passes `cargo fmt --all -- --check`, Clippy with `-D warnings`, 73 Rust
+  tests, Ruff check/format, release `maturin develop`, and 34 Python tests.
+- The macOS and Linux conformance fixture now includes a selected upstream
+  scene-linear Image analysis plus per-output histogram, waveform, vectorscope,
+  clipping, percentile, and mask-histogram counts, plus patch and mask scalar
+  summaries under the `2e-5` tolerance.
+- Every output analysis is also compared with an oracle reconstructed from its
+  own build's RGBA8 bytes, including complete waveform, vectorscope, and
+  luminance-percentile fields for normal sRGB and Display P3 outputs. The 97x61
+  exposure boundary case uses the documented bounded luma oracle: Metal
+  analysis and bytes both store green 153 with histogram bins `20/17`;
+  Vulkan/lavapipe both store 154. Cross-platform output tolerance is one level
+  at that hardware-dependent boundary; full grading outputs and their scope
+  arrays remain identical.
+- The second review reran the current fixture against the `final3` Linux wheel:
+  sRGB and Display P3 outputs were pixel-identical across Mac/Linux; the
+  quantization-boundary fixture had maximum channel delta `1`, normalized RMSE
+  `0.00002943`, and PSNR `90.62 dB`, with each analysis matching its same-build
+  actual bytes.
 - The Linux adapter is `llvmpipe (LLVM 15.0.6, 128 bits)` through Vulkan,
   Mesa 22.3.6, with all required f32/R32Float/RGBA8 storage capabilities.
 - Built and installed wheels:
@@ -184,16 +221,35 @@ Latest batch verification:
   `calotype-0.1.0-cp310-abi3-manylinux_2_35_aarch64.whl`.
 - Both wheels render the synthetic conformance graph from a clean environment
   and match their source build pixel-for-pixel.
-- macOS Metal and Linux Vulkan/lavapipe produce pixel-identical sRGB and Display
-  P3 conformance outputs. Adapter, color space, dimensions, ICC semantics, and
-  output statistics also match.
 - The Linux image contains its own source copy and never mounts the host
   repository. A full Linux run left the host
   `python/calotype/_native.abi3.so` hash unchanged and it remained a Mach-O
   arm64 binary; the host extension also imported successfully afterward.
-- macOS real-RAW acceptance rendered Sony ILCE-7CM2 `DSC00971.ARW` from
-  3072x4608 to an 800x1200 Display P3 preview with `area-average` resampling.
-  The PNG contains a 600-byte Display P3 ICC profile.
+- B04 real-RAW acceptance inspected a 3072x4608 ARW at a 533x800 preview and
+  at full resolution. Source image-node luminance percentiles were
+  `0.005859, 0.107422, 0.302734`; after white balance and `+0.35 EV`, the
+  graded upstream point was `0.005859, 0.142578, 0.392578`. At 533x800, the sky
+  patch moved from `(0.105382, 0.127316, 0.200119)` in scene-linear Rec.2020 to
+  `(0.346304, 0.438291, 0.624122)` at the encoded Display P3 output. The
+  neutral-wall patch moved from `(0.118688, 0.112115, 0.108073)` to
+  `(0.368597, 0.364739, 0.407403)`. Analysis RGB/luminance histograms, clipping,
+  patch byte extrema, and full-resolution bytes matched the same-build rendered
+  frame exactly; worst preview patch-mean error was `2.49e-5` output levels.
+- On Apple M4 Pro/Metal with 256 bins, 256x256 waveform, 256x256 vectorscope,
+  and two patches, warmed 533x800 Output analysis took `7.158 ms` median over
+  five runs. The same analysis without `long_edge` at 3072x4608 took `31.950 ms`
+  median over three warmed runs. The exact output pass adds one transient
+  `Rgba8Unorm` analysis texture but no frame-sized readback. Interactive loops
+  should still bound work with `long_edge`; no analysis caching was added. The
+  normal finite scope path issues up to 9 atomic increments per execution pixel:
+  four histogram updates, one waveform, one vectorscope, and at most three
+  clipping counters because a channel's low and high clipping conditions are
+  mutually exclusive. Image non-finite detection adds one atomic on its error
+  path.
+- The selected private RAW contains architecture, sky, vegetation, and a neutral
+  wall but no reliable skin-tone region. Skin and other semantic patch categories
+  remain generic caller-chosen coordinates; no camera, scene, or crop is encoded
+  in the API or tests.
 - B03 real-RAW persistence acceptance saved and reloaded a grading graph for
   Sony ILCE-7CM2 `DSC00971.ARW` (3072x4608, source hash
   `sha256:ab97c50324e6fa61bec7e9ad203183aee500baf3eb3cb032031e0d390c14cf2f`)

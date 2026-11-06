@@ -304,35 +304,27 @@ dependency stack.
 
 ## 10. Scopes and analysis
 
-Analysis values are computed from a clearly declared space.
+Scopes and patch statistics are GPU reductions over one selected graph point.
+The analysis space is explicit in every result:
 
-The initial implementation reports lazy, output-referred statistics from the
-encoded result already read back for saving:
+- Image nodes: unclamped scene-linear Rec.2020.
+- sRGB output nodes: encoded sRGB.
+- Display P3 output nodes: encoded Display P3.
+- Mask nodes: coverage in `[0, 1]`.
 
-- Per-channel encoded minimum and maximum.
-- Low/high channel clipping percentages at encoded `0` and `255`.
-- Mean Rec.2020 luminance after decoding the output transfer function to linear
-  light and converting the result from the target primaries.
+Image and output values are never mixed in a single scope. Output analysis runs
+the same output transform and `Rgba8Unorm` storage conversion as export into a
+transient analysis texture, then reduces its normalized stored levels. It does
+not create or read back the frame-sized RGBA buffer used by `Engine.render`.
+Image analysis rejects non-finite scene-linear RGB rather than returning
+corrupted reductions. Only bounded histograms, waveform/vectorscope grids,
+patch summaries, and mask summaries cross back to Python.
 
-These values describe the display-referred output after clipping, not the
-unclipped scene-linear intermediate. Accessing them does not add another GPU
-readback. A bounded `(height, width, 3)` `uint8` RGB view is also available as a
-diagnostic copy; full-resolution Python pixel transport is not part of the
-normal rendering path.
-
-Required analysis outputs:
-
-- Channel histograms.
-- Luminance histogram.
-- Clipping percentages at low and high ends.
-- Per-channel black and white points.
-- Saturation distribution.
-- Waveform and parade data.
-- Vectorscope data.
-- Sampled patch values in working, Lab/OKLab, and output spaces.
-
-The preview shown to a user or AI should be display-referred. Numerical scope data
-must state whether it refers to the working image or the output image.
+Histogram binning, clipping, percentile midpoint, waveform orientation,
+vectorscope axes, patch coordinate, and preview-resampling semantics are
+normative in [Inspection and Scopes](./inspection.md). The preview shown to a
+user or AI is display-referred, while numerical analysis retains the declared
+working or encoded space described above.
 
 ## 11. Determinism
 

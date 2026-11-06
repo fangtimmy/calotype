@@ -352,7 +352,6 @@ A result contains:
 - Output dimensions and color space.
 - Definition and execution dimensions plus the chosen resampling policy.
 - Statistics such as clipping, luminance percentiles, and channel ranges.
-- Optional histogram, waveform, or vectorscope data.
 - Diagnostics such as cache hit ratio and render duration.
 
 Saving is explicit:
@@ -395,7 +394,96 @@ defaults to `1024` and bounds the diagnostic transfer. This is not the default
 rendering path: NumPy receives the completed Rust-processed pixels and does not
 participate in image processing.
 
-## 9. Graph persistence
+## 9. Inspection and scopes
+
+`engine.analyze` inspects any selected Image `Node`, Output `Node`, or typed
+`Mask` without requiring a final output:
+
+```python
+analysis = engine.analyze(
+    graded,
+    bins=256,
+    waveform_width=256,
+    waveform_levels=256,
+    vectorscope_size=256,
+    patches=[(0.35, 0.25, 0.15, 0.20)],
+    long_edge=2048,
+)
+
+print(analysis.diagnostics.analysis_space)
+print(analysis.rgb_histogram.shape, analysis.rgb_histogram.dtype)
+print(analysis.rgb_percentiles)
+print(analysis.patches[0].rgb_mean)
+```
+
+The target determines the declared space:
+
+| Target | Result | `analysis_space` |
+| --- | --- | --- |
+| Image node | `ImageAnalysis` | `rec2020-linear` |
+| sRGB output | `ImageAnalysis` | `srgb-encoded` |
+| Display P3 output | `ImageAnalysis` | `display-p3-encoded` |
+| Mask | `MaskAnalysis` | `mask-coverage` |
+
+Output analysis runs the exact output pipeline into a transient `Rgba8Unorm`
+analysis texture and reads those normalized stored levels, so quantization
+matches the same-build exported frame. Integer scope counts are exact across
+backends for identical execution pixels. Normal conformance outputs are
+byte-identical across the tested backends, but a quantization-boundary input can
+store adjacent 8-bit levels because upstream `f32` evaluation differs; analysis
+is guaranteed against its own build's actual output. Cross-backend scope
+equality is required only when the execution pixels themselves are identical.
+Patch and mask means use workgroup-local `f32` sums followed by `f64` CPU
+aggregation, avoiding global float atomics; cross-backend scalar differences
+retain the documented `2e-5` tolerance.
+
+An `ImageAnalysis` exposes:
+
+| Field | Shape / type | Meaning |
+| --- | --- | --- |
+| `rgb_histogram` | `(3, bins)`, `uint64` | Per-channel histogram |
+| `luminance_histogram` | `(bins,)`, `uint64` | Analysis-space luminance histogram |
+| `low_clipping_counts`, `high_clipping_counts` | `(3,)`, `uint64` | Exact per-channel sample counts |
+| `low_clipping_percent`, `high_clipping_percent` | `(3,)`, `float64` | Clipping as percentages |
+| `rgb_percentiles` | `(3, 3)`, `float64` | Percentiles at `0.01`, `0.50`, `0.99` |
+| `luminance_percentiles` | `(3,)`, `float64` | Percentiles at the same levels |
+| `waveform` | `(waveform_levels, waveform_width)`, `uint64` | Luminance distribution by image column |
+| `vectorscope` | `(vectorscope_size, vectorscope_size)`, `uint64` | Cb/Cr distribution |
+| `patches` | `list[PatchStatistics]` | Normalized-patch RGB/luminance summaries |
+
+A `MaskAnalysis` exposes `coverage_min`, `coverage_max`, `coverage_mean`, and a
+bounded `coverage_histogram`. Image patches are rejected for a mask target. An
+empty patch sequence is valid for a mask; a non-empty sequence raises
+`AnalysisError`.
+
+Analysis uses only the requested node's reachable subgraph and performs GPU
+reductions. It returns bounded arrays and summaries, never full image pixels.
+Output analysis allocates one `Rgba8Unorm` analysis texture but does not create
+or read back a frame-sized RGBA buffer. `long_edge` follows the same preview
+source-resampling and spatial semantics as `render`.
+
+Image-node analysis rejects NaN or infinite RGB samples with `AnalysisError`.
+Output-node analysis follows the real output path: NaN becomes zero and
+infinities saturate at the encoded endpoint.
+
+The implementation limits are:
+
+| Item | Limit |
+| --- | --- |
+| Histogram bins | `4..=1024` |
+| Waveform width and levels | `2..=1024` each |
+| Vectorscope size | `2..=1024` |
+| Patches | At most `32` |
+| Total returned analysis elements | `1,048,576` |
+
+Patches use `(x, y, width, height)` normalized to upright image coordinates.
+Invalid dimensions, patches, or limits raise `AnalysisError`, a
+`ValueError` subclass. An analysis target that is neither a Node nor a Mask
+raises `TypeError`. Histogram, clipping, percentile, waveform, vectorscope, and
+patch semantics are normative in
+[inspection.md](inspection.md).
+
+## 10. Graph persistence
 
 Graphs serialize independently of Python objects:
 
@@ -432,7 +520,7 @@ invalid source bindings raise `GraphError`. It subclasses `ValueError`.
 See [node-graph.md](node-graph.md#11-serialization) for the current
 `calotype.graph` schema.
 
-## 10. Errors
+## 11. Errors
 
 Errors are Python exceptions with stable, user-actionable categories:
 
@@ -468,7 +556,10 @@ Graph document parsing, schema validation, parameter reconstruction, and source
 binding failures raise `GraphError`. Invalid arguments to graph construction
 methods continue to raise `ValueError` directly.
 
-## 11. No implicit fallback
+Analysis option and patch validation failures raise `AnalysisError`, which also
+subclasses `ValueError`. Invalid analysis target types raise `TypeError`.
+
+## 12. No implicit fallback
 
 If a profile is missing, a required color transform is unsupported, or a GPU
 capability is absent, the SDK fails clearly. It must not silently change color
@@ -478,7 +569,7 @@ renderer.
 Tests may use a CPU reference implementation. That reference is not a public
 fallback.
 
-## 12. MCP and other adapters
+## 13. MCP and other adapters
 
 An MCP server may later expose selected SDK operations as tools. It should:
 
@@ -490,7 +581,7 @@ An MCP server may later expose selected SDK operations as tools. It should:
 The engine and Python SDK must not depend on MCP types or transport behavior.
 Adding a new adapter should require no change to the Rust core.
 
-## 13. API stability
+## 14. API stability
 
 Before 1.0, concrete names and signatures may change. The following concepts are
 contractual:
@@ -499,6 +590,7 @@ contractual:
 - Resource ownership is explicit.
 - Graphs are free-form typed DAGs.
 - Pixel data is not transported through Python by default.
+- Analysis returns bounded reductions and summaries, not full image pixels.
 - Platform and camera details do not appear in generic operations.
 - Color spaces and transforms are explicit.
 - There is no hidden fixed pipeline.

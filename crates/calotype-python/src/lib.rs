@@ -5,16 +5,18 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use calotype_core::{
+    AnalysisDiagnostics as CoreAnalysisDiagnostics, AnalysisOptions, AnalysisPatch,
     BlackWhitePointSettings, BrushMaskSettings, BrushStroke as CoreBrushStroke,
     ColorRangeMaskSettings, ColorSpace, ColorWheelSettings, Engine as CoreEngine, Frame,
-    FrameStats, GpuCapabilities, Graph as CoreGraph, LinearGradientMaskSettings,
-    LuminanceRangeMaskSettings, MaskBlurSettings, MaskCombineOp, MaskId, NodeId,
+    FrameStats, GpuCapabilities, Graph as CoreGraph, ImageAnalysis as CoreImageAnalysis,
+    LinearGradientMaskSettings, LuminanceRangeMaskSettings, MaskAnalysis as CoreMaskAnalysis,
+    MaskBlurSettings, MaskCombineOp, MaskId, NodeId, PatchStatistics as CorePatchStatistics,
     Photo as CorePhoto, RadialMaskSettings, RenderDiagnostics as CoreRenderDiagnostics,
     SelectiveColorSettings, ThreeWayGradeSettings,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyByteArray, PyString};
+use pyo3::types::{PyAny, PyByteArray, PyString, PyTuple};
 
 pyo3::create_exception!(
     _native,
@@ -33,6 +35,12 @@ pyo3::create_exception!(
     GraphError,
     PyValueError,
     "A graph document or source binding is invalid."
+);
+pyo3::create_exception!(
+    _native,
+    AnalysisError,
+    PyValueError,
+    "Inspection parameters or analysis targets are invalid."
 );
 
 #[pyclass(module = "calotype._native")]
@@ -126,6 +134,91 @@ impl Engine {
             inner: frame,
             stats: OnceLock::new(),
         })
+    }
+
+    #[pyo3(signature = (
+        target,
+        *,
+        bins=256,
+        waveform_width=256,
+        waveform_levels=256,
+        vectorscope_size=256,
+        patches=None,
+        long_edge=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn analyze<'py>(
+        &self,
+        py: Python<'py>,
+        target: &Bound<'py, PyAny>,
+        bins: i64,
+        waveform_width: i64,
+        waveform_levels: i64,
+        vectorscope_size: i64,
+        patches: Option<Vec<(f32, f32, f32, f32)>>,
+        long_edge: Option<i64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let engine = self
+            .inner
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("engine is closed"))?;
+        let options = AnalysisOptions {
+            bins: analysis_u32("bins", bins)?,
+            waveform_width: analysis_u32("waveform_width", waveform_width)?,
+            waveform_levels: analysis_u32("waveform_levels", waveform_levels)?,
+            vectorscope_size: analysis_u32("vectorscope_size", vectorscope_size)?,
+            patches: patches
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(x, y, width, height)| AnalysisPatch {
+                    x,
+                    y,
+                    width,
+                    height,
+                })
+                .collect(),
+        };
+        let long_edge = long_edge
+            .map(|value| analysis_u32("long_edge", value))
+            .transpose()?;
+
+        if let Ok(node) = target.cast::<Node>() {
+            let (graph, id) = {
+                let node = node.try_borrow()?;
+                (Arc::clone(&node.graph), node.id)
+            };
+            let graph = graph
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+                .clone();
+            let analysis = py
+                .detach(|| engine.analyze_image(&graph, id, &options, long_edge))
+                .map_err(to_analysis_error)?;
+            return Ok(Py::new(py, ImageAnalysis { inner: analysis })?
+                .into_bound(py)
+                .into_any());
+        }
+
+        if let Ok(mask) = target.cast::<Mask>() {
+            let (graph, id) = {
+                let mask = mask.try_borrow()?;
+                (Arc::clone(&mask.graph), mask.id)
+            };
+            let graph = graph
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+                .clone();
+            let analysis = py
+                .detach(|| engine.analyze_mask(&graph, id, &options, long_edge))
+                .map_err(to_analysis_error)?;
+            return Ok(Py::new(py, MaskAnalysis { inner: analysis })?
+                .into_bound(py)
+                .into_any());
+        }
+
+        Err(pyo3::exceptions::PyTypeError::new_err(
+            "analysis target must be a calotype.Node or calotype.Mask",
+        ))
     }
 }
 
@@ -1044,6 +1137,345 @@ struct Statistics {
     inner: FrameStats,
 }
 
+#[pyclass(module = "calotype._native")]
+struct AnalysisDiagnostics {
+    inner: CoreAnalysisDiagnostics,
+}
+
+#[pymethods]
+impl AnalysisDiagnostics {
+    #[getter]
+    fn definition_width(&self) -> u32 {
+        self.inner.definition_width
+    }
+
+    #[getter]
+    fn definition_height(&self) -> u32 {
+        self.inner.definition_height
+    }
+
+    #[getter]
+    fn execution_width(&self) -> u32 {
+        self.inner.execution_width
+    }
+
+    #[getter]
+    fn execution_height(&self) -> u32 {
+        self.inner.execution_height
+    }
+
+    #[getter]
+    fn resampling_policy(&self) -> &'static str {
+        self.inner.resampling_policy.name()
+    }
+
+    #[getter]
+    fn analysis_space(&self) -> &str {
+        &self.inner.analysis_space
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "<calotype.AnalysisDiagnostics definition={}x{} execution={}x{} resampling={} space={}>",
+            self.inner.definition_width,
+            self.inner.definition_height,
+            self.inner.execution_width,
+            self.inner.execution_height,
+            self.inner.resampling_policy.name(),
+            self.inner.analysis_space
+        )
+    }
+}
+
+#[pyclass(module = "calotype._native")]
+struct PatchStatistics {
+    inner: CorePatchStatistics,
+}
+
+#[pymethods]
+impl PatchStatistics {
+    #[getter]
+    fn x(&self) -> f32 {
+        self.inner.x
+    }
+
+    #[getter]
+    fn y(&self) -> f32 {
+        self.inner.y
+    }
+
+    #[getter]
+    fn width(&self) -> f32 {
+        self.inner.width
+    }
+
+    #[getter]
+    fn height(&self) -> f32 {
+        self.inner.height
+    }
+
+    #[getter]
+    fn pixel_count(&self) -> u64 {
+        self.inner.pixel_count
+    }
+
+    #[getter]
+    fn rgb_mean(&self) -> (f64, f64, f64) {
+        self.inner.rgb_mean.into()
+    }
+
+    #[getter]
+    fn rgb_min(&self) -> (f64, f64, f64) {
+        self.inner.rgb_min.into()
+    }
+
+    #[getter]
+    fn rgb_max(&self) -> (f64, f64, f64) {
+        self.inner.rgb_max.into()
+    }
+
+    #[getter]
+    fn luminance_mean(&self) -> f64 {
+        self.inner.luminance_mean
+    }
+
+    #[getter]
+    fn luminance_min(&self) -> f64 {
+        self.inner.luminance_min
+    }
+
+    #[getter]
+    fn luminance_max(&self) -> f64 {
+        self.inner.luminance_max
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "<calotype.PatchStatistics xy=({:.4},{:.4}) size=({:.4},{:.4}) pixels={} rgb_mean=({:.4},{:.4},{:.4})>",
+            self.inner.x,
+            self.inner.y,
+            self.inner.width,
+            self.inner.height,
+            self.inner.pixel_count,
+            self.inner.rgb_mean[0],
+            self.inner.rgb_mean[1],
+            self.inner.rgb_mean[2]
+        )
+    }
+}
+
+#[pyclass(module = "calotype._native")]
+struct ImageAnalysis {
+    inner: CoreImageAnalysis,
+}
+
+#[pymethods]
+impl ImageAnalysis {
+    #[getter]
+    fn target_kind(&self) -> &'static str {
+        self.inner.target_kind
+    }
+
+    #[getter]
+    fn diagnostics(&self) -> AnalysisDiagnostics {
+        AnalysisDiagnostics {
+            inner: self.inner.diagnostics.clone(),
+        }
+    }
+
+    #[getter]
+    fn bins(&self) -> u32 {
+        self.inner.bins
+    }
+
+    #[getter]
+    fn pixel_count(&self) -> u64 {
+        self.inner.pixel_count
+    }
+
+    #[getter]
+    fn rgb_histogram<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        numpy_u64(
+            py,
+            &self.inner.rgb_histogram,
+            &[3, self.inner.bins as usize],
+        )
+    }
+
+    #[getter]
+    fn luminance_histogram<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        numpy_u64(
+            py,
+            &self.inner.luminance_histogram,
+            &[self.inner.bins as usize],
+        )
+    }
+
+    #[getter]
+    fn low_clipping_counts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        numpy_u64(py, &self.inner.low_clipping_counts, &[3])
+    }
+
+    #[getter]
+    fn high_clipping_counts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        numpy_u64(py, &self.inner.high_clipping_counts, &[3])
+    }
+
+    #[getter]
+    fn low_clipping_percent<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        numpy_f64(py, &self.inner.low_clipping_percent, &[3])
+    }
+
+    #[getter]
+    fn high_clipping_percent<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        numpy_f64(py, &self.inner.high_clipping_percent, &[3])
+    }
+
+    #[getter]
+    fn percentile_levels(&self) -> (f64, f64, f64) {
+        self.inner.percentile_levels.into()
+    }
+
+    #[getter]
+    fn rgb_percentiles<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        numpy_f64(py, self.inner.rgb_percentiles.as_flattened(), &[3, 3])
+    }
+
+    #[getter]
+    fn luminance_percentiles<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        numpy_f64(py, &self.inner.luminance_percentiles, &[3])
+    }
+
+    #[getter]
+    fn waveform_width(&self) -> u32 {
+        self.inner.waveform_width
+    }
+
+    #[getter]
+    fn waveform_levels(&self) -> u32 {
+        self.inner.waveform_levels
+    }
+
+    #[getter]
+    fn waveform<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        numpy_u64(
+            py,
+            &self.inner.waveform,
+            &[
+                self.inner.waveform_levels as usize,
+                self.inner.waveform_width as usize,
+            ],
+        )
+    }
+
+    #[getter]
+    fn vectorscope_size(&self) -> u32 {
+        self.inner.vectorscope_size
+    }
+
+    #[getter]
+    fn vectorscope<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        numpy_u64(
+            py,
+            &self.inner.vectorscope,
+            &[
+                self.inner.vectorscope_size as usize,
+                self.inner.vectorscope_size as usize,
+            ],
+        )
+    }
+
+    #[getter]
+    fn patches(&self, py: Python<'_>) -> PyResult<Vec<Py<PatchStatistics>>> {
+        self.inner
+            .patches
+            .iter()
+            .cloned()
+            .map(|inner| Py::new(py, PatchStatistics { inner }))
+            .collect()
+    }
+
+    #[getter]
+    fn analysis_time_ms(&self) -> f64 {
+        self.inner.analysis_time_ms
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "<calotype.ImageAnalysis target={} space={} bins={} pixels={} time_ms={:.2}>",
+            self.inner.target_kind,
+            self.inner.diagnostics.analysis_space,
+            self.inner.bins,
+            self.inner.pixel_count,
+            self.inner.analysis_time_ms
+        )
+    }
+}
+
+#[pyclass(module = "calotype._native")]
+struct MaskAnalysis {
+    inner: CoreMaskAnalysis,
+}
+
+#[pymethods]
+impl MaskAnalysis {
+    #[getter]
+    fn diagnostics(&self) -> AnalysisDiagnostics {
+        AnalysisDiagnostics {
+            inner: self.inner.diagnostics.clone(),
+        }
+    }
+
+    #[getter]
+    fn bins(&self) -> u32 {
+        self.inner.bins
+    }
+
+    #[getter]
+    fn pixel_count(&self) -> u64 {
+        self.inner.pixel_count
+    }
+
+    #[getter]
+    fn coverage_min(&self) -> f64 {
+        self.inner.coverage_min
+    }
+
+    #[getter]
+    fn coverage_max(&self) -> f64 {
+        self.inner.coverage_max
+    }
+
+    #[getter]
+    fn coverage_mean(&self) -> f64 {
+        self.inner.coverage_mean
+    }
+
+    #[getter]
+    fn coverage_histogram<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        numpy_u64(
+            py,
+            &self.inner.coverage_histogram,
+            &[self.inner.bins as usize],
+        )
+    }
+
+    #[getter]
+    fn analysis_time_ms(&self) -> f64 {
+        self.inner.analysis_time_ms
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "<calotype.MaskAnalysis space=mask-coverage min={:.4} max={:.4} mean={:.4} pixels={}>",
+            self.inner.coverage_min,
+            self.inner.coverage_max,
+            self.inner.coverage_mean,
+            self.inner.pixel_count
+        )
+    }
+}
+
 #[pymethods]
 impl Statistics {
     #[getter]
@@ -1097,14 +1529,47 @@ impl Statistics {
     }
 }
 
+fn numpy_u64<'py>(py: Python<'py>, values: &[u64], shape: &[usize]) -> PyResult<Bound<'py, PyAny>> {
+    let bytes = values
+        .iter()
+        .flat_map(|value| value.to_ne_bytes())
+        .collect::<Vec<_>>();
+    numpy_from_buffer(py, &bytes, "uint64", shape)
+}
+
+fn numpy_f64<'py>(py: Python<'py>, values: &[f64], shape: &[usize]) -> PyResult<Bound<'py, PyAny>> {
+    let bytes = values
+        .iter()
+        .flat_map(|value| value.to_ne_bytes())
+        .collect::<Vec<_>>();
+    numpy_from_buffer(py, &bytes, "float64", shape)
+}
+
+fn numpy_from_buffer<'py>(
+    py: Python<'py>,
+    bytes: &[u8],
+    dtype: &str,
+    shape: &[usize],
+) -> PyResult<Bound<'py, PyAny>> {
+    let numpy = py.import("numpy")?;
+    let buffer = PyByteArray::new(py, bytes);
+    let array = numpy.call_method1("frombuffer", (buffer, PyString::new(py, dtype)))?;
+    let shape = PyTuple::new(py, shape.iter().copied())?;
+    array.call_method1("reshape", (shape,))
+}
+
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<AnalysisDiagnostics>()?;
     module.add_class::<BrushStroke>()?;
     module.add_class::<Capabilities>()?;
     module.add_class::<Engine>()?;
     module.add_class::<Graph>()?;
+    module.add_class::<ImageAnalysis>()?;
     module.add_class::<Mask>()?;
+    module.add_class::<MaskAnalysis>()?;
     module.add_class::<Node>()?;
+    module.add_class::<PatchStatistics>()?;
     module.add_class::<Photo>()?;
     module.add_class::<RenderDiagnostics>()?;
     module.add_class::<RenderResult>()?;
@@ -1115,6 +1580,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.py().get_type::<ImageTooLargeError>(),
     )?;
     module.add("GraphError", module.py().get_type::<GraphError>())?;
+    module.add("AnalysisError", module.py().get_type::<AnalysisError>())?;
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }
@@ -1133,6 +1599,19 @@ fn to_value_error(error: calotype_core::Error) -> PyErr {
 
 fn to_graph_error(error: calotype_core::Error) -> PyErr {
     GraphError::new_err(error.to_string())
+}
+
+fn to_analysis_error(error: calotype_core::Error) -> PyErr {
+    match &error {
+        calotype_core::Error::Analysis(_) => AnalysisError::new_err(error.to_string()),
+        _ => to_runtime_error(error),
+    }
+}
+
+fn analysis_u32(name: &str, value: i64) -> PyResult<u32> {
+    u32::try_from(value).map_err(|_| {
+        AnalysisError::new_err(format!("{name} must be a non-negative 32-bit integer"))
+    })
 }
 
 fn source_bindings(py: Python<'_>, sources: Option<Vec<Py<Photo>>>) -> PyResult<Vec<CorePhoto>> {

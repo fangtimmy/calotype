@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::mem::size_of;
 use std::path::Path;
 use std::sync::{Mutex, mpsc};
 use std::time::Instant;
@@ -23,6 +24,16 @@ const COPY_ROW_ALIGNMENT: u32 = 256;
 const DEFAULT_MASK_TILE_SIZE: u32 = 1024;
 const WORKGROUP_X: u32 = 8;
 const WORKGROUP_Y: u32 = 8;
+pub const DEFAULT_ANALYSIS_BINS: u32 = 256;
+pub const DEFAULT_WAVEFORM_WIDTH: u32 = 256;
+pub const DEFAULT_WAVEFORM_LEVELS: u32 = 256;
+pub const DEFAULT_VECTORSCOPE_SIZE: u32 = 256;
+pub const MAX_ANALYSIS_BINS: u32 = 1024;
+pub const MAX_WAVEFORM_DIMENSION: u32 = 1024;
+pub const MAX_VECTORSCOPE_SIZE: u32 = 1024;
+pub const MAX_ANALYSIS_PATCHES: usize = 32;
+pub const MAX_ANALYSIS_ELEMENTS: u64 = 1_048_576;
+pub const ANALYSIS_PERCENTILES: [f64; 3] = [0.01, 0.5, 0.99];
 
 #[derive(Clone, Debug)]
 pub struct AdapterInfo {
@@ -105,6 +116,279 @@ impl RenderPlan {
     }
 }
 
+struct ImageAnalysisPlan {
+    root: NodeId,
+    target_kind: &'static str,
+    color_space: Option<ColorSpace>,
+    encoded: bool,
+    definition: (u32, u32),
+    execution: (u32, u32),
+    resampling_policy: ResamplingPolicy,
+}
+
+impl ImageAnalysisPlan {
+    fn new(
+        graph: &Graph,
+        node: NodeId,
+        long_edge: Option<u32>,
+        capabilities: &GpuCapabilities,
+    ) -> Result<Self> {
+        let (root, target_kind, color_space, encoded) = match graph.node(node)? {
+            Node::Output { input, color_space } => (*input, "output", Some(*color_space), true),
+            node_value if node_value.is_image() => (node, "image", None, false),
+            _ => {
+                return Err(Error::analysis(format!(
+                    "node {node} is not an image or output node"
+                )));
+            }
+        };
+        Self::from_root(
+            graph,
+            root,
+            target_kind,
+            color_space,
+            encoded,
+            long_edge,
+            capabilities,
+        )
+    }
+
+    fn from_root(
+        graph: &Graph,
+        root: NodeId,
+        target_kind: &'static str,
+        color_space: Option<ColorSpace>,
+        encoded: bool,
+        long_edge: Option<u32>,
+        capabilities: &GpuCapabilities,
+    ) -> Result<Self> {
+        let definition = graph.image_dimensions(root)?;
+        let execution = analysis_target_dimensions(definition, long_edge)?;
+        capabilities.validate_render_dimensions(definition, execution)?;
+        let resampling_policy = source_resampling_policy(graph, root, definition, execution)?;
+        Ok(Self {
+            root,
+            target_kind,
+            color_space,
+            encoded,
+            definition,
+            execution,
+            resampling_policy,
+        })
+    }
+
+    fn diagnostics(&self) -> AnalysisDiagnostics {
+        AnalysisDiagnostics {
+            definition_width: self.definition.0,
+            definition_height: self.definition.1,
+            execution_width: self.execution.0,
+            execution_height: self.execution.1,
+            resampling_policy: self.resampling_policy,
+            analysis_space: match self.color_space {
+                Some(color_space) => format!("{}-encoded", color_space.name()),
+                None => "rec2020-linear".to_string(),
+            },
+        }
+    }
+}
+
+struct MaskAnalysisPlan {
+    root: NodeId,
+    mask: MaskId,
+    definition: (u32, u32),
+    execution: (u32, u32),
+    resampling_policy: ResamplingPolicy,
+}
+
+impl MaskAnalysisPlan {
+    fn new(
+        graph: &Graph,
+        mask: MaskId,
+        long_edge: Option<u32>,
+        capabilities: &GpuCapabilities,
+    ) -> Result<Self> {
+        let root = mask.node_id();
+        let definition = graph.mask_dimensions(mask)?;
+        let execution = analysis_target_dimensions(definition, long_edge)?;
+        capabilities.validate_render_dimensions(definition, execution)?;
+        let resampling_policy = source_resampling_policy(graph, root, definition, execution)?;
+        Ok(Self {
+            root,
+            mask,
+            definition,
+            execution,
+            resampling_policy,
+        })
+    }
+
+    fn diagnostics(&self) -> AnalysisDiagnostics {
+        AnalysisDiagnostics {
+            definition_width: self.definition.0,
+            definition_height: self.definition.1,
+            execution_width: self.execution.0,
+            execution_height: self.execution.1,
+            resampling_policy: self.resampling_policy,
+            analysis_space: "mask-coverage".to_string(),
+        }
+    }
+}
+
+struct ScopeLayout {
+    rgb_histogram: usize,
+    luminance_histogram: usize,
+    waveform: usize,
+    vectorscope: usize,
+    clipping: usize,
+    non_finite: usize,
+    waveform_len: usize,
+    vectorscope_len: usize,
+    total: usize,
+}
+
+impl ScopeLayout {
+    fn new(options: &AnalysisOptions) -> Self {
+        let bins = options.bins as usize;
+        let waveform_len = options.waveform_width as usize * options.waveform_levels as usize;
+        let vectorscope_len = options.vectorscope_size as usize * options.vectorscope_size as usize;
+        let rgb_histogram = 0;
+        let luminance_histogram = 3 * bins;
+        let waveform = luminance_histogram + bins;
+        let vectorscope = waveform + waveform_len;
+        let clipping = vectorscope + vectorscope_len;
+        let non_finite = clipping + 6;
+        let total = non_finite + 1;
+        Self {
+            rgb_histogram,
+            luminance_histogram,
+            waveform,
+            vectorscope,
+            clipping,
+            non_finite,
+            waveform_len,
+            vectorscope_len,
+            total,
+        }
+    }
+}
+
+fn validate_analysis_options(options: &AnalysisOptions) -> Result<()> {
+    if !(4..=MAX_ANALYSIS_BINS).contains(&options.bins) {
+        return Err(Error::analysis(format!(
+            "analysis bins must be between 4 and {MAX_ANALYSIS_BINS}"
+        )));
+    }
+    for (name, value) in [
+        ("waveform_width", options.waveform_width),
+        ("waveform_levels", options.waveform_levels),
+        ("vectorscope_size", options.vectorscope_size),
+    ] {
+        if !(2..=MAX_WAVEFORM_DIMENSION).contains(&value) {
+            return Err(Error::analysis(format!(
+                "{name} must be between 2 and {MAX_WAVEFORM_DIMENSION}"
+            )));
+        }
+    }
+    if options.patches.len() > MAX_ANALYSIS_PATCHES {
+        return Err(Error::analysis(format!(
+            "analysis supports at most {MAX_ANALYSIS_PATCHES} patches"
+        )));
+    }
+    for (index, patch) in options.patches.iter().enumerate() {
+        if ![patch.x, patch.y, patch.width, patch.height]
+            .iter()
+            .all(|value| value.is_finite())
+        {
+            return Err(Error::analysis(format!(
+                "analysis patch {index} coordinates must be finite"
+            )));
+        }
+        if patch.x < 0.0
+            || patch.y < 0.0
+            || patch.width <= 0.0
+            || patch.height <= 0.0
+            || patch.x + patch.width > 1.0 + 1.0e-6
+            || patch.y + patch.height > 1.0 + 1.0e-6
+        {
+            return Err(Error::analysis(format!(
+                "analysis patch {index} must be a positive normalized rectangle inside [0, 1]"
+            )));
+        }
+    }
+
+    let elements = u64::from(options.bins) * 4
+        + u64::from(options.waveform_width) * u64::from(options.waveform_levels)
+        + u64::from(options.vectorscope_size) * u64::from(options.vectorscope_size)
+        + options.patches.len() as u64 * 13
+        + 6;
+    if elements > MAX_ANALYSIS_ELEMENTS {
+        return Err(Error::analysis(format!(
+            "analysis would return {elements} elements, above the {MAX_ANALYSIS_ELEMENTS}-element limit"
+        )));
+    }
+    Ok(())
+}
+
+fn analysis_target_dimensions(
+    definition: (u32, u32),
+    long_edge: Option<u32>,
+) -> Result<(u32, u32)> {
+    if long_edge == Some(0) {
+        return Err(Error::analysis("analysis long_edge must be positive"));
+    }
+    target_dimensions(definition.0, definition.1, long_edge)
+        .map_err(|error| Error::analysis(error.to_string()))
+}
+
+fn validate_analysis_pixel_count(execution: (u32, u32)) -> Result<()> {
+    let pixels = u64::from(execution.0) * u64::from(execution.1);
+    if pixels > u64::from(u32::MAX) {
+        return Err(Error::analysis(format!(
+            "analysis execution {}x{} has {pixels} pixels, above the uint32 scope-counter limit {}",
+            execution.0,
+            execution.1,
+            u32::MAX
+        )));
+    }
+    Ok(())
+}
+
+fn patch_pixel_bounds(patch: &AnalysisPatch, width: u32, height: u32) -> [u32; 4] {
+    let min_x = (patch.x * width as f32)
+        .floor()
+        .clamp(0.0, width.saturating_sub(1) as f32) as u32;
+    let min_y = (patch.y * height as f32)
+        .floor()
+        .clamp(0.0, height.saturating_sub(1) as f32) as u32;
+    let max_x = ((patch.x + patch.width) * width as f32)
+        .ceil()
+        .clamp((min_x + 1) as f32, width as f32) as u32;
+    let max_y = ((patch.y + patch.height) * height as f32)
+        .ceil()
+        .clamp((min_y + 1) as f32, height as f32) as u32;
+    [min_x, min_y, max_x, max_y]
+}
+
+fn percentile_values(histogram: &[u32], pixel_count: u64, bins: u32) -> [f64; 3] {
+    ANALYSIS_PERCENTILES.map(|percentile| {
+        let target = percentile * pixel_count as f64;
+        let mut cumulative = 0_u64;
+        for (index, count) in histogram.iter().enumerate() {
+            cumulative += u64::from(*count);
+            if cumulative as f64 >= target {
+                return (index as f64 + 0.5) / f64::from(bins);
+            }
+        }
+        1.0 - 0.5 / f64::from(bins)
+    })
+}
+
+fn encoded_luminance_weights(color_space: ColorSpace) -> [f32; 3] {
+    match color_space {
+        ColorSpace::Srgb => [0.212_673, 0.715_152, 0.072_175],
+        ColorSpace::DisplayP3 => [0.228_975, 0.691_739, 0.079_287],
+    }
+}
+
 pub struct Engine {
     renderer: GpuRenderer,
 }
@@ -127,6 +411,26 @@ impl Engine {
     pub fn render(&self, graph: &Graph, output: NodeId, long_edge: Option<u32>) -> Result<Frame> {
         self.renderer.render(graph, output, long_edge)
     }
+
+    pub fn analyze_image(
+        &self,
+        graph: &Graph,
+        node: NodeId,
+        options: &AnalysisOptions,
+        long_edge: Option<u32>,
+    ) -> Result<ImageAnalysis> {
+        self.renderer.analyze_image(graph, node, options, long_edge)
+    }
+
+    pub fn analyze_mask(
+        &self,
+        graph: &Graph,
+        mask: MaskId,
+        options: &AnalysisOptions,
+        long_edge: Option<u32>,
+    ) -> Result<MaskAnalysis> {
+        self.renderer.analyze_mask(graph, mask, options, long_edge)
+    }
 }
 
 pub struct Frame {
@@ -148,6 +452,96 @@ pub struct FrameStats {
     pub mean_luminance: f64,
     pub low_clipping_percent: f64,
     pub high_clipping_percent: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AnalysisPatch {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct AnalysisOptions {
+    pub bins: u32,
+    pub waveform_width: u32,
+    pub waveform_levels: u32,
+    pub vectorscope_size: u32,
+    pub patches: Vec<AnalysisPatch>,
+}
+
+impl Default for AnalysisOptions {
+    fn default() -> Self {
+        Self {
+            bins: DEFAULT_ANALYSIS_BINS,
+            waveform_width: DEFAULT_WAVEFORM_WIDTH,
+            waveform_levels: DEFAULT_WAVEFORM_LEVELS,
+            vectorscope_size: DEFAULT_VECTORSCOPE_SIZE,
+            patches: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AnalysisDiagnostics {
+    pub definition_width: u32,
+    pub definition_height: u32,
+    pub execution_width: u32,
+    pub execution_height: u32,
+    pub resampling_policy: ResamplingPolicy,
+    pub analysis_space: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct PatchStatistics {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub pixel_count: u64,
+    pub rgb_mean: [f64; 3],
+    pub rgb_min: [f64; 3],
+    pub rgb_max: [f64; 3],
+    pub luminance_mean: f64,
+    pub luminance_min: f64,
+    pub luminance_max: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImageAnalysis {
+    pub target_kind: &'static str,
+    pub diagnostics: AnalysisDiagnostics,
+    pub bins: u32,
+    pub pixel_count: u64,
+    pub rgb_histogram: Vec<u64>,
+    pub luminance_histogram: Vec<u64>,
+    pub low_clipping_counts: [u64; 3],
+    pub high_clipping_counts: [u64; 3],
+    pub low_clipping_percent: [f64; 3],
+    pub high_clipping_percent: [f64; 3],
+    pub percentile_levels: [f64; 3],
+    pub rgb_percentiles: [[f64; 3]; 3],
+    pub luminance_percentiles: [f64; 3],
+    pub waveform_width: u32,
+    pub waveform_levels: u32,
+    pub waveform: Vec<u64>,
+    pub vectorscope_size: u32,
+    pub vectorscope: Vec<u64>,
+    pub patches: Vec<PatchStatistics>,
+    pub analysis_time_ms: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct MaskAnalysis {
+    pub diagnostics: AnalysisDiagnostics,
+    pub bins: u32,
+    pub pixel_count: u64,
+    pub coverage_min: f64,
+    pub coverage_max: f64,
+    pub coverage_mean: f64,
+    pub coverage_histogram: Vec<u64>,
+    pub analysis_time_ms: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -329,9 +723,14 @@ struct GpuRenderer {
     blend: Kernel,
     masked_exposure: Kernel,
     output: Kernel,
+    scope: Kernel,
+    patch_stats: Kernel,
+    mask_analysis: Kernel,
     source_cache: Mutex<Option<(u64, GpuImage)>>,
     #[cfg(test)]
     allocations: Mutex<Vec<TextureAllocation>>,
+    #[cfg(test)]
+    readbacks: Mutex<Vec<ReadbackAllocation>>,
 }
 
 #[cfg(test)]
@@ -340,6 +739,13 @@ struct TextureAllocation {
     label: String,
     width: u32,
     height: u32,
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug)]
+struct ReadbackAllocation {
+    label: String,
+    bytes: u64,
 }
 
 impl GpuCapabilities {
@@ -360,11 +766,7 @@ impl GpuCapabilities {
             r32float,
             wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
         )?;
-        require_format_usages(
-            "Rgba8Unorm",
-            rgba8unorm,
-            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
-        )?;
+        require_format_usages("Rgba8Unorm", rgba8unorm, required_rgba8unorm_usages())?;
         let capabilities = Self {
             max_texture_dimension_2d: limits.max_texture_dimension_2d,
             max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
@@ -456,6 +858,12 @@ impl GpuCapabilities {
     }
 }
 
+fn required_rgba8unorm_usages() -> wgpu::TextureUsages {
+    wgpu::TextureUsages::TEXTURE_BINDING
+        | wgpu::TextureUsages::STORAGE_BINDING
+        | wgpu::TextureUsages::COPY_SRC
+}
+
 fn require_format_usages(
     format: &str,
     features: wgpu::TextureFormatFeatures,
@@ -529,6 +937,9 @@ impl GpuRenderer {
         let blend = Kernel::blend(&device);
         let masked_exposure = Kernel::masked_exposure(&device);
         let output = Kernel::output(&device);
+        let scope = Kernel::scope(&device);
+        let patch_stats = Kernel::patch_stats(&device);
+        let mask_analysis = Kernel::mask_analysis(&device);
 
         Ok(Self {
             _instance: instance,
@@ -554,9 +965,14 @@ impl GpuRenderer {
             blend,
             masked_exposure,
             output,
+            scope,
+            patch_stats,
+            mask_analysis,
             source_cache: Mutex::new(None),
             #[cfg(test)]
             allocations: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            readbacks: Mutex::new(Vec::new()),
         })
     }
 
@@ -584,43 +1000,7 @@ impl GpuRenderer {
                 input_image.width, input_image.height, width, height
             )));
         }
-        let output_texture = self.create_output_texture(width, height);
-        let output_view = output_texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let matrix = rec2020_to(color_space);
-        let params = OutputParams {
-            matrix_0: [matrix[0][0], matrix[0][1], matrix[0][2], 0.0],
-            matrix_1: [matrix[1][0], matrix[1][1], matrix[1][2], 0.0],
-            matrix_2: [matrix[2][0], matrix[2][1], matrix[2][2], 0.0],
-        };
-        let param_buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("output parameters"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-        let input_view = input_image
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("output bind group"),
-            layout: &self.output.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&input_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&output_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: param_buffer.as_entire_binding(),
-                },
-            ],
-        });
+        let output_image = self.encode_output(&input_image, color_space, "encoded output")?;
 
         let padded_bytes_per_row = width
             .checked_mul(4)
@@ -637,21 +1017,11 @@ impl GpuRenderer {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("output encoder"),
+                label: Some("output readback"),
             });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("output transform"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.output.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            let (x, y) = workgroups(width, height, WORKGROUP_X, WORKGROUP_Y);
-            pass.dispatch_workgroups(x, y, 1);
-        }
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &output_texture,
+                texture: &output_image.texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -671,6 +1041,8 @@ impl GpuRenderer {
             },
         );
         let submission = self.queue.submit(Some(encoder.finish()));
+        #[cfg(test)]
+        self.record_readback("encoded output", buffer_size);
 
         let slice = readback.slice(..);
         let (sender, receiver) = mpsc::channel();
@@ -708,6 +1080,531 @@ impl GpuRenderer {
             render_time_ms: started.elapsed().as_secs_f64() * 1000.0,
             diagnostics: plan.diagnostics,
         })
+    }
+
+    fn analyze_image(
+        &self,
+        graph: &Graph,
+        node: NodeId,
+        options: &AnalysisOptions,
+        long_edge: Option<u32>,
+    ) -> Result<ImageAnalysis> {
+        let started = Instant::now();
+        validate_analysis_options(options)?;
+        let plan = ImageAnalysisPlan::new(graph, node, long_edge, &self.capabilities)?;
+        let (width, height) = plan.execution;
+        validate_analysis_pixel_count(plan.execution)?;
+        self.validate_analysis_buffers(options)?;
+
+        let mut context = RenderContext::new(
+            graph,
+            plan.root,
+            plan.execution,
+            Some(DEFAULT_MASK_TILE_SIZE),
+        )?;
+        let image = self.evaluate_image(&mut context, plan.root)?;
+        if (image.width, image.height) != plan.execution {
+            return Err(Error::render(format!(
+                "analysis produced {}x{}; expected {}x{}",
+                image.width, image.height, width, height
+            )));
+        }
+
+        // The storage conversion is the output quantization contract.
+        let analysis_image = if plan.encoded {
+            self.encode_output(
+                &image,
+                plan.color_space.expect("encoded plans carry a color space"),
+                "analysis output encoding",
+            )?
+        } else {
+            image
+        };
+        let luma_weights = if plan.encoded {
+            encoded_luminance_weights(plan.color_space.expect("encoded plans carry a color space"))
+        } else {
+            crate::color::REC2020_LUMA
+        };
+        let chroma_scale = [
+            1.0 / (2.0 * (1.0 - luma_weights[2])),
+            1.0 / (2.0 * (1.0 - luma_weights[0])),
+        ];
+        let layout = ScopeLayout::new(options);
+        let params = AnalysisParams {
+            bins: options.bins,
+            waveform_width: options.waveform_width,
+            waveform_levels: options.waveform_levels,
+            vectorscope_size: options.vectorscope_size,
+            width,
+            height,
+            encoded: u32::from(plan.encoded),
+            patch_index: 0,
+            luma: [luma_weights[0], luma_weights[1], luma_weights[2], 0.0],
+            chroma_scale: [chroma_scale[0], chroma_scale[1], 0.0, 0.0],
+            rect_min: [0, 0],
+            rect_max: [0, 0],
+            rect_groups_x: 0,
+            _padding: [0; 3],
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("analysis parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let counters = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("scope counters"),
+                contents: &vec![0_u8; layout.total * size_of::<u32>()],
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            });
+        let source_view = analysis_image
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scope bind group"),
+            layout: &self.scope.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: param_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: counters.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(&self.scope, &bind_group, width, height, "scope reduction");
+        let counters = self.read_buffer_u32(&counters, layout.total as u64, "scope counters")?;
+        let non_finite = u64::from(counters[layout.non_finite]);
+        if non_finite != 0 {
+            return Err(Error::analysis(format!(
+                "image-node analysis encountered {non_finite} non-finite scene-linear samples; use an Output node to inspect deterministic clamped output storage"
+            )));
+        }
+
+        let patches = self.analyze_patches(
+            &analysis_image,
+            options,
+            &params,
+            &luma_weights,
+            plan.encoded,
+        )?;
+
+        let histogram_start = layout.rgb_histogram;
+        let luminance_start = layout.luminance_histogram;
+        let waveform_start = layout.waveform;
+        let vectorscope_start = layout.vectorscope;
+        let clipping_start = layout.clipping;
+        let bins = options.bins as usize;
+        let rgb_histogram = counters[histogram_start..histogram_start + 3 * bins]
+            .iter()
+            .map(|value| u64::from(*value))
+            .collect();
+        let luminance_histogram = counters[luminance_start..luminance_start + bins]
+            .iter()
+            .map(|value| u64::from(*value))
+            .collect::<Vec<_>>();
+        let pixel_count = u64::from(width) * u64::from(height);
+        let low_clipping_counts =
+            std::array::from_fn(|channel| u64::from(counters[clipping_start + channel]));
+        let high_clipping_counts =
+            std::array::from_fn(|channel| u64::from(counters[clipping_start + 3 + channel]));
+        let low_clipping_percent =
+            low_clipping_counts.map(|count| count as f64 / pixel_count as f64 * 100.0);
+        let high_clipping_percent =
+            high_clipping_counts.map(|count| count as f64 / pixel_count as f64 * 100.0);
+        let rgb_percentiles = std::array::from_fn(|channel| {
+            let histogram =
+                &counters[histogram_start + channel * bins..histogram_start + (channel + 1) * bins];
+            percentile_values(histogram, pixel_count, options.bins)
+        });
+        let luminance_percentiles = percentile_values(
+            &counters[luminance_start..luminance_start + bins],
+            pixel_count,
+            options.bins,
+        );
+
+        Ok(ImageAnalysis {
+            target_kind: plan.target_kind,
+            diagnostics: plan.diagnostics(),
+            bins: options.bins,
+            pixel_count,
+            rgb_histogram,
+            luminance_histogram,
+            low_clipping_counts,
+            high_clipping_counts,
+            low_clipping_percent,
+            high_clipping_percent,
+            percentile_levels: ANALYSIS_PERCENTILES,
+            rgb_percentiles,
+            luminance_percentiles,
+            waveform_width: options.waveform_width,
+            waveform_levels: options.waveform_levels,
+            waveform: counters[waveform_start..waveform_start + layout.waveform_len]
+                .iter()
+                .map(|value| u64::from(*value))
+                .collect(),
+            vectorscope_size: options.vectorscope_size,
+            vectorscope: counters[vectorscope_start..vectorscope_start + layout.vectorscope_len]
+                .iter()
+                .map(|value| u64::from(*value))
+                .collect(),
+            patches,
+            analysis_time_ms: started.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    fn analyze_mask(
+        &self,
+        graph: &Graph,
+        mask: MaskId,
+        options: &AnalysisOptions,
+        long_edge: Option<u32>,
+    ) -> Result<MaskAnalysis> {
+        let started = Instant::now();
+        validate_analysis_options(options)?;
+        if !options.patches.is_empty() {
+            return Err(Error::analysis(
+                "patch analysis is only available for image and output nodes",
+            ));
+        }
+        let plan = MaskAnalysisPlan::new(graph, mask, long_edge, &self.capabilities)?;
+        let (width, height) = plan.execution;
+        validate_analysis_pixel_count(plan.execution)?;
+        self.validate_analysis_buffers(options)?;
+
+        let mut context = RenderContext::new(
+            graph,
+            plan.root,
+            plan.execution,
+            Some(DEFAULT_MASK_TILE_SIZE),
+        )?;
+        let (mask_image, invert) = self.evaluate_mask_operand(&mut context, plan.mask)?;
+        if (mask_image.width, mask_image.height) != plan.execution {
+            return Err(Error::render(format!(
+                "mask analysis produced {}x{}; expected {}x{}",
+                mask_image.width, mask_image.height, width, height
+            )));
+        }
+
+        let bins = options.bins;
+        let (groups_x, groups_y) = workgroups(width, height, 64, 64);
+        let partial_count = u64::from(groups_x) * u64::from(groups_y);
+        let partial_elements = partial_count
+            .checked_mul(4)
+            .ok_or_else(|| Error::render("mask partial buffer size overflow"))?;
+        let partial_bytes = partial_elements
+            .checked_mul(size_of::<u32>() as u64)
+            .ok_or_else(|| Error::render("mask partial buffer byte size overflow"))?;
+        if partial_bytes > self.capabilities.max_storage_buffer_binding_size {
+            return Err(Error::capability(format!(
+                "mask analysis requires a {partial_bytes}-byte partial buffer, above the adapter limit {}",
+                self.capabilities.max_storage_buffer_binding_size
+            )));
+        }
+        let counters = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("mask coverage counters"),
+                contents: bytemuck::cast_slice(&vec![0_u32; bins as usize]),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            });
+        let partials = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mask coverage partials"),
+            size: partial_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let params = MaskAnalysisParams {
+            bins,
+            invert: u32::from(invert),
+            groups_x,
+            _padding: 0,
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("mask analysis parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let source_view = mask_image
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mask analysis bind group"),
+            layout: &self.mask_analysis.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: param_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: counters.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: partials.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("mask coverage reduction"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("mask coverage reduction"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.mask_analysis.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(groups_x, groups_y, 1);
+        }
+        self.queue.submit(Some(encoder.finish()));
+        let counters = self.read_buffer_u32(&counters, bins as u64, "mask coverage counters")?;
+        let partials =
+            self.read_buffer_u32(&partials, partial_elements, "mask coverage partials")?;
+        let pixel_count = u64::from(width) * u64::from(height);
+        let mut count = 0_u64;
+        let mut sum = 0.0_f64;
+        let mut minimum = f64::INFINITY;
+        let mut maximum = f64::NEG_INFINITY;
+        for partial in partials.chunks_exact(4) {
+            let partial_samples = u64::from(partial[0]);
+            if partial_samples == 0 {
+                continue;
+            }
+            count += partial_samples;
+            sum += f64::from(f32::from_bits(partial[1]));
+            minimum = minimum.min(f64::from(f32::from_bits(partial[2])));
+            maximum = maximum.max(f64::from(f32::from_bits(partial[3])));
+        }
+        if count != pixel_count {
+            return Err(Error::render(format!(
+                "mask coverage reduction counted {count} pixels; expected {pixel_count}"
+            )));
+        }
+
+        Ok(MaskAnalysis {
+            diagnostics: plan.diagnostics(),
+            bins,
+            pixel_count,
+            coverage_min: minimum,
+            coverage_max: maximum,
+            coverage_mean: sum / pixel_count as f64,
+            coverage_histogram: counters[..bins as usize]
+                .iter()
+                .map(|value| u64::from(*value))
+                .collect(),
+            analysis_time_ms: started.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    fn analyze_patches(
+        &self,
+        image: &GpuImage,
+        options: &AnalysisOptions,
+        base_params: &AnalysisParams,
+        luma_weights: &[f32; 3],
+        encoded: bool,
+    ) -> Result<Vec<PatchStatistics>> {
+        if options.patches.is_empty() {
+            return Ok(Vec::new());
+        }
+        const STRIDE: usize = 13;
+        let source_view = image
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut patches = Vec::with_capacity(options.patches.len());
+        for (index, patch) in options.patches.iter().enumerate() {
+            let [min_x, min_y, max_x, max_y] = patch_pixel_bounds(patch, image.width, image.height);
+            let (groups_x, groups_y) = workgroups(max_x - min_x, max_y - min_y, 64, 64);
+            let partial_count = u64::from(groups_x) * u64::from(groups_y);
+            let partial_elements = partial_count * STRIDE as u64;
+            let partial_bytes = partial_elements * size_of::<u32>() as u64;
+            if partial_bytes > self.capabilities.max_storage_buffer_binding_size {
+                return Err(Error::capability(format!(
+                    "analysis patch {index} requires a {partial_bytes}-byte partial buffer, above the adapter limit {}",
+                    self.capabilities.max_storage_buffer_binding_size
+                )));
+            }
+            let mut params = *base_params;
+            params.patch_index = 0;
+            params.rect_min = [min_x, min_y];
+            params.rect_max = [max_x, max_y];
+            params.rect_groups_x = groups_x;
+            params.luma = [luma_weights[0], luma_weights[1], luma_weights[2], 0.0];
+            params.encoded = u32::from(encoded);
+            let partial_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("patch statistics partials"),
+                size: partial_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let mut count = 0_u64;
+            let mut sum = [0.0_f64; 4];
+            let mut minimum = [f64::INFINITY; 4];
+            let mut maximum = [f64::NEG_INFINITY; 4];
+            let param_buffer = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("patch analysis parameters"),
+                    contents: bytemuck::bytes_of(&params),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("patch analysis bind group"),
+                layout: &self.patch_stats.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&source_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: param_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: partial_buffer.as_entire_binding(),
+                    },
+                ],
+            });
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("patch analysis encoder"),
+                });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("patch statistics"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.patch_stats.pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.dispatch_workgroups(groups_x, groups_y, 1);
+            }
+            self.queue.submit(Some(encoder.finish()));
+            let partials = self.read_buffer_u32(
+                &partial_buffer,
+                partial_elements,
+                "patch statistics partials",
+            )?;
+            for partial in partials.chunks_exact(STRIDE) {
+                let partial_samples = u64::from(partial[0]);
+                if partial_samples == 0 {
+                    continue;
+                }
+                count += partial_samples;
+                for value in 0..4 {
+                    sum[value] += f64::from(f32::from_bits(partial[value + 1]));
+                    minimum[value] =
+                        minimum[value].min(f64::from(f32::from_bits(partial[value + 5])));
+                    maximum[value] =
+                        maximum[value].max(f64::from(f32::from_bits(partial[value + 9])));
+                }
+            }
+            if count == 0 {
+                return Err(Error::analysis(format!(
+                    "analysis patch {index} selected no pixels"
+                )));
+            }
+            patches.push(PatchStatistics {
+                x: patch.x,
+                y: patch.y,
+                width: patch.width,
+                height: patch.height,
+                pixel_count: count,
+                rgb_mean: [
+                    sum[0] / count as f64,
+                    sum[1] / count as f64,
+                    sum[2] / count as f64,
+                ],
+                rgb_min: [minimum[0], minimum[1], minimum[2]],
+                rgb_max: [maximum[0], maximum[1], maximum[2]],
+                luminance_mean: sum[3] / count as f64,
+                luminance_min: minimum[3],
+                luminance_max: maximum[3],
+            });
+        }
+        Ok(patches)
+    }
+
+    fn validate_analysis_buffers(&self, options: &AnalysisOptions) -> Result<()> {
+        let layout = ScopeLayout::new(options);
+        let bytes = layout.total as u64 * size_of::<u32>() as u64;
+        if bytes > self.capabilities.max_storage_buffer_binding_size {
+            return Err(Error::capability(format!(
+                "analysis requires a {bytes}-byte storage buffer, above the adapter limit {}",
+                self.capabilities.max_storage_buffer_binding_size
+            )));
+        }
+        Ok(())
+    }
+
+    fn read_buffer_u32(
+        &self,
+        source: &wgpu::Buffer,
+        element_count: u64,
+        label: &str,
+    ) -> Result<Vec<u32>> {
+        let bytes = element_count
+            .checked_mul(size_of::<u32>() as u64)
+            .ok_or_else(|| Error::render(format!("{label} readback size overflow")))?;
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: bytes,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+        encoder.copy_buffer_to_buffer(source, 0, &staging, 0, bytes);
+        let submission = self.queue.submit(Some(encoder.finish()));
+        #[cfg(test)]
+        self.record_readback(label, bytes);
+
+        let slice = staging.slice(..);
+        let (sender, receiver) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            })
+            .map_err(|error| Error::render(format!("{label} poll failed: {error}")))?;
+        receiver
+            .recv()
+            .map_err(|error| Error::render(format!("{label} callback failed: {error}")))?
+            .map_err(|error| Error::render(format!("{label} mapping failed: {error}")))?;
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|error| Error::render(format!("{label} mapped range unavailable: {error}")))?;
+        let values = mapped
+            .chunks_exact(4)
+            .map(|bytes| u32::from_ne_bytes(bytes.try_into().expect("four-byte chunk")))
+            .collect();
+        drop(mapped);
+        staging.unmap();
+        Ok(values)
     }
 
     fn evaluate_image(&self, context: &mut RenderContext<'_>, node: NodeId) -> Result<GpuImage> {
@@ -2066,19 +2963,80 @@ impl GpuRenderer {
         }
     }
 
-    fn create_output_texture(&self, width: u32, height: u32) -> wgpu::Texture {
+    fn encode_output(
+        &self,
+        source: &GpuImage,
+        color_space: ColorSpace,
+        label: &str,
+    ) -> Result<GpuImage> {
+        let destination = self.create_output_texture(source.width, source.height, label);
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let matrix = rec2020_to(color_space);
+        let params = OutputParams {
+            matrix_0: [matrix[0][0], matrix[0][1], matrix[0][2], 0.0],
+            matrix_1: [matrix[1][0], matrix[1][1], matrix[1][2], 0.0],
+            matrix_2: [matrix[2][0], matrix[2][1], matrix[2][2], 0.0],
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("output parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let source_view = source
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("output bind group"),
+            layout: &self.output.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: param_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(
+            &self.output,
+            &bind_group,
+            source.width,
+            source.height,
+            label,
+        );
+        Ok(destination)
+    }
+
+    fn create_output_texture(&self, width: u32, height: u32, label: &str) -> GpuImage {
         #[cfg(test)]
-        self.record_allocation("encoded output", width, height);
-        self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("encoded output"),
+        self.record_allocation(label, width, height);
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
             size: extent(width, height),
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
-        })
+        });
+        GpuImage {
+            texture,
+            width,
+            height,
+        }
     }
 
     #[cfg(test)]
@@ -2100,6 +3058,27 @@ impl GpuRenderer {
                 .allocations
                 .lock()
                 .expect("allocation log lock is not poisoned"),
+        )
+    }
+
+    #[cfg(test)]
+    fn record_readback(&self, label: &str, bytes: u64) {
+        self.readbacks
+            .lock()
+            .expect("readback log lock is not poisoned")
+            .push(ReadbackAllocation {
+                label: label.to_string(),
+                bytes,
+            });
+    }
+
+    #[cfg(test)]
+    fn take_readbacks(&self) -> Vec<ReadbackAllocation> {
+        std::mem::take(
+            &mut *self
+                .readbacks
+                .lock()
+                .expect("readback log lock is not poisoned"),
         )
     }
 }
@@ -2319,7 +3298,74 @@ impl Kernel {
         Self::new(
             device,
             label,
-            include_str!("shaders/output.wgsl"),
+            concat!(
+                include_str!("shaders/output_encoding.wgsl"),
+                "\n",
+                include_str!("shaders/output.wgsl")
+            ),
+            bind_group_layout,
+        )
+    }
+
+    fn scope(device: &wgpu::Device) -> Self {
+        let label = "scope reduction";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                uniform_entry(1),
+                storage_buffer_read_write_entry(2),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            concat!(
+                include_str!("shaders/output_encoding.wgsl"),
+                "\n",
+                include_str!("shaders/scope.wgsl")
+            ),
+            bind_group_layout,
+        )
+    }
+
+    fn patch_stats(device: &wgpu::Device) -> Self {
+        let label = "patch statistics";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                uniform_entry(1),
+                storage_buffer_read_write_entry(2),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            include_str!("shaders/patch_stats.wgsl"),
+            bind_group_layout,
+        )
+    }
+
+    fn mask_analysis(device: &wgpu::Device) -> Self {
+        let label = "mask coverage reduction";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                uniform_entry(1),
+                storage_buffer_read_write_entry(2),
+                storage_buffer_read_write_entry(3),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            concat!(
+                include_str!("shaders/output_encoding.wgsl"),
+                "\n",
+                include_str!("shaders/mask_analysis.wgsl")
+            ),
             bind_group_layout,
         )
     }
@@ -2680,6 +3726,19 @@ fn storage_buffer_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+fn storage_buffer_read_write_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: false },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ExposureParams {
@@ -2862,6 +3921,34 @@ struct OutputParams {
     matrix_2: [f32; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct AnalysisParams {
+    bins: u32,
+    waveform_width: u32,
+    waveform_levels: u32,
+    vectorscope_size: u32,
+    width: u32,
+    height: u32,
+    encoded: u32,
+    patch_index: u32,
+    luma: [f32; 4],
+    chroma_scale: [f32; 4],
+    rect_min: [u32; 2],
+    rect_max: [u32; 2],
+    rect_groups_x: u32,
+    _padding: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MaskAnalysisParams {
+    bins: u32,
+    invert: u32,
+    groups_x: u32,
+    _padding: u32,
+}
+
 fn matrix_rows(matrix: [[f32; 3]; 3]) -> [[f32; 4]; 3] {
     matrix.map(|row| [row[0], row[1], row[2], 0.0])
 }
@@ -3041,9 +4128,11 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        Engine, Frame, GpuCapabilities, RenderDiagnostics, ResamplingPolicy, encode_icc_profile,
-        srgb_decode, target_dimensions,
+        AnalysisOptions, AnalysisPatch, Engine, Frame, GpuCapabilities, RenderDiagnostics,
+        ResamplingPolicy, encode_icc_profile, patch_pixel_bounds, require_format_usages,
+        required_rgba8unorm_usages, srgb_decode, target_dimensions, validate_analysis_options,
     };
+    use crate::color::rec2020_to;
     use crate::source::Image;
     use crate::{
         BlackWhitePointSettings, BrushMaskSettings, BrushStroke, ColorRangeMaskSettings,
@@ -3119,6 +4208,31 @@ mod tests {
             capabilities.validate_required(),
             Err(Error::Capability(message)) if message.contains("workgroup")
         ));
+    }
+
+    #[test]
+    fn capability_gate_requires_rgba8unorm_texture_binding() {
+        let features = wgpu::TextureFormatFeatures {
+            allowed_usages: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            flags: wgpu::TextureFormatFeatureFlags::empty(),
+        };
+        let error = require_format_usages("Rgba8Unorm", features, required_rgba8unorm_usages())
+            .unwrap_err();
+        assert!(matches!(error, Error::Capability(message) if message.contains("TEXTURE_BINDING")));
+    }
+
+    #[test]
+    fn analysis_rejects_scope_counters_above_the_storage_buffer_limit() {
+        let mut engine = Engine::new().unwrap();
+        engine.renderer.capabilities.max_storage_buffer_binding_size = 4;
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(2, 2).unwrap();
+
+        let error = engine
+            .analyze_image(&graph, source, &small_analysis_options(), None)
+            .unwrap_err();
+
+        assert!(matches!(error, Error::Capability(message) if message.contains("storage buffer")));
     }
 
     #[test]
@@ -3423,6 +4537,760 @@ mod tests {
                 allocation.height
             );
         }
+    }
+
+    fn small_analysis_options() -> AnalysisOptions {
+        AnalysisOptions {
+            bins: 4,
+            waveform_width: 4,
+            waveform_levels: 4,
+            vectorscope_size: 4,
+            patches: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn image_analysis_has_known_histograms_clipping_percentiles_and_patch_stats() {
+        let engine = Engine::new().unwrap();
+        let source_image = test_image(2, 2, |x, y| match (x, y) {
+            (0, 0) => [0.0, 0.0, 0.0, 1.0],
+            (1, 0) => [1.0, 0.0, 0.0, 1.0],
+            (0, 1) => [0.5, 0.5, 0.5, 1.0],
+            (1, 1) => [0.25, 0.75, 0.0, 1.0],
+            _ => unreachable!(),
+        });
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(source_image);
+        let mut options = small_analysis_options();
+        options.patches.push(AnalysisPatch {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        });
+
+        let analysis = engine
+            .analyze_image(&graph, source, &options, None)
+            .unwrap();
+
+        assert_eq!(analysis.target_kind, "image");
+        assert_eq!(analysis.diagnostics.analysis_space, "rec2020-linear");
+        assert_eq!(analysis.diagnostics.definition_width, 2);
+        assert_eq!(analysis.diagnostics.execution_width, 2);
+        assert_eq!(
+            analysis.diagnostics.resampling_policy,
+            ResamplingPolicy::None
+        );
+        assert_eq!(
+            analysis.rgb_histogram,
+            vec![1, 1, 1, 1, 2, 0, 1, 1, 3, 0, 1, 0]
+        );
+        assert_eq!(analysis.luminance_histogram, vec![1, 1, 2, 0]);
+        assert_eq!(analysis.low_clipping_counts, [1, 2, 3]);
+        assert_eq!(analysis.high_clipping_counts, [1, 0, 0]);
+        assert_eq!(analysis.rgb_percentiles[0], [0.125, 0.375, 0.875]);
+        assert_eq!(analysis.luminance_percentiles, [0.125, 0.375, 0.625]);
+        assert_eq!(
+            analysis.waveform,
+            vec![
+                1, 0, 0, 0, // luminance 0.000-0.250
+                0, 0, 1, 0, // luminance 0.250-0.500
+                1, 0, 1, 0, // luminance 0.500-0.750
+                0, 0, 0, 0,
+            ]
+        );
+        assert_eq!(
+            analysis.vectorscope,
+            vec![
+                0, 0, 0, 0, // Cr -0.500..-0.250, Cb -0.500..-0.250...
+                1, 0, 0, 0, // Cr -0.250..0.000
+                0, 0, 2, 0, // neutral and near-neutral
+                0, 1, 0, 0, // red
+            ]
+        );
+
+        let patch = &analysis.patches[0];
+        assert_eq!(patch.pixel_count, 4);
+        assert!((patch.rgb_mean[0] - 0.4375).abs() < 1.0e-6);
+        assert!((patch.rgb_mean[1] - 0.3125).abs() < 1.0e-6);
+        assert!((patch.rgb_mean[2] - 0.125).abs() < 1.0e-6);
+        assert_eq!(patch.rgb_min, [0.0, 0.0, 0.0]);
+        assert_eq!(patch.rgb_max, [1.0, 0.75, 0.5]);
+    }
+
+    #[test]
+    fn image_analysis_preserves_out_of_range_patch_values_and_clamps_bins() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(solid_image(1, 1, [-0.25, 0.5, 2.0]));
+        let mut options = small_analysis_options();
+        options.patches.push(AnalysisPatch {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        });
+
+        let analysis = engine
+            .analyze_image(&graph, source, &options, None)
+            .unwrap();
+        let patch = &analysis.patches[0];
+
+        assert_eq!(patch.rgb_mean, [-0.25, 0.5, 2.0]);
+        assert_eq!(patch.rgb_min, [-0.25, 0.5, 2.0]);
+        assert_eq!(patch.rgb_max, [-0.25, 0.5, 2.0]);
+        assert_eq!(analysis.low_clipping_counts[0], 1);
+        assert_eq!(analysis.high_clipping_counts[2], 1);
+        assert_eq!(analysis.rgb_histogram[0], 1);
+        assert_eq!(analysis.rgb_histogram[3 * 4 - 1], 1);
+    }
+
+    #[test]
+    fn output_analysis_encodes_on_gpu_without_full_frame_readback() {
+        let engine = Engine::new().unwrap();
+        let source_rgb = [0.25, 0.12, 0.05];
+        let source_image = solid_image(32, 24, source_rgb);
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(source_image);
+        let mut options = small_analysis_options();
+        options.waveform_width = 32;
+        options.waveform_levels = 24;
+        options.vectorscope_size = 32;
+        options.patches.push(AnalysisPatch {
+            x: 0.25,
+            y: 0.25,
+            width: 0.5,
+            height: 0.5,
+        });
+
+        engine.renderer.take_allocations();
+        engine.renderer.take_readbacks();
+        for color_space in [ColorSpace::Srgb, ColorSpace::DisplayP3] {
+            let output = graph.output(source, color_space).unwrap();
+            let analysis = engine
+                .analyze_image(&graph, output, &options, None)
+                .unwrap();
+
+            assert_eq!(analysis.target_kind, "output");
+            assert_eq!(
+                analysis.diagnostics.analysis_space,
+                format!("{}-encoded", color_space.name())
+            );
+            let matrix = rec2020_to(color_space);
+            for (channel, row) in matrix.iter().enumerate() {
+                let linear = row
+                    .iter()
+                    .zip(source_rgb)
+                    .map(|(coefficient, value)| coefficient * value)
+                    .sum::<f32>();
+                let encoded = if linear <= 0.003_130_8 {
+                    12.92 * linear
+                } else {
+                    1.055 * linear.powf(1.0 / 2.4) - 0.055
+                };
+                let quantized = (encoded * 255.0).round() / 255.0;
+                assert!(
+                    (analysis.patches[0].rgb_mean[channel] - f64::from(quantized)).abs() < 1.0e-6,
+                    "{color_space:?} channel {channel}: expected {quantized}, analyzed {}",
+                    analysis.patches[0].rgb_mean[channel]
+                );
+            }
+        }
+        let allocations = engine.renderer.take_allocations();
+        assert_eq!(
+            allocations
+                .iter()
+                .filter(|allocation| {
+                    allocation.label == "analysis output encoding"
+                        && allocation.width == 32
+                        && allocation.height == 24
+                })
+                .count(),
+            2
+        );
+        assert!(
+            allocations
+                .iter()
+                .all(|allocation| allocation.label != "encoded output")
+        );
+        let readbacks = engine.renderer.take_readbacks();
+        assert!(
+            readbacks
+                .iter()
+                .all(|readback| readback.label != "encoded output")
+        );
+        assert!(readbacks.iter().all(|readback| matches!(
+            readback.label.as_str(),
+            "scope counters" | "patch statistics partials"
+        )));
+        assert!(
+            readbacks
+                .iter()
+                .all(|readback| readback.bytes <= super::MAX_ANALYSIS_ELEMENTS * 4)
+        );
+    }
+
+    #[test]
+    fn output_analysis_quantization_and_clipping_match_the_rgba8_frame() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(solid_image(4, 3, [2.0, -0.5, 0.25]));
+        let output = graph.output(source, ColorSpace::Srgb).unwrap();
+        let mut options = small_analysis_options();
+        options.patches.push(AnalysisPatch {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        });
+
+        let analysis = engine
+            .analyze_image(&graph, output, &options, None)
+            .unwrap();
+        let frame = engine.render(&graph, output, None).unwrap();
+        let stats = frame.stats();
+        let pixels = 4 * 3;
+
+        assert_eq!(analysis.low_clipping_counts, [0, pixels, 0]);
+        assert_eq!(analysis.high_clipping_counts, [pixels, 0, 0]);
+        let analyzed_u8 = analysis.patches[0]
+            .rgb_max
+            .map(|value| (value * 255.0).round() as u8);
+        assert_eq!(stats.channel_min, analyzed_u8);
+        assert_eq!(stats.channel_max, analyzed_u8);
+        assert!((stats.low_clipping_percent - 100.0 / 3.0).abs() < 1.0e-6);
+        assert!((stats.high_clipping_percent - 100.0 / 3.0).abs() < 1.0e-6);
+        for value in analysis.patches[0].rgb_max {
+            let quantized = (value * 255.0).round() / 255.0;
+            assert!((value - quantized).abs() < 1.0e-7);
+        }
+    }
+
+    fn expected_rgb_histogram(frame: &Frame, bins: u32) -> Vec<u64> {
+        let mut histogram = vec![0_u64; 3 * bins as usize];
+        for pixel in frame.pixels.chunks_exact(4) {
+            for channel in 0..3 {
+                let bin = (u32::from(pixel[channel]) * bins / 255).min(bins - 1);
+                histogram[channel * bins as usize + bin as usize] += 1;
+            }
+        }
+        histogram
+    }
+
+    #[test]
+    fn output_analysis_matches_the_real_rgba8_frame_at_quantization_boundaries() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(97, 61).unwrap();
+        let exposed = graph.exposure(source, -0.5).unwrap();
+        let output = graph.output(exposed, ColorSpace::Srgb).unwrap();
+        let mut options = small_analysis_options();
+        options.bins = 256;
+        options.patches.push(AnalysisPatch {
+            x: (76.01) / 97.0,
+            y: (55.01) / 61.0,
+            width: 0.99 / 97.0,
+            height: 0.99 / 61.0,
+        });
+
+        let frame = engine.render(&graph, output, None).unwrap();
+        let analysis = engine
+            .analyze_image(&graph, output, &options, None)
+            .unwrap();
+        let actual = pixel(&frame, 76, 55);
+
+        assert_eq!(analysis.patches[0].pixel_count, 1);
+        assert_eq!(
+            analysis.patches[0]
+                .rgb_mean
+                .map(|value| (value * 255.0).round() as u8),
+            actual[..3]
+        );
+        assert_eq!(
+            analysis.rgb_histogram,
+            expected_rgb_histogram(&frame, options.bins)
+        );
+        assert_eq!(
+            analysis.low_clipping_counts,
+            std::array::from_fn(|channel| {
+                frame
+                    .pixels
+                    .chunks_exact(4)
+                    .filter(|pixel| pixel[channel] == 0)
+                    .count() as u64
+            })
+        );
+        assert_eq!(
+            analysis.high_clipping_counts,
+            std::array::from_fn(|channel| {
+                frame
+                    .pixels
+                    .chunks_exact(4)
+                    .filter(|pixel| pixel[channel] == 255)
+                    .count() as u64
+            })
+        );
+    }
+
+    #[test]
+    fn output_analysis_matches_real_rgba8_bytes_near_all_8_bit_boundaries() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = test_image(510, 1, |x, _| {
+            let boundary = (x / 2) as f32 + 0.5;
+            let encoded = boundary / 255.0;
+            let linear = if encoded <= 0.040_45 {
+                encoded / 12.92
+            } else {
+                ((encoded + 0.055) / 1.055).powf(2.4)
+            };
+            let offset = if x % 2 == 0 { -1.0e-6 } else { 1.0e-6 };
+            let value = linear * (1.0 + offset);
+            [value, value, value, 1.0]
+        });
+        let source = graph.decoded_for_test(source);
+        let output = graph.output(source, ColorSpace::Srgb).unwrap();
+        let mut options = small_analysis_options();
+        options.bins = 256;
+
+        let frame = engine.render(&graph, output, None).unwrap();
+        let analysis = engine
+            .analyze_image(&graph, output, &options, None)
+            .unwrap();
+
+        assert_eq!(
+            analysis.rgb_histogram,
+            expected_rgb_histogram(&frame, options.bins)
+        );
+    }
+
+    #[test]
+    fn output_analysis_patch_mean_matches_the_real_rgba8_frame() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(533, 800).unwrap();
+        let exposed = graph.exposure(source, -0.5).unwrap();
+        let output = graph.output(exposed, ColorSpace::DisplayP3).unwrap();
+        let patch = AnalysisPatch {
+            x: 0.30,
+            y: 0.15,
+            width: 0.25,
+            height: 0.20,
+        };
+        let [min_x, min_y, max_x, max_y] = patch_pixel_bounds(&patch, 533, 800);
+        let mut options = small_analysis_options();
+        options.bins = 256;
+        options.patches.push(patch);
+
+        let frame = engine.render(&graph, output, None).unwrap();
+        let analysis = engine
+            .analyze_image(&graph, output, &options, None)
+            .unwrap();
+        let patch = &analysis.patches[0];
+        assert_eq!(
+            patch.pixel_count,
+            u64::from(max_x - min_x) * u64::from(max_y - min_y)
+        );
+
+        for channel in 0..3 {
+            let mut sum = 0_u64;
+            for y in min_y..max_y {
+                for x in min_x..max_x {
+                    sum += u64::from(pixel(&frame, x, y)[channel]);
+                }
+            }
+            let expected = sum as f64 / patch.pixel_count as f64 / 255.0;
+            assert!(
+                (patch.rgb_mean[channel] - expected).abs() < 5.0e-7,
+                "channel {channel} mean error was {}",
+                patch.rgb_mean[channel] - expected
+            );
+        }
+    }
+
+    #[test]
+    fn image_analysis_rejects_non_finite_scene_linear_samples() {
+        let engine = Engine::new().unwrap();
+        for (label, value) in [
+            ("nan", f32::NAN),
+            ("positive infinity", f32::INFINITY),
+            ("negative infinity", f32::NEG_INFINITY),
+        ] {
+            let mut graph = Graph::new();
+            let source = graph.decoded_for_test(solid_image(1, 1, [value, 0.5, 0.25]));
+            let error = engine
+                .analyze_image(&graph, source, &small_analysis_options(), None)
+                .unwrap_err();
+            assert!(
+                matches!(&error, Error::Analysis(message) if message.contains("non-finite")),
+                "{label}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn output_analysis_normalizes_non_finite_scene_linear_inputs_like_the_frame() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(test_image(3, 1, |x, _| match x {
+            0 => [f32::NAN, 0.25, 0.5, 1.0],
+            1 => [f32::INFINITY, 0.25, 0.5, 1.0],
+            2 => [f32::NEG_INFINITY, 0.25, 0.5, 1.0],
+            _ => unreachable!(),
+        }));
+        let output = graph.output(source, ColorSpace::Srgb).unwrap();
+        let mut options = small_analysis_options();
+        options.bins = 256;
+        options.patches.push(AnalysisPatch {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        });
+
+        let frame = engine.render(&graph, output, None).unwrap();
+        let analysis = engine
+            .analyze_image(&graph, output, &options, None)
+            .unwrap();
+
+        assert_eq!(pixel(&frame, 0, 0)[0], 0);
+        assert_eq!(pixel(&frame, 1, 0)[0], 255);
+        assert_eq!(pixel(&frame, 2, 0)[0], 0);
+        assert_eq!(
+            analysis.rgb_histogram,
+            expected_rgb_histogram(&frame, options.bins)
+        );
+        assert_eq!(analysis.patches[0].rgb_min[0], 0.0);
+        assert_eq!(analysis.patches[0].rgb_max[0], 1.0);
+        assert!((analysis.patches[0].rgb_mean[0] - 1.0 / 3.0).abs() < 1.0e-7);
+    }
+
+    #[test]
+    fn finite_hdr_patch_extrema_do_not_use_sentinels() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(solid_image(1, 1, [2.0e30, 0.5, -1.0]));
+        let mut options = small_analysis_options();
+        options.patches.push(AnalysisPatch {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        });
+
+        let analysis = engine
+            .analyze_image(&graph, source, &options, None)
+            .unwrap();
+
+        let expected = f64::from(2.0e30_f32);
+        assert_eq!(analysis.patches[0].rgb_min, [expected, 0.5, -1.0]);
+        assert_eq!(analysis.patches[0].rgb_max, [expected, 0.5, -1.0]);
+    }
+
+    #[test]
+    fn patch_bounds_at_the_right_and_bottom_edges_select_a_pixel() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(2, 2).unwrap();
+        let mut options = small_analysis_options();
+        options.patches = vec![
+            AnalysisPatch {
+                x: 0.999_999_99,
+                y: 0.0,
+                width: 1.0e-8,
+                height: 0.5,
+            },
+            AnalysisPatch {
+                x: 0.0,
+                y: 0.999_999_99,
+                width: 0.5,
+                height: 1.0e-8,
+            },
+        ];
+
+        let analysis = engine
+            .analyze_image(&graph, source, &options, None)
+            .unwrap();
+
+        assert_eq!(
+            analysis
+                .patches
+                .iter()
+                .map(|patch| patch.pixel_count)
+                .collect::<Vec<_>>(),
+            vec![1, 1]
+        );
+    }
+
+    #[test]
+    fn patch_mean_uses_workgroup_partials_with_f64_cpu_aggregation() {
+        let engine = Engine::new().unwrap();
+        let size = 4097;
+        let source = test_image(size, size, |x, y| {
+            let value = (x + y) as f32 / (2 * (size - 1)) as f32;
+            [value, value, value, 1.0]
+        });
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(source);
+        let mut options = small_analysis_options();
+        options.patches.push(AnalysisPatch {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        });
+
+        let analysis = engine
+            .analyze_image(&graph, source, &options, None)
+            .unwrap();
+
+        assert!(
+            (analysis.patches[0].rgb_mean[0] - 0.5).abs() < 2.0e-7,
+            "mean error was {}",
+            analysis.patches[0].rgb_mean[0] - 0.5
+        );
+    }
+
+    #[test]
+    fn mask_mean_uses_workgroup_partials_with_f64_cpu_aggregation() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(12000, 9000).unwrap();
+        let mask = graph
+            .linear_gradient_mask(
+                source,
+                LinearGradientMaskSettings {
+                    start_x: 0.0,
+                    start_y: 0.5,
+                    end_x: 1.0,
+                    end_y: 0.5,
+                },
+            )
+            .unwrap();
+
+        let analysis = engine
+            .analyze_mask(&graph, mask, &small_analysis_options(), None)
+            .unwrap();
+
+        assert!(
+            (analysis.coverage_mean - 0.5).abs() < 2.0e-7,
+            "mean error was {}",
+            analysis.coverage_mean - 0.5
+        );
+    }
+
+    #[test]
+    fn analysis_evaluates_only_the_requested_reachable_subgraph() {
+        let engine = Engine::new().unwrap();
+        let source_image = solid_image(32, 24, [0.2, 0.2, 0.2]);
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(source_image);
+        let unused = graph.exposure(source, 1.0).unwrap();
+        let unused = graph
+            .three_way_grade(
+                unused,
+                ThreeWayGradeSettings {
+                    shadows: ColorWheelSettings {
+                        hue: 220.0,
+                        strength: 0.4,
+                    },
+                    midtones: ColorWheelSettings {
+                        hue: 0.0,
+                        strength: 0.0,
+                    },
+                    highlights: ColorWheelSettings {
+                        hue: 0.0,
+                        strength: 0.0,
+                    },
+                },
+            )
+            .unwrap();
+        graph.output(unused, ColorSpace::Srgb).unwrap();
+
+        engine.renderer.take_allocations();
+        let analysis = engine
+            .analyze_image(&graph, source, &small_analysis_options(), None)
+            .unwrap();
+        let labels = engine
+            .renderer
+            .take_allocations()
+            .into_iter()
+            .map(|allocation| allocation.label)
+            .collect::<Vec<_>>();
+
+        assert_eq!(analysis.pixel_count, 32 * 24);
+        assert!(labels.iter().all(|label| label == "decoded source"));
+    }
+
+    #[test]
+    fn mask_analysis_reports_constant_hard_and_soft_coverage() {
+        let engine = Engine::new().unwrap();
+        let source_image = solid_image(64, 16, [0.18, 0.18, 0.18]);
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(source_image);
+        let full = graph
+            .luminance_range_mask(
+                source,
+                LuminanceRangeMaskSettings {
+                    low_ev: -30.0,
+                    high_ev: 30.0,
+                    feather_ev: 0.0,
+                },
+            )
+            .unwrap();
+        let empty = graph
+            .luminance_range_mask(
+                source,
+                LuminanceRangeMaskSettings {
+                    low_ev: 8.0,
+                    high_ev: 9.0,
+                    feather_ev: 0.0,
+                },
+            )
+            .unwrap();
+        let hard = graph
+            .radial_mask(
+                source,
+                RadialMaskSettings {
+                    center_x: 0.5,
+                    center_y: 0.5,
+                    radius_x: 0.25,
+                    radius_y: 0.25,
+                    feather: 0.0,
+                },
+            )
+            .unwrap();
+        let soft = graph
+            .linear_gradient_mask(
+                source,
+                LinearGradientMaskSettings {
+                    start_x: 0.25,
+                    start_y: 0.5,
+                    end_x: 0.75,
+                    end_y: 0.5,
+                },
+            )
+            .unwrap();
+        let inverted_full = graph.invert_mask(full).unwrap();
+        let options = small_analysis_options();
+
+        let full_analysis = engine.analyze_mask(&graph, full, &options, None).unwrap();
+        let empty_analysis = engine.analyze_mask(&graph, empty, &options, None).unwrap();
+        let hard_analysis = engine.analyze_mask(&graph, hard, &options, None).unwrap();
+        let soft_analysis = engine.analyze_mask(&graph, soft, &options, None).unwrap();
+        let inverted_analysis = engine
+            .analyze_mask(&graph, inverted_full, &options, None)
+            .unwrap();
+
+        assert_eq!(full_analysis.coverage_min, 1.0);
+        assert_eq!(full_analysis.coverage_max, 1.0);
+        assert_eq!(full_analysis.coverage_mean, 1.0);
+        assert_eq!(full_analysis.coverage_histogram, vec![0, 0, 0, 1024]);
+        assert_eq!(empty_analysis.coverage_min, 0.0);
+        assert_eq!(empty_analysis.coverage_max, 0.0);
+        assert_eq!(empty_analysis.coverage_mean, 0.0);
+        assert_eq!(empty_analysis.coverage_histogram, vec![1024, 0, 0, 0]);
+        assert_eq!(hard_analysis.coverage_min, 0.0);
+        assert_eq!(hard_analysis.coverage_max, 1.0);
+        assert!(hard_analysis.coverage_mean > 0.0);
+        assert!(hard_analysis.coverage_mean < 1.0);
+        assert_eq!(soft_analysis.coverage_min, 0.0);
+        assert_eq!(soft_analysis.coverage_max, 1.0);
+        assert!((soft_analysis.coverage_mean - 0.5).abs() < 0.03);
+        assert!(
+            soft_analysis
+                .coverage_histogram
+                .iter()
+                .filter(|count| **count > 0)
+                .count()
+                > 2
+        );
+        assert_eq!(inverted_analysis.coverage_min, 0.0);
+        assert_eq!(inverted_analysis.coverage_max, 0.0);
+        assert_eq!(inverted_analysis.coverage_mean, 0.0);
+        assert_eq!(
+            inverted_analysis.diagnostics.analysis_space,
+            "mask-coverage"
+        );
+    }
+
+    #[test]
+    fn analysis_preview_matches_b01_execution_resolution_and_policy() {
+        let engine = Engine::new().unwrap();
+        let source_image = solid_image(80, 48, [0.2, 0.3, 0.4]);
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(source_image);
+        let options = small_analysis_options();
+
+        let analysis = engine
+            .analyze_image(&graph, source, &options, Some(40))
+            .unwrap();
+
+        assert_eq!(analysis.diagnostics.definition_width, 80);
+        assert_eq!(analysis.diagnostics.definition_height, 48);
+        assert_eq!(analysis.diagnostics.execution_width, 40);
+        assert_eq!(analysis.diagnostics.execution_height, 24);
+        assert_eq!(
+            analysis.diagnostics.resampling_policy,
+            ResamplingPolicy::AreaAverage
+        );
+        assert_eq!(analysis.pixel_count, 40 * 24);
+        assert_eq!(analysis.rgb_histogram.iter().sum::<u64>(), 3 * 40 * 24);
+        assert_eq!(analysis.waveform.iter().sum::<u64>(), 40 * 24);
+        assert_eq!(analysis.vectorscope.iter().sum::<u64>(), 40 * 24);
+    }
+
+    #[test]
+    fn analysis_limits_and_patch_validation_are_explicit() {
+        let mut options = small_analysis_options();
+        options.bins = 3;
+        assert!(matches!(
+            validate_analysis_options(&options),
+            Err(Error::Analysis(message)) if message.contains("bins")
+        ));
+
+        let mut options = small_analysis_options();
+        options.waveform_width = 1;
+        assert!(matches!(
+            validate_analysis_options(&options),
+            Err(Error::Analysis(message)) if message.contains("waveform_width")
+        ));
+
+        let mut options = small_analysis_options();
+        options.patches = vec![
+            AnalysisPatch {
+                x: 0.9,
+                y: 0.0,
+                width: 0.2,
+                height: 0.2,
+            };
+            33
+        ];
+        assert!(matches!(
+            validate_analysis_options(&options),
+            Err(Error::Analysis(message)) if message.contains("at most")
+        ));
+
+        let mut options = small_analysis_options();
+        options.patches = vec![AnalysisPatch {
+            x: 0.8,
+            y: 0.0,
+            width: 0.4,
+            height: 0.2,
+        }];
+        assert!(matches!(
+            validate_analysis_options(&options),
+            Err(Error::Analysis(message)) if message.contains("inside")
+        ));
+
+        let mut options = small_analysis_options();
+        options.waveform_width = 1024;
+        options.waveform_levels = 1024;
+        options.vectorscope_size = 1024;
+        assert!(matches!(
+            validate_analysis_options(&options),
+            Err(Error::Analysis(message)) if message.contains("element limit")
+        ));
     }
 
     #[test]
