@@ -32,6 +32,12 @@ jobs:
         env:
           CALOTYPE_MACOS_ARTIFACTS: ${{ runner.temp }}/calotype-macos-artifacts
         run: ./scripts/verify.sh macos "$CALOTYPE_MACOS_ARTIFACTS"
+      - name: Run common grading performance gate
+        env:
+          CALOTYPE_ENFORCE_BENCHMARK_BUDGET: "1"
+        run: >-
+          uv run --no-sync cargo test -p calotype-core --release
+          common_grading_v1_benchmark -- --ignored --nocapture
       - uses: actions/upload-artifact@v4
         with:
           name: calotype-macos
