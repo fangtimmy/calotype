@@ -217,6 +217,20 @@ both sides of that boundary. Geometric distances are normalized by the shorter
 image edge, so equal radial radii stay visually circular regardless of image
 aspect ratio.
 
+`color_range_mask` combines three independent selections in one typed mask. The
+source is converted from scene-linear Rec.2020 to OKLab on the GPU. Hue distance
+wraps around the OKLCh circle, `hue_range` is the fully selected width, and
+`hue_feather` creates smooth transitions on both sides. Hue selection fades to
+zero between OKLab chroma `0.002` and `0.01`, preventing near-neutral pixels from
+being assigned an unstable hue. The `chroma_min..chroma_max` interval uses
+`chroma_feather`, while Rec.2020 luminance is selected in stops relative to
+middle gray by `low_ev..high_ev` and `feather_ev`. The three weights multiply, so
+failing any one qualifier excludes the pixel.
+
+`invert_mask` converts typed coverage `m` to `1 - m`. It is a graph node rather
+than a renderer option, so selections can be inverted, composed, reused by
+multiple blends, or inspected with the same scheduling and cache rules.
+
 `combine_masks` keeps mask data typed. Add clamps the sum to one, multiply
 intersects coverage, and subtract clamps the left-minus-right result to zero.
 Every combined mask requires matching dimensions.

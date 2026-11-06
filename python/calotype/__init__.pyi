@@ -81,6 +81,21 @@ class Graph:
         radius_y: float = 0.25,
         feather: float = 0.5,
     ) -> Mask: ...
+    def color_range_mask(
+        self,
+        image: Node,
+        *,
+        hue: float,
+        hue_range: float = 60.0,
+        hue_feather: float = 10.0,
+        low_ev: float = -4.0,
+        high_ev: float = 2.0,
+        feather_ev: float = 0.5,
+        chroma_min: float = 0.01,
+        chroma_max: float = 0.4,
+        chroma_feather: float = 0.02,
+    ) -> Mask: ...
+    def invert_mask(self, mask: Mask) -> Mask: ...
     def combine_masks(
         self,
         left: Mask,

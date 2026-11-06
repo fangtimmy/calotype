@@ -232,6 +232,8 @@ struct GpuRenderer {
     luminance_range_mask: Kernel,
     linear_gradient_mask: Kernel,
     radial_mask: Kernel,
+    color_range_mask: Kernel,
+    mask_invert: Kernel,
     mask_combine: Kernel,
     blend: Kernel,
     output: Kernel,
@@ -283,6 +285,8 @@ impl GpuRenderer {
         let luminance_range_mask = Kernel::luminance_range_mask(&device);
         let linear_gradient_mask = Kernel::linear_gradient_mask(&device);
         let radial_mask = Kernel::radial_mask(&device);
+        let color_range_mask = Kernel::color_range_mask(&device);
+        let mask_invert = Kernel::mask_invert(&device);
         let mask_combine = Kernel::mask_combine(&device);
         let blend = Kernel::blend(&device);
         let output = Kernel::output(&device);
@@ -302,6 +306,8 @@ impl GpuRenderer {
             luminance_range_mask,
             linear_gradient_mask,
             radial_mask,
+            color_range_mask,
+            mask_invert,
             mask_combine,
             blend,
             output,
@@ -499,6 +505,8 @@ impl GpuRenderer {
             Node::LuminanceRangeMask { .. }
             | Node::LinearGradientMask { .. }
             | Node::RadialMask { .. }
+            | Node::ColorRangeMask { .. }
+            | Node::MaskInvert { .. }
             | Node::MaskCombine { .. } => {
                 Err(Error::render("mask node cannot be evaluated as an image"))
             }
@@ -530,6 +538,14 @@ impl GpuRenderer {
             Node::RadialMask { settings, .. } => {
                 let (width, height) = context.graph.mask_dimensions(mask)?;
                 self.apply_radial_mask(width, height, *settings)
+            }
+            Node::ColorRangeMask { input, settings } => {
+                let source = self.evaluate_image(context, *input)?;
+                self.apply_color_range_mask(&source, *settings)
+            }
+            Node::MaskInvert { input } => {
+                let input = self.evaluate_mask(context, *input)?;
+                self.apply_mask_invert(&input)
             }
             Node::MaskCombine {
                 left,
@@ -1077,6 +1093,99 @@ impl GpuRenderer {
         destination
     }
 
+    fn apply_color_range_mask(
+        &self,
+        source: &GpuImage,
+        settings: crate::ColorRangeMaskSettings,
+    ) -> GpuImage {
+        let destination =
+            self.create_float_texture(source.width, source.height, "color range mask");
+        let params = ColorRangeMaskParams {
+            to_lms: matrix_rows(rec2020_to_lms_matrix()),
+            hue_center_degrees: settings.hue,
+            hue_range_degrees: settings.hue_range,
+            hue_feather_degrees: settings.hue_feather,
+            low_ev: settings.low_ev,
+            high_ev: settings.high_ev,
+            feather_ev: settings.feather_ev,
+            chroma_min: settings.chroma_min,
+            chroma_max: settings.chroma_max,
+            chroma_feather: settings.chroma_feather,
+            _padding: [0.0; 3],
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("color range mask parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let source_view = source
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("color range mask bind group"),
+            layout: &self.color_range_mask.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: param_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(
+            &self.color_range_mask,
+            &bind_group,
+            source.width,
+            source.height,
+            "color range mask",
+        );
+        destination
+    }
+
+    fn apply_mask_invert(&self, source: &GpuImage) -> GpuImage {
+        let destination = self.create_float_texture(source.width, source.height, "mask invert");
+        let source_view = source
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mask invert bind group"),
+            layout: &self.mask_invert.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+            ],
+        });
+        self.dispatch(
+            &self.mask_invert,
+            &bind_group,
+            source.width,
+            source.height,
+            "mask invert",
+        );
+        destination
+    }
+
     fn apply_mask_combine(
         &self,
         left: &GpuImage,
@@ -1364,8 +1473,12 @@ fn count_node_references(
         }
         Node::LuminanceRangeMask { input, .. }
         | Node::LinearGradientMask { input, .. }
-        | Node::RadialMask { input, .. } => {
+        | Node::RadialMask { input, .. }
+        | Node::ColorRangeMask { input, .. } => {
             count_node_references(graph, *input, counts)?;
+        }
+        Node::MaskInvert { input } => {
+            count_node_references(graph, input.node_id(), counts)?;
         }
         Node::MaskCombine { left, right, .. } => {
             count_node_references(graph, left.node_id(), counts)?;
@@ -1578,6 +1691,41 @@ impl Kernel {
         )
     }
 
+    fn color_range_mask(device: &wgpu::Device) -> Self {
+        let label = "color range mask";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                storage_texture_entry(1, wgpu::TextureFormat::Rgba32Float),
+                uniform_entry(2),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            include_str!("shaders/color_range_mask.wgsl"),
+            bind_group_layout,
+        )
+    }
+
+    fn mask_invert(device: &wgpu::Device) -> Self {
+        let label = "mask invert";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                storage_texture_entry(1, wgpu::TextureFormat::Rgba32Float),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            include_str!("shaders/mask_invert.wgsl"),
+            bind_group_layout,
+        )
+    }
+
     fn mask_combine(device: &wgpu::Device) -> Self {
         let label = "mask combine";
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1765,6 +1913,22 @@ struct RadialMaskParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct ColorRangeMaskParams {
+    to_lms: [[f32; 4]; 3],
+    hue_center_degrees: f32,
+    hue_range_degrees: f32,
+    hue_feather_degrees: f32,
+    low_ev: f32,
+    high_ev: f32,
+    feather_ev: f32,
+    chroma_min: f32,
+    chroma_max: f32,
+    chroma_feather: f32,
+    _padding: [f32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct MaskCombineParams {
     operation: u32,
     _padding: [u32; 3],
@@ -1922,9 +2086,9 @@ fn extent(width: u32, height: u32) -> wgpu::Extent3d {
 mod tests {
     use super::{Engine, Frame, encode_icc_profile, srgb_decode, target_dimensions};
     use crate::{
-        BlackWhitePointSettings, ColorSpace, ColorWheelSettings, Graph, LinearGradientMaskSettings,
-        LuminanceRangeMaskSettings, MaskCombineOp, RadialMaskSettings, SelectiveColorSettings,
-        ThreeWayGradeSettings,
+        BlackWhitePointSettings, ColorRangeMaskSettings, ColorSpace, ColorWheelSettings, Graph,
+        LinearGradientMaskSettings, LuminanceRangeMaskSettings, MaskCombineOp, RadialMaskSettings,
+        SelectiveColorSettings, ThreeWayGradeSettings,
     };
 
     #[test]
@@ -2434,6 +2598,294 @@ mod tests {
         assert_eq!(pixel(&radial, 300, 310), pixel(&neutral, 300, 310));
         assert_ne!(pixel(&feathered, 400, 200), pixel(&neutral, 400, 200));
         assert_ne!(pixel(&feathered, 400, 200), pixel(&adjusted, 400, 200));
+    }
+
+    #[test]
+    fn color_range_mask_selects_hue_chroma_and_luminance() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(600, 400).unwrap();
+        let adjusted = graph.exposure(source, 1.0).unwrap();
+        let selected = graph
+            .color_range_mask(
+                source,
+                ColorRangeMaskSettings {
+                    hue: 0.0,
+                    hue_range: 100.0,
+                    hue_feather: 20.0,
+                    low_ev: -10.0,
+                    high_ev: 10.0,
+                    feather_ev: 0.1,
+                    chroma_min: 0.01,
+                    chroma_max: 0.4,
+                    chroma_feather: 0.02,
+                },
+            )
+            .unwrap();
+        let low_chroma = graph
+            .color_range_mask(
+                source,
+                ColorRangeMaskSettings {
+                    hue: 0.0,
+                    hue_range: 100.0,
+                    hue_feather: 20.0,
+                    low_ev: -10.0,
+                    high_ev: 10.0,
+                    feather_ev: 0.1,
+                    chroma_min: 0.01,
+                    chroma_max: 0.05,
+                    chroma_feather: 0.005,
+                },
+            )
+            .unwrap();
+        let dark_only = graph
+            .color_range_mask(
+                source,
+                ColorRangeMaskSettings {
+                    hue: 0.0,
+                    hue_range: 100.0,
+                    hue_feather: 20.0,
+                    low_ev: -10.0,
+                    high_ev: -5.0,
+                    feather_ev: 0.1,
+                    chroma_min: 0.01,
+                    chroma_max: 0.4,
+                    chroma_feather: 0.02,
+                },
+            )
+            .unwrap();
+
+        let neutral_output = graph.output(source, ColorSpace::Srgb).unwrap();
+        let adjusted_output = graph.output(adjusted, ColorSpace::Srgb).unwrap();
+        let selected_blend = graph.blend(source, adjusted, selected).unwrap();
+        let selected_output = graph.output(selected_blend, ColorSpace::Srgb).unwrap();
+        let low_chroma_blend = graph.blend(source, adjusted, low_chroma).unwrap();
+        let low_chroma_output = graph.output(low_chroma_blend, ColorSpace::Srgb).unwrap();
+        let dark_only_blend = graph.blend(source, adjusted, dark_only).unwrap();
+        let dark_only_output = graph.output(dark_only_blend, ColorSpace::Srgb).unwrap();
+
+        let neutral = engine.render(&graph, neutral_output, None).unwrap();
+        let adjusted = engine.render(&graph, adjusted_output, None).unwrap();
+        let selected = engine.render(&graph, selected_output, None).unwrap();
+        let low_chroma = engine.render(&graph, low_chroma_output, None).unwrap();
+        let dark_only = engine.render(&graph, dark_only_output, None).unwrap();
+
+        assert_eq!(pixel(&selected, 50, 130), pixel(&adjusted, 50, 130));
+        assert_eq!(pixel(&selected, 450, 130), pixel(&adjusted, 450, 130));
+        assert_eq!(pixel(&selected, 150, 130), pixel(&neutral, 150, 130));
+        assert_eq!(pixel(&selected, 250, 130), pixel(&neutral, 250, 130));
+        assert_eq!(pixel(&selected, 100, 10), pixel(&neutral, 100, 10));
+        assert_eq!(pixel(&low_chroma, 50, 130), pixel(&neutral, 50, 130));
+        assert_eq!(pixel(&low_chroma, 450, 130), pixel(&neutral, 450, 130));
+        assert_eq!(pixel(&dark_only, 50, 130), pixel(&neutral, 50, 130));
+    }
+
+    #[test]
+    fn color_range_mask_feathers_each_qualifier_independently() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(600, 400).unwrap();
+        let adjusted = graph.exposure(source, 1.0).unwrap();
+        let hue_feathered = graph
+            .color_range_mask(
+                source,
+                ColorRangeMaskSettings {
+                    hue: 0.0,
+                    hue_range: 40.0,
+                    hue_feather: 10.0,
+                    low_ev: -10.0,
+                    high_ev: 10.0,
+                    feather_ev: 0.1,
+                    chroma_min: 0.01,
+                    chroma_max: 0.4,
+                    chroma_feather: 0.02,
+                },
+            )
+            .unwrap();
+        let chroma_feathered = graph
+            .color_range_mask(
+                source,
+                ColorRangeMaskSettings {
+                    hue: 0.0,
+                    hue_range: 360.0,
+                    hue_feather: 0.0,
+                    low_ev: -10.0,
+                    high_ev: 10.0,
+                    feather_ev: 0.1,
+                    chroma_min: 0.01,
+                    chroma_max: 0.3,
+                    chroma_feather: 0.1,
+                },
+            )
+            .unwrap();
+        let tone_feathered = graph
+            .color_range_mask(
+                source,
+                ColorRangeMaskSettings {
+                    hue: 0.0,
+                    hue_range: 360.0,
+                    hue_feather: 0.0,
+                    low_ev: -10.0,
+                    high_ev: 0.3,
+                    feather_ev: 1.0,
+                    chroma_min: 0.01,
+                    chroma_max: 0.4,
+                    chroma_feather: 0.02,
+                },
+            )
+            .unwrap();
+
+        let neutral_output = graph.output(source, ColorSpace::Srgb).unwrap();
+        let adjusted_output = graph.output(adjusted, ColorSpace::Srgb).unwrap();
+        let hue_blend = graph.blend(source, adjusted, hue_feathered).unwrap();
+        let hue_output = graph.output(hue_blend, ColorSpace::Srgb).unwrap();
+        let chroma_blend = graph.blend(source, adjusted, chroma_feathered).unwrap();
+        let chroma_output = graph.output(chroma_blend, ColorSpace::Srgb).unwrap();
+        let tone_blend = graph.blend(source, adjusted, tone_feathered).unwrap();
+        let tone_output = graph.output(tone_blend, ColorSpace::Srgb).unwrap();
+
+        let neutral = pixel(
+            &engine.render(&graph, neutral_output, None).unwrap(),
+            50,
+            130,
+        );
+        let adjusted = pixel(
+            &engine.render(&graph, adjusted_output, None).unwrap(),
+            50,
+            130,
+        );
+        for (mask, mask_output) in [
+            ("hue", hue_output),
+            ("chroma", chroma_output),
+            ("tone", tone_output),
+        ] {
+            let value = pixel(&engine.render(&graph, mask_output, None).unwrap(), 50, 130);
+            assert_ne!(value, neutral, "{mask} feather should change the sample");
+            assert_ne!(value, adjusted, "{mask} feather should not fully select");
+        }
+    }
+
+    #[test]
+    fn mask_inversion_reverses_coverage_and_round_trips() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(600, 400).unwrap();
+        let adjusted = graph.exposure(source, 1.0).unwrap();
+        let selected = graph
+            .color_range_mask(
+                source,
+                ColorRangeMaskSettings {
+                    hue: 0.0,
+                    hue_range: 100.0,
+                    hue_feather: 20.0,
+                    low_ev: -10.0,
+                    high_ev: 10.0,
+                    feather_ev: 0.1,
+                    chroma_min: 0.01,
+                    chroma_max: 0.4,
+                    chroma_feather: 0.02,
+                },
+            )
+            .unwrap();
+        let inverted = graph.invert_mask(selected).unwrap();
+        let double_inverted = graph.invert_mask(inverted).unwrap();
+
+        let neutral_output = graph.output(source, ColorSpace::Srgb).unwrap();
+        let adjusted_output = graph.output(adjusted, ColorSpace::Srgb).unwrap();
+        let selected_blend = graph.blend(source, adjusted, selected).unwrap();
+        let selected_output = graph.output(selected_blend, ColorSpace::Srgb).unwrap();
+        let inverted_blend = graph.blend(source, adjusted, inverted).unwrap();
+        let inverted_output = graph.output(inverted_blend, ColorSpace::Srgb).unwrap();
+        let double_blend = graph.blend(source, adjusted, double_inverted).unwrap();
+        let double_output = graph.output(double_blend, ColorSpace::Srgb).unwrap();
+
+        let neutral = engine.render(&graph, neutral_output, None).unwrap();
+        let adjusted = engine.render(&graph, adjusted_output, None).unwrap();
+        let selected = engine.render(&graph, selected_output, None).unwrap();
+        let inverted = engine.render(&graph, inverted_output, None).unwrap();
+        let double_inverted = engine.render(&graph, double_output, None).unwrap();
+
+        assert_eq!(pixel(&inverted, 50, 130), pixel(&neutral, 50, 130));
+        assert_eq!(pixel(&inverted, 150, 130), pixel(&adjusted, 150, 130));
+        assert_eq!(pixel(&double_inverted, 50, 130), pixel(&selected, 50, 130));
+        assert_eq!(
+            pixel(&double_inverted, 150, 130),
+            pixel(&selected, 150, 130)
+        );
+    }
+
+    #[test]
+    fn color_range_mask_validates_boundaries() {
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(32, 24).unwrap();
+        let settings = ColorRangeMaskSettings {
+            hue: 0.0,
+            hue_range: 60.0,
+            hue_feather: 10.0,
+            low_ev: -4.0,
+            high_ev: 2.0,
+            feather_ev: 0.5,
+            chroma_min: 0.01,
+            chroma_max: 0.4,
+            chroma_feather: 0.02,
+        };
+
+        assert!(
+            graph
+                .color_range_mask(
+                    source,
+                    ColorRangeMaskSettings {
+                        hue_range: 361.0,
+                        ..settings
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            graph
+                .color_range_mask(
+                    source,
+                    ColorRangeMaskSettings {
+                        hue_range: 180.0,
+                        hue_feather: 100.0,
+                        ..settings
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            graph
+                .color_range_mask(
+                    source,
+                    ColorRangeMaskSettings {
+                        chroma_min: 0.4,
+                        ..settings
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            graph
+                .color_range_mask(
+                    source,
+                    ColorRangeMaskSettings {
+                        chroma_feather: -0.1,
+                        ..settings
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            graph
+                .color_range_mask(
+                    source,
+                    ColorRangeMaskSettings {
+                        low_ev: 2.0,
+                        ..settings
+                    },
+                )
+                .is_err()
+        );
     }
 
     #[test]

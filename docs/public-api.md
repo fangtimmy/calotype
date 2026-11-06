@@ -152,6 +152,8 @@ Implemented numerical nodes currently include:
 | `graph.luminance_range_mask(image, low_ev=..., high_ev=..., feather_ev=...)` | Scene-linear EV relative to middle gray | Typed scalar luminance-range mask |
 | `graph.linear_gradient_mask(image, start_x=..., start_y=..., end_x=..., end_y=...)` | Normalized start and end coordinates | Smooth projected gradient from zero to one |
 | `graph.radial_mask(image, center_x=..., center_y=..., radius_x=..., radius_y=..., feather=...)` | Normalized center, short-edge-relative radii, feather `0..1` | Typed elliptical radial mask |
+| `graph.color_range_mask(image, hue=..., ...)` | OKLCh hue band, chroma interval, scene-linear EV interval, independent feathers | Typed color qualifier mask |
+| `graph.invert_mask(mask)` | One mask | Scalar coverage inversion |
 | `graph.combine_masks(left, right, operation=...)` | Matching masks; `add`, `multiply`, or `subtract` | Clamped coverage composition |
 | `graph.blend(base, adjusted, mask)` | Two matching image branches and one matching mask | Normal blend from base to adjusted |
 | `graph.output(image, color_space=...)` | `srgb`, `display-p3` | Display encoding and ICC metadata |
@@ -184,17 +186,46 @@ selected_highlights = graph.combine_masks(
     upper_frame,
     operation="multiply",
 )
+blue_sky = graph.color_range_mask(
+    source,
+    hue=245,
+    hue_range=45,
+    hue_feather=12,
+    chroma_min=0.02,
+    chroma_max=0.3,
+    chroma_feather=0.03,
+    low_ev=-2.0,
+    high_ev=3.0,
+    feather_ev=0.5,
+)
+not_sky = graph.invert_mask(blue_sky)
+non_sky_highlights = graph.combine_masks(
+    selected_highlights,
+    not_sky,
+    operation="multiply",
+)
 darker = graph.exposure(source, ev=-0.5)
-mixed = graph.blend(source, darker, selected_highlights)
+mixed = graph.blend(source, darker, non_sky_highlights)
 ```
 
 `luminance_range_mask` uses Rec.2020 luminance relative to linear middle gray.
 Geometric coordinates follow the upright image, with the origin at the top-left
 and `y` increasing downward. Radial distances use the shorter image edge as one
 unit, so equal radii form a physically circular mask on any aspect ratio. The
+`color_range_mask` evaluates OKLCh hue and chroma plus Rec.2020 luminance in
+stops relative to linear middle gray. `hue_range` is the full selected width and
+`hue_feather` extends each side with a smooth transition. Hue distance wraps
+across zero degrees. `chroma_min..chroma_max` and `low_ev..high_ev` are independent
+intervals with their own symmetric feathers. Hue matching fades to zero for
+near-neutral colors where hue is visually unstable; choose separate luminance or
+shape masks when neutrals must be selected.
+
+`invert_mask` computes `1 - coverage` as another typed mask node. Mask inversion
+and combination preserve dimensions and can be chained before `blend`. The
 `Mask` handle can only be used by mask-producing or mask-consuming nodes such as
-`combine_masks` and `blend`; passing it as an image is rejected. Imported and
-semantic mask generators fit the same typed-port contract when implemented.
+`invert_mask`, `combine_masks`, and `blend`; passing it as an image is rejected.
+Imported and semantic mask generators fit the same typed-port contract when
+implemented.
 
 ## 7. Rendering
 

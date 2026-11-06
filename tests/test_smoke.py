@@ -124,6 +124,18 @@ def test_invalid_graph_inputs_fail_at_the_boundary() -> None:
     with pytest.raises(ValueError, match="feather"):
         graph.radial_mask(source, feather=1.1)
 
+    with pytest.raises(ValueError, match="hue_range"):
+        graph.color_range_mask(source, hue=0.0, hue_range=361.0)
+
+    with pytest.raises(ValueError, match="twice hue_feather"):
+        graph.color_range_mask(source, hue=0.0, hue_range=180.0, hue_feather=100.0)
+
+    with pytest.raises(ValueError, match="chroma_min"):
+        graph.color_range_mask(source, hue=0.0, chroma_min=0.4)
+
+    with pytest.raises(ValueError, match="chroma_feather"):
+        graph.color_range_mask(source, hue=0.0, chroma_feather=-0.1)
+
     mismatched = graph.synthetic_pattern(width=16, height=12)
     mask = graph.luminance_range_mask(source)
     with pytest.raises(ValueError, match="dimensions"):
@@ -143,6 +155,8 @@ def test_invalid_graph_inputs_fail_at_the_boundary() -> None:
         graph.blend(source, source, other_mask)
     with pytest.raises(ValueError, match="different graph"):
         graph.combine_masks(mask, other_mask)
+    with pytest.raises(ValueError, match="different graph"):
+        graph.invert_mask(other_mask)
 
     with pytest.raises(ValueError, match="hue_range"):
         graph.selective_color(source, hue=120.0, hue_range=400.0)
@@ -387,6 +401,47 @@ def test_selective_color_preserves_identity_and_alters_selected_hue(tmp_path: Pa
 
         assert identity_path.read_bytes() == neutral_path.read_bytes()
         assert adjusted_path.read_bytes() != neutral_path.read_bytes()
+
+
+def test_color_range_mask_and_inversion_blend_selected_colors() -> None:
+    with ct.Engine() as engine:
+        graph = ct.Graph()
+        source = graph.synthetic_pattern(width=600, height=400)
+        adjusted = graph.exposure(source, ev=1.0)
+        selected = graph.color_range_mask(
+            source,
+            hue=0.0,
+            hue_range=100.0,
+            hue_feather=20.0,
+            low_ev=-10.0,
+            high_ev=10.0,
+            feather_ev=0.1,
+        )
+        inverted = graph.invert_mask(selected)
+        complementary = graph.combine_masks(selected, inverted, operation="add")
+
+        neutral = engine.render(graph.output(source)).to_numpy()
+        bright = engine.render(graph.output(adjusted)).to_numpy()
+        selected_rgb = engine.render(
+            graph.output(graph.blend(source, adjusted, selected))
+        ).to_numpy()
+        inverted_rgb = engine.render(
+            graph.output(graph.blend(source, adjusted, inverted))
+        ).to_numpy()
+        complementary_rgb = engine.render(
+            graph.output(graph.blend(source, adjusted, complementary))
+        ).to_numpy()
+
+        assert np.array_equal(selected_rgb[130, 50], bright[130, 50])
+        assert np.array_equal(selected_rgb[130, 450], bright[130, 450])
+        assert np.array_equal(selected_rgb[130, 150], neutral[130, 150])
+        assert np.array_equal(selected_rgb[10, 100], neutral[10, 100])
+        assert np.array_equal(inverted_rgb[130, 50], neutral[130, 50])
+        assert np.array_equal(inverted_rgb[130, 450], neutral[130, 450])
+        assert np.array_equal(inverted_rgb[130, 150], bright[130, 150])
+        assert np.array_equal(complementary_rgb[130, 50], bright[130, 50])
+        assert np.array_equal(complementary_rgb[130, 150], bright[130, 150])
+        assert repr(inverted) == "<calotype.Mask>"
 
 
 def test_numpy_analysis_observes_identity_and_selective_mask() -> None:

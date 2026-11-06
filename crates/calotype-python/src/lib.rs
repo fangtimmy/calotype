@@ -5,10 +5,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use calotype_core::{
-    BlackWhitePointSettings, ColorSpace, ColorWheelSettings, Engine as CoreEngine, Frame,
-    FrameStats, Graph as CoreGraph, LinearGradientMaskSettings, LuminanceRangeMaskSettings,
-    MaskCombineOp, MaskId, NodeId, Photo as CorePhoto, RadialMaskSettings, SelectiveColorSettings,
-    ThreeWayGradeSettings,
+    BlackWhitePointSettings, ColorRangeMaskSettings, ColorSpace, ColorWheelSettings,
+    Engine as CoreEngine, Frame, FrameStats, Graph as CoreGraph, LinearGradientMaskSettings,
+    LuminanceRangeMaskSettings, MaskCombineOp, MaskId, NodeId, Photo as CorePhoto,
+    RadialMaskSettings, SelectiveColorSettings, ThreeWayGradeSettings,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -355,6 +355,67 @@ impl Graph {
                     feather,
                 },
             )
+            .map_err(to_value_error)?;
+        Ok(self.mask(id))
+    }
+
+    #[pyo3(signature = (
+        image,
+        *,
+        hue,
+        hue_range=60.0,
+        hue_feather=10.0,
+        low_ev=-4.0,
+        high_ev=2.0,
+        feather_ev=0.5,
+        chroma_min=0.01,
+        chroma_max=0.4,
+        chroma_feather=0.02
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn color_range_mask(
+        &self,
+        image: &Node,
+        hue: f32,
+        hue_range: f32,
+        hue_feather: f32,
+        low_ev: f32,
+        high_ev: f32,
+        feather_ev: f32,
+        chroma_min: f32,
+        chroma_max: f32,
+        chroma_feather: f32,
+    ) -> PyResult<Mask> {
+        self.ensure_same_graph(image)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .color_range_mask(
+                image.id,
+                ColorRangeMaskSettings {
+                    hue,
+                    hue_range,
+                    hue_feather,
+                    low_ev,
+                    high_ev,
+                    feather_ev,
+                    chroma_min,
+                    chroma_max,
+                    chroma_feather,
+                },
+            )
+            .map_err(to_value_error)?;
+        Ok(self.mask(id))
+    }
+
+    fn invert_mask(&self, mask: &Mask) -> PyResult<Mask> {
+        self.ensure_same_mask(mask)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .invert_mask(mask.id)
             .map_err(to_value_error)?;
         Ok(self.mask(id))
     }

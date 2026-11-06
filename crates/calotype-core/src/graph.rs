@@ -70,6 +70,19 @@ pub struct RadialMaskSettings {
     pub feather: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct ColorRangeMaskSettings {
+    pub hue: f32,
+    pub hue_range: f32,
+    pub hue_feather: f32,
+    pub low_ev: f32,
+    pub high_ev: f32,
+    pub feather_ev: f32,
+    pub chroma_min: f32,
+    pub chroma_max: f32,
+    pub chroma_feather: f32,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MaskCombineOp {
     Add,
@@ -176,6 +189,13 @@ pub(crate) enum Node {
     RadialMask {
         input: NodeId,
         settings: RadialMaskSettings,
+    },
+    ColorRangeMask {
+        input: NodeId,
+        settings: ColorRangeMaskSettings,
+    },
+    MaskInvert {
+        input: MaskId,
     },
     MaskCombine {
         left: MaskId,
@@ -340,6 +360,22 @@ impl Graph {
         Ok(MaskId(self.push(Node::RadialMask { input, settings })))
     }
 
+    pub fn color_range_mask(
+        &mut self,
+        input: NodeId,
+        mut settings: ColorRangeMaskSettings,
+    ) -> Result<MaskId> {
+        self.require_image(input)?;
+        validate_color_range_mask(settings)?;
+        settings.hue = settings.hue.rem_euclid(360.0);
+        Ok(MaskId(self.push(Node::ColorRangeMask { input, settings })))
+    }
+
+    pub fn invert_mask(&mut self, input: MaskId) -> Result<MaskId> {
+        self.mask_dimensions(input)?;
+        Ok(MaskId(self.push(Node::MaskInvert { input })))
+    }
+
     pub fn combine_masks(
         &mut self,
         left: MaskId,
@@ -422,6 +458,8 @@ impl Graph {
             Node::LuminanceRangeMask { .. }
             | Node::LinearGradientMask { .. }
             | Node::RadialMask { .. }
+            | Node::ColorRangeMask { .. }
+            | Node::MaskInvert { .. }
             | Node::MaskCombine { .. } => Err(Error::graph(format!(
                 "mask node {id} cannot be used as an image input"
             ))),
@@ -435,7 +473,9 @@ impl Graph {
         match self.node(id.node_id())? {
             Node::LuminanceRangeMask { input, .. }
             | Node::LinearGradientMask { input, .. }
-            | Node::RadialMask { input, .. } => self.image_dimensions(*input),
+            | Node::RadialMask { input, .. }
+            | Node::ColorRangeMask { input, .. } => self.image_dimensions(*input),
+            Node::MaskInvert { input } => self.mask_dimensions(*input),
             Node::MaskCombine { left, .. } => self.mask_dimensions(*left),
             _ => Err(Error::graph(format!(
                 "node {} is not a mask node",
@@ -518,6 +558,55 @@ fn validate_radial_mask(settings: RadialMaskSettings) -> Result<()> {
     }
     if !(0.0..=1.0).contains(&settings.feather) {
         return Err(Error::graph("radial mask feather must be between 0 and 1"));
+    }
+    Ok(())
+}
+
+fn validate_color_range_mask(settings: ColorRangeMaskSettings) -> Result<()> {
+    if !settings.hue.is_finite() {
+        return Err(Error::graph("color range mask hue must be finite"));
+    }
+    if !settings.hue_range.is_finite() || !(0.0..=360.0).contains(&settings.hue_range) {
+        return Err(Error::graph(
+            "color range mask hue_range must be between 0 and 360 degrees",
+        ));
+    }
+    if !settings.hue_feather.is_finite() || !(0.0..=180.0).contains(&settings.hue_feather) {
+        return Err(Error::graph(
+            "color range mask hue_feather must be between 0 and 180 degrees",
+        ));
+    }
+    if settings.hue_range + 2.0 * settings.hue_feather > 360.0 {
+        return Err(Error::graph(
+            "color range mask hue_range plus twice hue_feather must not exceed 360 degrees",
+        ));
+    }
+    if !settings.low_ev.is_finite()
+        || !settings.high_ev.is_finite()
+        || settings.low_ev >= settings.high_ev
+    {
+        return Err(Error::graph(
+            "color range mask low_ev must be finite and less than high_ev",
+        ));
+    }
+    if !settings.feather_ev.is_finite() || settings.feather_ev < 0.0 {
+        return Err(Error::graph(
+            "color range mask feather_ev must be finite and nonnegative",
+        ));
+    }
+    if !settings.chroma_min.is_finite()
+        || !settings.chroma_max.is_finite()
+        || settings.chroma_min < 0.0
+        || settings.chroma_min >= settings.chroma_max
+    {
+        return Err(Error::graph(
+            "color range mask chroma_min must be nonnegative and less than chroma_max",
+        ));
+    }
+    if !settings.chroma_feather.is_finite() || settings.chroma_feather < 0.0 {
+        return Err(Error::graph(
+            "color range mask chroma_feather must be finite and nonnegative",
+        ));
     }
     Ok(())
 }
