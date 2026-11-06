@@ -227,6 +227,20 @@ dependency stack.
 
 Analysis values are computed from a clearly declared space.
 
+The initial implementation reports lazy, output-referred statistics from the
+encoded result already read back for saving:
+
+- Per-channel encoded minimum and maximum.
+- Low/high channel clipping percentages at encoded `0` and `255`.
+- Mean Rec.2020 luminance after decoding the output transfer function to linear
+  light and converting the result from the target primaries.
+
+These values describe the display-referred output after clipping, not the
+unclipped scene-linear intermediate. Accessing them does not add another GPU
+readback. A bounded `(height, width, 3)` `uint8` RGB view is also available as a
+diagnostic copy; full-resolution Python pixel transport is not part of the
+normal rendering path.
+
 Required analysis outputs:
 
 - Channel histograms.

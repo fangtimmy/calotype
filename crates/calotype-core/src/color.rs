@@ -31,6 +31,7 @@ const DISPLAY_P3_TO_XYZ: [[f32; 3]; 3] = [
 ];
 
 const D65_XY: [f32; 2] = [0.312_71, 0.329_02];
+pub(crate) const REC2020_LUMA: [f32; 3] = [0.262_7, 0.677_998, 0.059_302];
 
 const BRADFORD: [[f32; 3]; 3] = [
     [0.895_1, 0.266_4, -0.161_4],
@@ -68,7 +69,6 @@ pub(crate) fn white_balance_matrix(temperature: f32, tint: f32) -> [[f32; 3]; 3]
 }
 
 pub(crate) fn saturation_matrix(amount: f32) -> [[f32; 3]; 3] {
-    const REC2020_LUMA: [f32; 3] = [0.262_7, 0.677_998, 0.059_302];
     let mut matrix = [[0.0; 3]; 3];
     for (row, values) in matrix.iter_mut().enumerate() {
         for (column, value) in values.iter_mut().enumerate() {
@@ -91,6 +91,15 @@ pub(crate) fn oklab_to_lms_matrix() -> [[f32; 3]; 3] {
 
 pub(crate) fn lms_to_rec2020_matrix() -> [[f32; 3]; 3] {
     inverse(rec2020_to_lms_matrix())
+}
+
+pub(crate) fn rec2020_luminance_weights(color_space: ColorSpace) -> [f32; 3] {
+    let target_to_rec2020 = inverse(rec2020_to(color_space));
+    std::array::from_fn(|column| {
+        (0..3)
+            .map(|row| REC2020_LUMA[row] * target_to_rec2020[row][column])
+            .sum()
+    })
 }
 
 fn temperature_tint_xy(temperature: f32, tint: f32) -> [f32; 2] {
@@ -289,5 +298,14 @@ mod tests {
         let oklab = multiply_row(&OKLAB_M2, lms.map(|value| value.cbrt()));
         let chroma = oklab[1].hypot(oklab[2]);
         assert!(chroma < 1.0e-4);
+    }
+
+    #[test]
+    fn srgb_primaries_recover_rec2020_luminance_weights() {
+        let weights = rec2020_luminance_weights(ColorSpace::Srgb);
+        let expected = [0.212_673, 0.715_152, 0.072_175];
+        for (actual, expected) in weights.into_iter().zip(expected) {
+            assert!((actual - expected).abs() < 1.0e-5);
+        }
     }
 }

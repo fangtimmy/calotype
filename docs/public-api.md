@@ -191,14 +191,39 @@ Saving is explicit:
 result.save("/tmp/preview.jpg", quality=90)
 ```
 
-For analysis, a result may expose a downsampled NumPy view with an explicit copy
-contract:
+Initial output-referred statistics are available without another render:
+
+```python
+stats = result.stats
+print(stats.color_space)
+print(stats.channel_min, stats.channel_max)
+print(stats.mean_luminance)
+print(stats.low_clipping_percent, stats.high_clipping_percent)
+```
+
+| Field | Meaning |
+| --- | --- |
+| `width`, `height`, `color_space` | Dimensions and output color space described by the statistics |
+| `channel_min`, `channel_max` | Per-channel encoded output range in `0..255` |
+| `mean_luminance` | Mean Rec.2020 luminance after decoding the output transfer function to linear light |
+| `low_clipping_percent`, `high_clipping_percent` | Percentage of RGB channel samples at encoded `0` or `255` |
+
+Statistics are computed lazily from the existing output readback. They do not
+trigger another GPU render or readback, and the result caches them after the
+first access.
+
+For diagnostic analysis, a result exposes a downsampled NumPy view with an
+explicit copy contract:
 
 ```python
 small = result.to_numpy(max_edge=512)
+print(small.shape, small.dtype)  # (height, width, 3), uint8
 ```
 
-This is a diagnostic escape hatch. It is not the default rendering path.
+The array is a writable RGB copy in the result's output color space. `max_edge`
+defaults to `1024` and bounds the diagnostic transfer. This is not the default
+rendering path: NumPy receives the completed Rust-processed pixels and does not
+participate in image processing.
 
 ## 9. Graph persistence
 

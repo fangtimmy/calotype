@@ -45,6 +45,7 @@ with ct.Engine() as engine:
 
     result = engine.render(output, long_edge=1200)
     result.save("preview.jpg")
+    print(result.stats.mean_luminance)
 ```
 
 The SDK remains an early API. The rest of the documentation describes the target

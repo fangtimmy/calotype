@@ -7,7 +7,10 @@ use bytemuck::{Pod, Zeroable};
 use image::ImageEncoder;
 use wgpu::util::DeviceExt;
 
-use crate::color::{lms_to_rec2020_matrix, oklab_to_lms_matrix, rec2020_to, rec2020_to_lms_matrix};
+use crate::color::{
+    lms_to_rec2020_matrix, oklab_to_lms_matrix, rec2020_luminance_weights, rec2020_to,
+    rec2020_to_lms_matrix,
+};
 use crate::graph::{ColorSpace, Graph, MAX_TONE_CURVE_POINTS, Node, NodeId};
 use crate::source::synthetic_pattern;
 use crate::{Error, Result};
@@ -50,6 +53,25 @@ pub struct Frame {
     render_time_ms: f64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct FrameStats {
+    pub width: u32,
+    pub height: u32,
+    pub color_space: ColorSpace,
+    pub channel_min: [u8; 3],
+    pub channel_max: [u8; 3],
+    pub mean_luminance: f64,
+    pub low_clipping_percent: f64,
+    pub high_clipping_percent: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct RgbFrame {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
 impl Frame {
     pub fn width(&self) -> u32 {
         self.width
@@ -65,6 +87,62 @@ impl Frame {
 
     pub fn render_time_ms(&self) -> f64 {
         self.render_time_ms
+    }
+
+    pub fn stats(&self) -> FrameStats {
+        let weights = rec2020_luminance_weights(self.color_space);
+        let luminance_lut: [[f32; 256]; 3] =
+            weights.map(|weight| std::array::from_fn(|value| weight * srgb_decode(value as u8)));
+        let mut channel_min = [u8::MAX; 3];
+        let mut channel_max = [0_u8; 3];
+        let mut luminance_sum = 0.0_f64;
+        let mut low_clipping = 0_u64;
+        let mut high_clipping = 0_u64;
+        let mut pixel_count = 0_u64;
+
+        for pixel in self.pixels.chunks_exact(4) {
+            pixel_count += 1;
+            luminance_sum += (luminance_lut[0][pixel[0] as usize]
+                + luminance_lut[1][pixel[1] as usize]
+                + luminance_lut[2][pixel[2] as usize]) as f64;
+
+            for channel in 0..3 {
+                let value = pixel[channel];
+                channel_min[channel] = channel_min[channel].min(value);
+                channel_max[channel] = channel_max[channel].max(value);
+                low_clipping += u64::from(value == 0);
+                high_clipping += u64::from(value == u8::MAX);
+            }
+        }
+
+        let channel_samples = pixel_count * 3;
+        FrameStats {
+            width: self.width,
+            height: self.height,
+            color_space: self.color_space,
+            channel_min,
+            channel_max,
+            mean_luminance: luminance_sum / pixel_count as f64,
+            low_clipping_percent: low_clipping as f64 / channel_samples as f64 * 100.0,
+            high_clipping_percent: high_clipping as f64 / channel_samples as f64 * 100.0,
+        }
+    }
+
+    pub fn to_rgb8(&self, max_edge: Option<u32>) -> Result<RgbFrame> {
+        let (width, height) = target_dimensions(self.width, self.height, max_edge)?;
+        let pixels = if (width, height) == (self.width, self.height) {
+            self.pixels
+                .chunks_exact(4)
+                .flat_map(|pixel| pixel[..3].iter().copied())
+                .collect()
+        } else {
+            resample_rgb8(&self.pixels, self.width, self.height, width, height)
+        };
+        Ok(RgbFrame {
+            width,
+            height,
+            pixels,
+        })
     }
 
     pub fn save(&self, path: impl AsRef<Path>, quality: u8) -> Result<()> {
@@ -121,6 +199,20 @@ impl Frame {
 
     fn icc_profile(&self) -> Result<Vec<u8>> {
         encode_icc_profile(self.color_space)
+    }
+}
+
+impl RgbFrame {
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixels
     }
 }
 
@@ -1047,6 +1139,67 @@ fn target_dimensions(width: u32, height: u32, long_edge: Option<u32>) -> Result<
     }
 }
 
+fn srgb_decode(value: u8) -> f32 {
+    let value = value as f32 / u8::MAX as f32;
+    if value <= 0.040_45 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn resample_rgb8(
+    pixels: &[u8],
+    source_width: u32,
+    source_height: u32,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    let mut output = Vec::with_capacity(width as usize * height as usize * 3);
+    let x_scale = f64::from(source_width) / f64::from(width);
+    let y_scale = f64::from(source_height) / f64::from(height);
+
+    for target_y in 0..height {
+        let start_y = f64::from(target_y) * y_scale;
+        let end_y = start_y + y_scale;
+        let first_y = start_y.floor() as u32;
+        let last_y = (end_y.ceil() as u32).min(source_height);
+
+        for target_x in 0..width {
+            let start_x = f64::from(target_x) * x_scale;
+            let end_x = start_x + x_scale;
+            let first_x = start_x.floor() as u32;
+            let last_x = (end_x.ceil() as u32).min(source_width);
+            let mut sums = [0.0_f64; 3];
+            let mut total_weight = 0.0_f64;
+
+            for source_y in first_y..last_y {
+                let y_weight = (end_y.min(f64::from(source_y + 1))
+                    - start_y.max(f64::from(source_y)))
+                .max(0.0);
+                for source_x in first_x..last_x {
+                    let x_weight = (end_x.min(f64::from(source_x + 1))
+                        - start_x.max(f64::from(source_x)))
+                    .max(0.0);
+                    let weight = x_weight * y_weight;
+                    let offset =
+                        (source_y as usize * source_width as usize + source_x as usize) * 4;
+                    for channel in 0..3 {
+                        sums[channel] += f64::from(pixels[offset + channel]) * weight;
+                    }
+                    total_weight += weight;
+                }
+            }
+
+            for sum in sums {
+                output.push((sum / total_weight).round().clamp(0.0, 255.0) as u8);
+            }
+        }
+    }
+
+    output
+}
+
 fn scale_dimension(value: u32, numerator: u32, denominator: u32) -> u32 {
     ((value as u64 * numerator as u64 + denominator as u64 / 2) / denominator as u64).max(1) as u32
 }
@@ -1092,6 +1245,54 @@ mod tests {
             );
             moxcms::ColorProfile::new_from_slice(&bytes).unwrap();
         }
+    }
+
+    fn frame_with_pixels(width: u32, height: u32, pixels: Vec<u8>) -> Frame {
+        Frame {
+            width,
+            height,
+            color_space: ColorSpace::Srgb,
+            pixels,
+            render_time_ms: 0.0,
+        }
+    }
+
+    #[test]
+    fn frame_stats_report_output_ranges_clipping_and_luminance() {
+        let frame = frame_with_pixels(
+            2,
+            2,
+            vec![
+                0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 255, 128, 128, 128, 255,
+            ],
+        );
+        let stats = frame.stats();
+
+        assert_eq!(stats.channel_min, [0, 0, 0]);
+        assert_eq!(stats.channel_max, [255, 255, 255]);
+        assert!((stats.low_clipping_percent - 41.666_67).abs() < 1.0e-4);
+        assert!((stats.high_clipping_percent - 33.333_33).abs() < 1.0e-4);
+        assert!((0.35..0.365).contains(&stats.mean_luminance));
+    }
+
+    #[test]
+    fn diagnostic_rgb_view_downsample_preserves_aspect_and_channels() {
+        let mut pixels = Vec::new();
+        for _ in 0..2 {
+            for x in 0..4 {
+                pixels.extend_from_slice(if x < 2 {
+                    &[255, 0, 0, 255]
+                } else {
+                    &[0, 255, 0, 255]
+                });
+            }
+        }
+        let frame = frame_with_pixels(4, 2, pixels);
+        let view = frame.to_rgb8(Some(2)).unwrap();
+
+        assert_eq!((view.width(), view.height()), (2, 1));
+        assert_eq!(view.pixels(), &[255, 0, 0, 0, 255, 0]);
+        assert!(frame.to_rgb8(Some(0)).is_err());
     }
 
     fn render_selective_color(

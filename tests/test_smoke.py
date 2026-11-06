@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import calotype as ct
+import numpy as np
 import pytest
 
 
@@ -22,6 +23,28 @@ def test_synthetic_render_and_save(tmp_path: Path) -> None:
         assert result.render_time_ms >= 0
         assert path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
         assert b"iCCP" in path.read_bytes()
+
+
+def test_render_statistics_and_numpy_view() -> None:
+    with ct.Engine() as engine:
+        graph = ct.Graph()
+        result = engine.render(graph.output(graph.synthetic_pattern(width=320, height=200)))
+
+        stats = result.stats
+        assert (stats.width, stats.height) == (320, 200)
+        assert stats.color_space == "srgb"
+        assert all(low <= high for low, high in zip(stats.channel_min, stats.channel_max))
+        assert 0.0 < stats.mean_luminance < 10.0
+        assert 0.0 <= stats.low_clipping_percent <= 100.0
+        assert 0.0 <= stats.high_clipping_percent <= 100.0
+
+        view = result.to_numpy(max_edge=160)
+        assert view.shape == (100, 160, 3)
+        assert view.dtype == np.uint8
+        assert view.flags.writeable
+
+        with pytest.raises(ValueError, match="max_edge"):
+            result.to_numpy(max_edge=0)
 
 
 def test_direct_output_branching_and_jpeg(tmp_path: Path) -> None:
@@ -163,6 +186,37 @@ def test_selective_color_preserves_identity_and_alters_selected_hue(tmp_path: Pa
 
         assert identity_path.read_bytes() == neutral_path.read_bytes()
         assert adjusted_path.read_bytes() != neutral_path.read_bytes()
+
+
+def test_numpy_analysis_observes_identity_and_selective_mask() -> None:
+    with ct.Engine() as engine:
+        graph = ct.Graph()
+        source = graph.synthetic_pattern(width=600, height=400)
+        neutral = engine.render(graph.output(source))
+        identity = engine.render(
+            graph.output(graph.selective_color(source, hue=153.0, saturation_shift=0.0))
+        )
+        selected = engine.render(
+            graph.output(
+                graph.selective_color(
+                    source,
+                    hue=21.6,
+                    hue_range=30.0,
+                    feather=10.0,
+                    saturation_shift=-100.0,
+                )
+            )
+        )
+
+        neutral_rgb = neutral.to_numpy()
+        identity_rgb = identity.to_numpy()
+        selected_rgb = selected.to_numpy()
+
+        assert np.array_equal(identity_rgb, neutral_rgb)
+        assert not np.array_equal(selected_rgb, neutral_rgb)
+        assert np.array_equal(selected_rgb[120, 150], neutral_rgb[120, 150])
+        assert np.array_equal(selected_rgb[120, 250], neutral_rgb[120, 250])
+        assert not np.array_equal(selected_rgb[120, 40], neutral_rgb[120, 40])
 
 
 def test_closed_engine_cannot_render() -> None:

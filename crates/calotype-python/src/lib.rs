@@ -2,15 +2,15 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use calotype_core::{
-    ColorSpace, Engine as CoreEngine, Frame, Graph as CoreGraph, NodeId, Photo as CorePhoto,
-    SelectiveColorSettings,
+    ColorSpace, Engine as CoreEngine, Frame, FrameStats, Graph as CoreGraph, NodeId,
+    Photo as CorePhoto, SelectiveColorSettings,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyAny;
+use pyo3::types::{PyAny, PyByteArray, PyString};
 
 #[pyclass(module = "calotype._native")]
 struct Engine {
@@ -89,7 +89,10 @@ impl Engine {
         let frame = py
             .detach(|| engine.render(&graph, output_id, long_edge))
             .map_err(to_runtime_error)?;
-        Ok(RenderResult { inner: frame })
+        Ok(RenderResult {
+            inner: frame,
+            stats: OnceLock::new(),
+        })
     }
 }
 
@@ -361,6 +364,7 @@ impl Node {
 #[pyclass(module = "calotype._native")]
 struct RenderResult {
     inner: Frame,
+    stats: OnceLock<FrameStats>,
 }
 
 #[pymethods]
@@ -385,9 +389,96 @@ impl RenderResult {
         self.inner.render_time_ms()
     }
 
+    #[getter]
+    fn stats(&self, py: Python<'_>) -> Statistics {
+        if let Some(stats) = self.stats.get() {
+            return Statistics { inner: *stats };
+        }
+        let stats = py.detach(|| self.inner.stats());
+        let _ = self.stats.set(stats);
+        Statistics {
+            inner: *self.stats.get().expect("stats were initialized"),
+        }
+    }
+
+    #[pyo3(signature = (*, max_edge=1024))]
+    fn to_numpy<'py>(&self, py: Python<'py>, max_edge: u32) -> PyResult<Bound<'py, PyAny>> {
+        if max_edge == 0 {
+            return Err(PyValueError::new_err("max_edge must be positive"));
+        }
+        let rgb = py
+            .detach(|| self.inner.to_rgb8(Some(max_edge)))
+            .map_err(to_runtime_error)?;
+        let numpy = py.import("numpy")?;
+        let buffer = PyByteArray::new(py, rgb.pixels());
+        let array = numpy.call_method1("frombuffer", (buffer, PyString::new(py, "uint8")))?;
+        array.call_method1(
+            "reshape",
+            ((rgb.height() as usize, rgb.width() as usize, 3usize),),
+        )
+    }
+
     #[pyo3(signature = (path, *, quality=90))]
     fn save(&self, path: PathBuf, quality: u8) -> PyResult<()> {
         self.inner.save(path, quality).map_err(to_runtime_error)
+    }
+}
+
+#[pyclass(module = "calotype._native")]
+struct Statistics {
+    inner: FrameStats,
+}
+
+#[pymethods]
+impl Statistics {
+    #[getter]
+    fn width(&self) -> u32 {
+        self.inner.width
+    }
+
+    #[getter]
+    fn height(&self) -> u32 {
+        self.inner.height
+    }
+
+    #[getter]
+    fn color_space(&self) -> &'static str {
+        self.inner.color_space.name()
+    }
+
+    #[getter]
+    fn channel_min(&self) -> (u8, u8, u8) {
+        self.inner.channel_min.into()
+    }
+
+    #[getter]
+    fn channel_max(&self) -> (u8, u8, u8) {
+        self.inner.channel_max.into()
+    }
+
+    #[getter]
+    fn mean_luminance(&self) -> f64 {
+        self.inner.mean_luminance
+    }
+
+    #[getter]
+    fn low_clipping_percent(&self) -> f64 {
+        self.inner.low_clipping_percent
+    }
+
+    #[getter]
+    fn high_clipping_percent(&self) -> f64 {
+        self.inner.high_clipping_percent
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "<calotype.Statistics color_space={} mean_luminance={:.4} low_clip={:.2}% high_clip={:.2}%>",
+            self.inner.color_space.name(),
+            self.inner.mean_luminance,
+            self.inner.low_clipping_percent,
+            self.inner.high_clipping_percent
+        )
     }
 }
 
@@ -398,6 +489,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Node>()?;
     module.add_class::<Photo>()?;
     module.add_class::<RenderResult>()?;
+    module.add_class::<Statistics>()?;
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }
