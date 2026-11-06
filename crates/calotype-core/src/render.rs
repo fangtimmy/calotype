@@ -12,8 +12,9 @@ use wgpu::util::DeviceExt;
 
 use crate::color::{linear_to_linear, rec2020_luminance_weights, rec2020_to};
 use crate::graph::{
-    BlendMode, BrushMaskSettings, ColorSpace, DitherMode, GamutMapping, Graph, HaloSemantics,
-    MAX_TONE_CURVE_POINTS, MaskBlurSettings, MaskCombineOp, MaskId, Node, NodeId, OutputSettings,
+    BlendMode, BrushMaskSettings, ColorSpace, DitherMode, GamutMapping, Graph, HUE_BAND_COUNT,
+    HaloSemantics, HueBandSettings, MAX_RGB_CURVE_POINTS, MAX_TONE_CURVE_POINTS, MaskBlurSettings,
+    MaskCombineOp, MaskId, Node, NodeId, OklchAdjustSettings, OutputSettings, RgbCurveSettings,
     ToneZone,
 };
 use crate::lut::{Lut, LutDimension};
@@ -25,8 +26,8 @@ const DEFAULT_TILE_SIZE: u32 = 1024;
 const WORKGROUP_X: u32 = 8;
 const WORKGROUP_Y: u32 = 8;
 const CACHE_SCHEMA_VERSION: u32 = 3;
-pub(crate) const COLOR_MATH_VERSION: &str = "calotype-color-math-v1";
-const SHADER_MANIFEST: &str = "calotype-shaders-v4+calotype-color-math-v1";
+pub(crate) const COLOR_MATH_VERSION: &str = "calotype-color-math-v2";
+const SHADER_MANIFEST: &str = "calotype-shaders-v6+calotype-color-math-v2";
 pub const DEFAULT_MEMORY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_ANALYSIS_BINS: u32 = 256;
 pub const DEFAULT_WAVEFORM_WIDTH: u32 = 256;
@@ -1010,6 +1011,9 @@ struct GpuRenderer {
     log_tone_curve: Kernel,
     black_white_point: Kernel,
     tone_zone: Kernel,
+    rgb_curve: Kernel,
+    oklch_adjust: Kernel,
+    hue_bands: Kernel,
     three_way_grade: Kernel,
     selective_color: Kernel,
     luminance_range_mask: Kernel,
@@ -1221,6 +1225,9 @@ impl GpuRenderer {
         let log_tone_curve = Kernel::log_tone_curve(&device);
         let black_white_point = Kernel::black_white_point(&device);
         let tone_zone = Kernel::tone_zone(&device);
+        let rgb_curve = Kernel::rgb_curve(&device);
+        let oklch_adjust = Kernel::oklch_adjust(&device);
+        let hue_bands = Kernel::hue_bands(&device);
         let three_way_grade = Kernel::three_way_grade(&device);
         let selective_color = Kernel::selective_color(&device);
         let luminance_range_mask = Kernel::luminance_range_mask(&device);
@@ -1254,6 +1261,9 @@ impl GpuRenderer {
             log_tone_curve,
             black_white_point,
             tone_zone,
+            rgb_curve,
+            oklch_adjust,
+            hue_bands,
             three_way_grade,
             selective_color,
             luminance_range_mask,
@@ -2142,6 +2152,30 @@ impl GpuRenderer {
                 }
                 self.apply_tone_zone(&source, *zone, *amount)
             }
+            Node::RgbCurve { input, settings } => {
+                let source = self.evaluate_image(context, *input, region)?;
+                if settings.is_identity() {
+                    context.image_cache.insert((node, region), source.clone());
+                    return Ok(source);
+                }
+                self.apply_rgb_curve(&source, settings)
+            }
+            Node::OklchAdjust { input, settings } => {
+                let source = self.evaluate_image(context, *input, region)?;
+                if settings.is_identity() {
+                    context.image_cache.insert((node, region), source.clone());
+                    return Ok(source);
+                }
+                self.apply_oklch_adjust(&source, *settings)
+            }
+            Node::HueBands { input, bands } => {
+                let source = self.evaluate_image(context, *input, region)?;
+                if bands.iter().all(|band| band.is_identity()) {
+                    context.image_cache.insert((node, region), source.clone());
+                    return Ok(source);
+                }
+                self.apply_hue_bands(&source, bands)
+            }
             Node::ThreeWayGrade { input, settings } => {
                 let source = self.evaluate_image(context, *input, region)?;
                 self.apply_three_way_grade(&source, *settings)
@@ -2839,6 +2873,158 @@ impl GpuRenderer {
             source.width,
             source.height,
             "tone zone",
+        );
+        Ok(destination)
+    }
+
+    fn apply_rgb_curve(&self, source: &GpuImage, settings: &RgbCurveSettings) -> Result<GpuImage> {
+        let destination = self.create_float_like(source, "RGB curve");
+        let params = RgbCurveParams::from(settings);
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("RGB curve parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let source_view = source
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("RGB curve bind group"),
+            layout: &self.rgb_curve.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: param_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(
+            &self.rgb_curve,
+            &bind_group,
+            source.width,
+            source.height,
+            "RGB curve",
+        );
+        Ok(destination)
+    }
+
+    fn apply_oklch_adjust(
+        &self,
+        source: &GpuImage,
+        settings: OklchAdjustSettings,
+    ) -> Result<GpuImage> {
+        let destination = self.create_float_like(source, "OKLCh adjustment");
+        let params = OklchAdjustParams {
+            hue_shift: settings.hue_shift,
+            chroma_scale: settings.chroma_scale,
+            lightness_offset: settings.lightness_offset,
+            _padding: 0.0,
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("OKLCh adjustment parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let source_view = source
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("OKLCh adjustment bind group"),
+            layout: &self.oklch_adjust.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: param_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(
+            &self.oklch_adjust,
+            &bind_group,
+            source.width,
+            source.height,
+            "OKLCh adjustment",
+        );
+        Ok(destination)
+    }
+
+    fn apply_hue_bands(
+        &self,
+        source: &GpuImage,
+        bands: &[HueBandSettings; HUE_BAND_COUNT],
+    ) -> Result<GpuImage> {
+        let destination = self.create_float_like(source, "hue bands");
+        let params = HueBandsParams {
+            bands: bands.map(|band| HueBandParams {
+                hue_shift: band.hue_shift,
+                chroma_scale: band.chroma_scale,
+                lightness_offset: band.lightness_offset,
+                _padding: 0.0,
+            }),
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("hue bands parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let source_view = source
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hue bands bind group"),
+            layout: &self.hue_bands.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: param_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(
+            &self.hue_bands,
+            &bind_group,
+            source.width,
+            source.height,
+            "hue bands",
         );
         Ok(destination)
     }
@@ -4673,6 +4859,9 @@ fn cumulative_halo(graph: &Graph, node: NodeId, execution: (u32, u32)) -> Result
         | Node::LogToneCurve { input, .. }
         | Node::BlackWhitePoint { input, .. }
         | Node::ToneZone { input, .. }
+        | Node::RgbCurve { input, .. }
+        | Node::OklchAdjust { input, .. }
+        | Node::HueBands { input, .. }
         | Node::ThreeWayGrade { input, .. }
         | Node::SelectiveColor { input, .. }
         | Node::Lut1d { input, .. }
@@ -4741,6 +4930,9 @@ fn collect_working_set_counts(
         | Node::LogToneCurve { input, .. }
         | Node::BlackWhitePoint { input, .. }
         | Node::ToneZone { input, .. }
+        | Node::RgbCurve { input, .. }
+        | Node::OklchAdjust { input, .. }
+        | Node::HueBands { input, .. }
         | Node::ThreeWayGrade { input, .. }
         | Node::SelectiveColor { input, .. }
         | Node::Lut1d { input, .. }
@@ -5045,6 +5237,9 @@ fn collect_source_kinds(graph: &Graph, node: NodeId, sources: &mut SourceKinds) 
         | Node::LogToneCurve { input, .. }
         | Node::BlackWhitePoint { input, .. }
         | Node::ToneZone { input, .. }
+        | Node::RgbCurve { input, .. }
+        | Node::OklchAdjust { input, .. }
+        | Node::HueBands { input, .. }
         | Node::ThreeWayGrade { input, .. }
         | Node::SelectiveColor { input, .. }
         | Node::Lut1d { input, .. }
@@ -5293,6 +5488,72 @@ impl Kernel {
                 include_str!("shaders/color_math.wgsl"),
                 "\n",
                 include_str!("shaders/tone_zone.wgsl")
+            ),
+            bind_group_layout,
+        )
+    }
+
+    fn rgb_curve(device: &wgpu::Device) -> Self {
+        let label = "RGB curve";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                storage_texture_entry(1, wgpu::TextureFormat::Rgba32Float),
+                uniform_entry(2),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            concat!(
+                include_str!("shaders/color_math.wgsl"),
+                "\n",
+                include_str!("shaders/rgb_curve.wgsl")
+            ),
+            bind_group_layout,
+        )
+    }
+
+    fn oklch_adjust(device: &wgpu::Device) -> Self {
+        let label = "OKLCh adjustment";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                storage_texture_entry(1, wgpu::TextureFormat::Rgba32Float),
+                uniform_entry(2),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            concat!(
+                include_str!("shaders/color_math.wgsl"),
+                "\n",
+                include_str!("shaders/oklch_adjust.wgsl")
+            ),
+            bind_group_layout,
+        )
+    }
+
+    fn hue_bands(device: &wgpu::Device) -> Self {
+        let label = "hue bands";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                storage_texture_entry(1, wgpu::TextureFormat::Rgba32Float),
+                uniform_entry(2),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            concat!(
+                include_str!("shaders/color_math.wgsl"),
+                "\n",
+                include_str!("shaders/hue_bands.wgsl")
             ),
             bind_group_layout,
         )
@@ -5739,6 +6000,56 @@ struct ToneZoneParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct RgbCurveParams {
+    counts: [u32; 4],
+    anchors: [[f32; 4]; MAX_RGB_CURVE_POINTS * 3],
+}
+
+impl From<&RgbCurveSettings> for RgbCurveParams {
+    fn from(settings: &RgbCurveSettings) -> Self {
+        let mut params = Self {
+            counts: [0; 4],
+            anchors: [[0.0; 4]; MAX_RGB_CURVE_POINTS * 3],
+        };
+        for (channel, points) in [&settings.red, &settings.green, &settings.blue]
+            .into_iter()
+            .enumerate()
+        {
+            params.counts[channel] = points.len() as u32;
+            for (index, (x, y)) in points.iter().enumerate() {
+                params.anchors[channel * MAX_RGB_CURVE_POINTS + index] = [*x, *y, 0.0, 0.0];
+            }
+        }
+        params
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct OklchAdjustParams {
+    hue_shift: f32,
+    chroma_scale: f32,
+    lightness_offset: f32,
+    _padding: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct HueBandParams {
+    hue_shift: f32,
+    chroma_scale: f32,
+    lightness_offset: f32,
+    _padding: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct HueBandsParams {
+    bands: [HueBandParams; HUE_BAND_COUNT],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct ThreeWayGradeParams {
     shadows_hue: f32,
     shadows_strength: f32,
@@ -6099,14 +6410,15 @@ mod tests {
         patch_pixel_bounds, require_format_usages, required_rgba8unorm_usages,
         source_region_for_target, srgb_decode, target_dimensions, validate_analysis_options,
     };
-    use crate::color::rec2020_to;
+    use crate::color::{oklab_to_rec2020_reference, rec2020_to, rec2020_to_oklab_reference};
     use crate::source::Image;
     use crate::{
         BlackWhitePointSettings, BlendMode, BrushMaskSettings, BrushStroke, ColorRangeMaskSettings,
-        ColorSpace, ColorWheelSettings, DitherMode, Error, GamutMapping, Graph,
-        LinearGradientMaskSettings, LuminanceRangeMaskSettings, Lut, MaskBlurSettings,
-        MaskCombineOp, OutputSettings, RadialMaskSettings, SelectiveColorSettings,
-        ThreeWayGradeSettings, ToneZone,
+        ColorSpace, ColorWheelSettings, DitherMode, Error, GamutMapping, Graph, HUE_BAND_COUNT,
+        HueBandSettings, LinearGradientMaskSettings, LuminanceRangeMaskSettings, Lut,
+        MAX_RGB_CURVE_POINTS, MaskBlurSettings, MaskCombineOp, OklchAdjustSettings, OutputSettings,
+        RadialMaskSettings, RgbCurveSettings, SelectiveColorSettings, ThreeWayGradeSettings,
+        ToneZone,
     };
 
     #[test]
@@ -8549,6 +8861,117 @@ mod tests {
         0.18 * center_ev.exp2()
     }
 
+    fn analyze_working_pixel(
+        engine: &Engine,
+        rgb: [f32; 3],
+        alpha: f32,
+        adjust: impl FnOnce(&mut Graph, crate::NodeId) -> crate::NodeId,
+    ) -> crate::PatchStatistics {
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(test_image(1, 1, move |_, _| {
+            [rgb[0], rgb[1], rgb[2], alpha]
+        }));
+        let adjusted = adjust(&mut graph, source);
+        let options = AnalysisOptions {
+            patches: vec![AnalysisPatch {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            }],
+            ..AnalysisOptions::default()
+        };
+        engine
+            .analyze_image(&graph, adjusted, &options, None)
+            .unwrap()
+            .patches
+            .remove(0)
+    }
+
+    fn rgb_curve_reference(points: &[(f32, f32)], value: f32) -> f64 {
+        let points: Vec<(f64, f64)> = points
+            .iter()
+            .map(|(x, y)| (f64::from(*x), f64::from(*y)))
+            .collect();
+        let value = f64::from(value);
+        let first = points[0];
+        let second = points[1];
+        let segment = |left: (f64, f64), right: (f64, f64)| {
+            left.1 + (value - left.0) * (right.1 - left.1) / (right.0 - left.0)
+        };
+        if value <= first.0 {
+            return segment(first, second);
+        }
+        let last = points[points.len() - 1];
+        let previous = points[points.len() - 2];
+        if value >= last.0 {
+            return segment(previous, last);
+        }
+        for pair in points.windows(2) {
+            if value <= pair[1].0 {
+                return segment(pair[0], pair[1]);
+            }
+        }
+        last.1
+    }
+
+    fn oklch_cpu_reference(rgb: [f32; 3], settings: OklchAdjustSettings) -> [f32; 3] {
+        let lab = rec2020_to_oklab_reference(rgb);
+        let chroma = lab[1].hypot(lab[2]);
+        let hue = if chroma <= 1.0e-7 {
+            0.0
+        } else {
+            (lab[2].atan2(lab[1]).to_degrees() + 360.0).rem_euclid(360.0)
+        };
+        let adjusted_hue = (hue + settings.hue_shift).rem_euclid(360.0).to_radians();
+        let adjusted_chroma = chroma * settings.chroma_scale;
+        oklab_to_rec2020_reference([
+            lab[0] + settings.lightness_offset,
+            adjusted_chroma * adjusted_hue.cos(),
+            adjusted_chroma * adjusted_hue.sin(),
+        ])
+    }
+
+    fn hue_distance(left: f32, right: f32) -> f32 {
+        let delta = (left.rem_euclid(360.0) - right.rem_euclid(360.0)).abs();
+        delta.min(360.0 - delta)
+    }
+
+    fn hue_bands_cpu_reference(
+        rgb: [f32; 3],
+        bands: &[HueBandSettings; HUE_BAND_COUNT],
+    ) -> [f32; 3] {
+        let lab = rec2020_to_oklab_reference(rgb);
+        let chroma = lab[1].hypot(lab[2]);
+        if chroma <= 1.0e-7 {
+            return rgb;
+        }
+        let hue = (lab[2].atan2(lab[1]).to_degrees() + 360.0).rem_euclid(360.0);
+        let mut hue_shift = 0.0;
+        let mut chroma_scale = 0.0;
+        let mut lightness_offset = 0.0;
+        let mut total = 0.0;
+        for (index, band) in bands.iter().enumerate() {
+            let distance = hue_distance(hue, index as f32 * 45.0);
+            let weight = if distance >= 45.0 {
+                0.0
+            } else {
+                0.5 + 0.5 * (std::f32::consts::PI * distance / 45.0).cos()
+            };
+            hue_shift += band.hue_shift * weight;
+            chroma_scale += band.chroma_scale * weight;
+            lightness_offset += band.lightness_offset * weight;
+            total += weight;
+        }
+        let hue = (hue + hue_shift / total).to_radians();
+        let chroma = chroma * chroma_scale / total;
+        oklab_to_rec2020_reference([
+            lab[0] + lightness_offset / total,
+            chroma * hue.cos(),
+            chroma * hue.sin(),
+        ])
+    }
+
     #[test]
     fn tone_zones_scale_luminance_at_their_zones_and_preserve_neutrality() {
         let engine = Engine::new().unwrap();
@@ -8692,6 +9115,429 @@ mod tests {
         let tiled = tiled_engine.render(&chained_graph, output, None).unwrap();
         assert_eq!(tiled.diagnostics().execution_mode, ExecutionMode::Tiled);
         assert_eq!(tiled.pixels, full.pixels);
+    }
+
+    fn wave2_rgb_curves() -> RgbCurveSettings {
+        RgbCurveSettings {
+            red: vec![(0.0, 0.0), (0.25, 0.1), (1.0, 1.2)],
+            green: vec![(0.0, 0.0), (1.0, 1.0)],
+            blue: vec![(0.0, 0.2), (0.5, 0.4), (1.0, 0.8)],
+        }
+    }
+
+    #[test]
+    fn rgb_curve_matches_cpu_reference_and_channel_extrapolation() {
+        let engine = Engine::new().unwrap();
+        let settings = wave2_rgb_curves();
+        for rgb in [
+            [-0.5, 0.2, 1.5],
+            [0.0, 0.5, 1.0],
+            [0.25, 0.18, 0.5],
+            [0.7, 1.5, -0.25],
+        ] {
+            let actual = analyze_working_pixel(&engine, rgb, 0.37, |graph, source| {
+                graph.rgb_curve(source, settings.clone()).unwrap()
+            });
+            let expected = [
+                rgb_curve_reference(&settings.red, rgb[0]),
+                rgb_curve_reference(&settings.green, rgb[1]),
+                rgb_curve_reference(&settings.blue, rgb[2]),
+            ];
+            for (actual, expected) in actual.rgb_mean.into_iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() < 2.0e-5,
+                    "rgb curve {rgb:?}: {actual} != {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rgb_curve_validation_identity_alpha_and_serialization_are_stable() {
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(8, 8).unwrap();
+        for red in [
+            vec![(0.0, 0.0)],
+            vec![(0.0, 0.0); 33],
+            vec![(-0.1, 0.0), (1.0, 1.0)],
+            vec![(0.0, 0.0), (1.1, 1.0)],
+            vec![(0.0, f32::NAN), (1.0, 1.0)],
+            vec![(0.5, 0.5), (0.5, 0.6)],
+        ] {
+            assert!(
+                graph
+                    .rgb_curve(
+                        source,
+                        RgbCurveSettings {
+                            red,
+                            green: vec![(0.0, 0.0), (1.0, 1.0)],
+                            blue: vec![(0.0, 0.0), (1.0, 1.0)],
+                        },
+                    )
+                    .is_err()
+            );
+        }
+        let max_points = (0..MAX_RGB_CURVE_POINTS)
+            .map(|index| {
+                let value = index as f32 / (MAX_RGB_CURVE_POINTS - 1) as f32;
+                (value, value)
+            })
+            .collect();
+        assert!(
+            graph
+                .rgb_curve(
+                    source,
+                    RgbCurveSettings {
+                        red: max_points,
+                        green: vec![(0.0, 0.0), (1.0, 1.0)],
+                        blue: vec![(0.0, 0.0), (1.0, 1.0)],
+                    },
+                )
+                .is_ok()
+        );
+
+        let engine = Engine::new().unwrap();
+        let mut base_graph = Graph::new();
+        let base_source = base_graph.synthetic_pattern(160, 100).unwrap();
+        let base_output = base_graph.output(base_source, ColorSpace::Srgb).unwrap();
+        let base = engine.render(&base_graph, base_output, None).unwrap();
+
+        let mut identity_graph = Graph::new();
+        let identity_source = identity_graph.synthetic_pattern(160, 100).unwrap();
+        let identity_node = identity_graph
+            .rgb_curve(identity_source, RgbCurveSettings::identity())
+            .unwrap();
+        let identity_output = identity_graph
+            .output(identity_node, ColorSpace::Srgb)
+            .unwrap();
+        let identity = engine
+            .render(&identity_graph, identity_output, None)
+            .unwrap();
+        assert_eq!(identity.pixels, base.pixels);
+
+        let json = identity_graph.canonical_bytes().unwrap();
+        let loaded = Graph::from_json(&json, &[], &[]).unwrap();
+        assert_eq!(loaded.canonical_bytes().unwrap(), json);
+
+        let mut alpha_graph = Graph::new();
+        let alpha_source = alpha_graph.decoded_for_test(test_image(8, 8, |x, _| {
+            [0.08 + x as f32 * 0.01, 0.08, 0.06, 0.37]
+        }));
+        let adjusted = alpha_graph
+            .rgb_curve(alpha_source, wave2_rgb_curves())
+            .unwrap();
+        let output = alpha_graph.output(adjusted, ColorSpace::Srgb).unwrap();
+        let frame = engine.render(&alpha_graph, output, None).unwrap();
+        assert!(
+            frame
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 94)
+        );
+    }
+
+    #[test]
+    fn oklch_adjust_matches_reference_for_neutral_negative_and_hdr_pixels() {
+        let engine = Engine::new().unwrap();
+        let settings = OklchAdjustSettings {
+            hue_shift: -37.0,
+            chroma_scale: 1.35,
+            lightness_offset: 0.04,
+        };
+        for rgb in [
+            [0.3, 0.12, 0.05],
+            [0.18, 0.18, 0.18],
+            [-0.2, -0.1, -0.05],
+            [2.0, 1.5, 1.2],
+            [0.0, 0.0, 0.0],
+        ] {
+            let actual = analyze_working_pixel(&engine, rgb, 0.37, |graph, source| {
+                graph.oklch_adjust(source, settings).unwrap()
+            });
+            let expected = oklch_cpu_reference(rgb, settings);
+            for (actual, expected) in actual.rgb_mean.into_iter().zip(expected) {
+                assert!(
+                    (actual - f64::from(expected)).abs() < 3.0e-5,
+                    "oklch {rgb:?}: {actual} != {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hue_bands_match_center_midpoint_wrap_and_zero_chroma_rules() {
+        let engine = Engine::new().unwrap();
+        let base_bands = [HueBandSettings::identity(); HUE_BAND_COUNT];
+
+        let mut center_bands = base_bands;
+        center_bands[0] = HueBandSettings {
+            hue_shift: 20.0,
+            chroma_scale: 1.2,
+            lightness_offset: 0.03,
+        };
+        let center_rgb = oklab_to_rec2020_reference([0.55, 0.12, 0.0]);
+        let center_actual = analyze_working_pixel(&engine, center_rgb, 0.37, |graph, source| {
+            graph.hue_bands(source, center_bands).unwrap()
+        });
+        let center_expected = hue_bands_cpu_reference(center_rgb, &center_bands);
+        for (actual, expected) in center_actual.rgb_mean.into_iter().zip(center_expected) {
+            assert!((actual - f64::from(expected)).abs() < 3.0e-5);
+        }
+
+        let mut midpoint_bands = base_bands;
+        midpoint_bands[0] = HueBandSettings {
+            hue_shift: 20.0,
+            chroma_scale: 0.5,
+            lightness_offset: -0.1,
+        };
+        midpoint_bands[1] = HueBandSettings {
+            hue_shift: -20.0,
+            chroma_scale: 1.5,
+            lightness_offset: 0.1,
+        };
+        let midpoint_angle = 22.5_f32.to_radians();
+        let midpoint_rgb = oklab_to_rec2020_reference([
+            0.5,
+            0.1 * midpoint_angle.cos(),
+            0.1 * midpoint_angle.sin(),
+        ]);
+        let midpoint_actual = analyze_working_pixel(&engine, midpoint_rgb, 1.0, |graph, source| {
+            graph.hue_bands(source, midpoint_bands).unwrap()
+        });
+        let midpoint_expected = hue_bands_cpu_reference(midpoint_rgb, &midpoint_bands);
+        for (actual, expected) in midpoint_actual.rgb_mean.into_iter().zip(midpoint_expected) {
+            assert!((actual - f64::from(expected)).abs() < 3.0e-5);
+        }
+
+        let mut wrap_bands = base_bands;
+        wrap_bands[0].hue_shift = 30.0;
+        let wrap_angle = 359.5_f32.to_radians();
+        let wrap_rgb =
+            oklab_to_rec2020_reference([0.5, 0.1 * wrap_angle.cos(), 0.1 * wrap_angle.sin()]);
+        let wrap_actual = analyze_working_pixel(&engine, wrap_rgb, 1.0, |graph, source| {
+            graph.hue_bands(source, wrap_bands).unwrap()
+        });
+        let wrap_expected = hue_bands_cpu_reference(wrap_rgb, &wrap_bands);
+        for (actual, expected) in wrap_actual.rgb_mean.into_iter().zip(wrap_expected) {
+            assert!((actual - f64::from(expected)).abs() < 3.0e-5);
+        }
+
+        for rgb in [[-0.2, -0.1, -0.05], [2.0, 1.5, 1.2]] {
+            let actual = analyze_working_pixel(&engine, rgb, 0.37, |graph, source| {
+                graph.hue_bands(source, wrap_bands).unwrap()
+            });
+            let expected = hue_bands_cpu_reference(rgb, &wrap_bands);
+            for (actual, expected) in actual.rgb_mean.into_iter().zip(expected) {
+                assert!(
+                    (actual - f64::from(expected)).abs() < 3.0e-5,
+                    "hue bands {rgb:?}: {actual} != {expected}"
+                );
+            }
+        }
+
+        let narrow = analyze_working_pixel(&engine, [0.0, 0.0, 0.0], 0.37, |graph, source| {
+            graph.hue_bands(source, center_bands).unwrap()
+        });
+        assert!(narrow.rgb_mean.iter().all(|value| value.abs() < 1.0e-7));
+    }
+
+    #[test]
+    fn oklch_and_hue_bands_validation_identity_alpha_and_tiling_are_stable() {
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(8, 8).unwrap();
+        for settings in [
+            OklchAdjustSettings {
+                hue_shift: f32::NAN,
+                ..OklchAdjustSettings::identity()
+            },
+            OklchAdjustSettings {
+                chroma_scale: 4.01,
+                ..OklchAdjustSettings::identity()
+            },
+            OklchAdjustSettings {
+                lightness_offset: -1.01,
+                ..OklchAdjustSettings::identity()
+            },
+        ] {
+            assert!(graph.oklch_adjust(source, settings).is_err());
+        }
+        let mut invalid_bands = [HueBandSettings::identity(); HUE_BAND_COUNT];
+        invalid_bands[3].hue_shift = 181.0;
+        assert!(graph.hue_bands(source, invalid_bands).is_err());
+        invalid_bands[3] = HueBandSettings::identity();
+        invalid_bands[4].chroma_scale = f32::INFINITY;
+        assert!(graph.hue_bands(source, invalid_bands).is_err());
+        invalid_bands[4] = HueBandSettings::identity();
+        invalid_bands[5].lightness_offset = f32::NAN;
+        assert!(graph.hue_bands(source, invalid_bands).is_err());
+
+        let engine = Engine::new().unwrap();
+        let tiled_engine = Engine::with_memory_budget(512 * 1024).unwrap();
+        let mut base_graph = Graph::new();
+        let base_source = base_graph.synthetic_pattern(320, 200).unwrap();
+        let base_output = base_graph.output(base_source, ColorSpace::Srgb).unwrap();
+        let base = engine.render(&base_graph, base_output, None).unwrap();
+
+        let mut identity_graph = Graph::new();
+        let identity_source = identity_graph.synthetic_pattern(320, 200).unwrap();
+        let mut identity_node = identity_graph
+            .rgb_curve(identity_source, RgbCurveSettings::identity())
+            .unwrap();
+        identity_node = identity_graph
+            .oklch_adjust(identity_node, OklchAdjustSettings::identity())
+            .unwrap();
+        identity_node = identity_graph
+            .hue_bands(identity_node, [HueBandSettings::identity(); HUE_BAND_COUNT])
+            .unwrap();
+        let identity_output = identity_graph
+            .output(identity_node, ColorSpace::Srgb)
+            .unwrap();
+        let identity = engine
+            .render(&identity_graph, identity_output, None)
+            .unwrap();
+        assert_eq!(identity.pixels, base.pixels);
+
+        let json = identity_graph.canonical_bytes().unwrap();
+        let loaded = Graph::from_json(&json, &[], &[]).unwrap();
+        assert_eq!(loaded.canonical_bytes().unwrap(), json);
+
+        let mut alpha_graph = Graph::new();
+        let alpha_source = alpha_graph.decoded_for_test(test_image(8, 8, |x, _| {
+            [0.08 + x as f32 * 0.01, 0.08, 0.06, 0.37]
+        }));
+        let alpha_node = alpha_graph
+            .rgb_curve(alpha_source, wave2_rgb_curves())
+            .unwrap();
+        let alpha_node = alpha_graph
+            .hue_bands(
+                alpha_node,
+                std::array::from_fn(|index| HueBandSettings {
+                    hue_shift: index as f32 - 3.0,
+                    chroma_scale: 1.0 + index as f32 * 0.02,
+                    lightness_offset: 0.0,
+                }),
+            )
+            .unwrap();
+        let alpha_node = alpha_graph
+            .oklch_adjust(
+                alpha_node,
+                OklchAdjustSettings {
+                    hue_shift: 8.0,
+                    chroma_scale: 1.05,
+                    lightness_offset: 0.01,
+                },
+            )
+            .unwrap();
+        let alpha_output = alpha_graph.output(alpha_node, ColorSpace::Srgb).unwrap();
+        let frame = engine.render(&alpha_graph, alpha_output, None).unwrap();
+        assert!(
+            frame
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 94)
+        );
+
+        let mut tiled_graph = Graph::new();
+        let tiled_source = tiled_graph.synthetic_pattern(320, 200).unwrap();
+        let mut image = tiled_graph
+            .rgb_curve(tiled_source, wave2_rgb_curves())
+            .unwrap();
+        image = tiled_graph
+            .oklch_adjust(
+                image,
+                OklchAdjustSettings {
+                    hue_shift: 17.0,
+                    chroma_scale: 0.85,
+                    lightness_offset: -0.02,
+                },
+            )
+            .unwrap();
+        image = tiled_graph
+            .hue_bands(
+                image,
+                std::array::from_fn(|index| HueBandSettings {
+                    hue_shift: (index as f32 - 3.5) * 2.0,
+                    chroma_scale: 1.0 + index as f32 * 0.03,
+                    lightness_offset: (index as f32 - 3.5) * 0.004,
+                }),
+            )
+            .unwrap();
+        let tiled_output = tiled_graph.output(image, ColorSpace::Srgb).unwrap();
+        let full = engine.render(&tiled_graph, tiled_output, None).unwrap();
+        let tiled = tiled_engine
+            .render(&tiled_graph, tiled_output, None)
+            .unwrap();
+        assert_eq!(tiled.diagnostics().execution_mode, ExecutionMode::Tiled);
+        assert_eq!(tiled.pixels, full.pixels);
+    }
+
+    #[test]
+    fn wave2_node_parameters_invalidate_hashes_and_cached_renders() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(160, 100).unwrap();
+        let curve_a = graph.rgb_curve(source, wave2_rgb_curves()).unwrap();
+        let curve_b = graph
+            .rgb_curve(
+                source,
+                RgbCurveSettings {
+                    red: vec![(0.0, 0.05), (1.0, 0.95)],
+                    ..wave2_rgb_curves()
+                },
+            )
+            .unwrap();
+        let oklch_a = graph
+            .oklch_adjust(source, OklchAdjustSettings::identity())
+            .unwrap();
+        let oklch_b = graph
+            .oklch_adjust(
+                source,
+                OklchAdjustSettings {
+                    hue_shift: 20.0,
+                    ..OklchAdjustSettings::identity()
+                },
+            )
+            .unwrap();
+        let bands_a = graph
+            .hue_bands(source, [HueBandSettings::identity(); HUE_BAND_COUNT])
+            .unwrap();
+        let mut changed_bands = [HueBandSettings::identity(); HUE_BAND_COUNT];
+        changed_bands[2].chroma_scale = 1.5;
+        let bands_b = graph.hue_bands(source, changed_bands).unwrap();
+
+        for (left, right) in [(curve_a, curve_b), (oklch_a, oklch_b), (bands_a, bands_b)] {
+            assert_ne!(
+                graph.node_hash(left).unwrap(),
+                graph.node_hash(right).unwrap()
+            );
+        }
+
+        let mut first_curve = None;
+        let mut second_curve = None;
+        for (index, image) in [curve_a, curve_b, oklch_a, oklch_b, bands_a, bands_b]
+            .into_iter()
+            .enumerate()
+        {
+            let output = graph
+                .output_named(image, ColorSpace::Srgb, &format!("wave2-{index}"))
+                .unwrap();
+            let frame = engine.render(&graph, output, None).unwrap();
+            match index {
+                0 => first_curve = Some(frame),
+                1 => {
+                    assert!(frame.diagnostics().cache_hits >= 1);
+                    second_curve = Some(frame);
+                }
+                _ => {
+                    assert!(frame.diagnostics().cache_hits >= 1);
+                }
+            }
+        }
+        assert_ne!(first_curve.unwrap().pixels, second_curve.unwrap().pixels);
     }
 
     fn pixel(frame: &Frame, x: u32, y: u32) -> [u8; 4] {

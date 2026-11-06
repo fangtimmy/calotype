@@ -12,8 +12,24 @@ with ct.Engine() as engine:
     graph = ct.Graph()
     source = graph.synthetic_pattern(width=1600, height=1000)
     exposed = graph.exposure(source, ev=0.35)
-    shaded = graph.shadows(exposed, amount=0.15)
+    curved = graph.rgb_curve(
+        exposed,
+        red=[(0.0, 0.0), (0.5, 0.53), (1.0, 1.04)],
+        green=[(0.0, 0.0), (1.0, 1.0)],
+        blue=[(0.0, 0.0), (0.4, 0.36), (1.0, 0.98)],
+    )
+    shaded = graph.shadows(curved, amount=0.15)
     graded = graph.highlights(shaded, amount=-0.1)
+    graded = graph.oklch_adjust(
+        graded,
+        hue_shift=4.0,
+        chroma_scale=1.05,
+        lightness_offset=-0.005,
+    )
+    bands = [(0.0, 1.0, 0.0)] * 8
+    bands[0] = (5.0, 1.08, 0.01)
+    bands[4] = (-4.0, 0.95, -0.01)
+    graded = graph.hue_bands(graded, bands=bands)
     result = graph.output(graded, color_space="display-p3")
 
     analysis = engine.analyze(

@@ -6,8 +6,9 @@ camera or ICC profiling, grades the result through a Rust graph on `wgpu`, then
 exports PNG or JPEG. The grading node set is still intentionally small, with
 exposure, white balance, saturation, and contrast
 plus scene-linear black/white point, log-luminance tone curve, independent
-smooth shadows/highlights/whites/blacks zones, and OKLCh
-selective-color plus three-way color-grade nodes currently available. Typed
+smooth shadows/highlights/whites/blacks zones, per-channel linear RGB curves,
+global OKLCh adjustment, an eight-band OKLCh hue mixer, and OKLCh selective-color
+plus three-way color-grade nodes currently available. Typed
 luminance, geometric, OKLCh color-range, and freehand brush masks, mask inversion
 and combination, typed mask blur, and masked blending support local adjustments.
 Registered 1D/3D `.cube` LUTs, explicit color-space conversions, straight-alpha
@@ -44,6 +45,21 @@ with ct.Engine() as engine:
     graded = graph.contrast(graded, amount=0.12)
     graded = graph.shadows(graded, amount=0.12)
     graded = graph.highlights(graded, amount=-0.08)
+    graded = graph.rgb_curve(
+        graded,
+        red=[(0.0, 0.0), (0.5, 0.52), (1.0, 1.03)],
+        green=[(0.0, 0.0), (1.0, 1.0)],
+        blue=[(0.0, 0.0), (0.4, 0.37), (1.0, 0.98)],
+    )
+    bands = [(0.0, 1.0, 0.0)] * 8
+    bands[0] = (5.0, 1.08, 0.01)
+    graded = graph.oklch_adjust(
+        graded,
+        hue_shift=4.0,
+        chroma_scale=1.04,
+        lightness_offset=-0.005,
+    )
+    graded = graph.hue_bands(graded, bands=bands)
     graded = graph.three_way_grade(
         graded,
         shadows_hue=240,

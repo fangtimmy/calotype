@@ -18,8 +18,9 @@ pub use error::{Error, Result};
 pub use graph::{
     BUILTIN_COLOR_PROFILE, BUILTIN_COLOR_PROFILE_VERSION, BlackWhitePointSettings, BlendMode,
     BrushMaskSettings, BrushStroke, ColorRangeMaskSettings, ColorSpace, ColorWheelSettings,
-    DitherMode, GamutMapping, Graph, LinearGradientMaskSettings, LuminanceRangeMaskSettings,
-    MaskBlurSettings, MaskCombineOp, MaskId, NodeId, OutputSettings, RadialMaskSettings,
+    DitherMode, GamutMapping, Graph, HUE_BAND_COUNT, HueBandSettings, LinearGradientMaskSettings,
+    LuminanceRangeMaskSettings, MAX_RGB_CURVE_POINTS, MaskBlurSettings, MaskCombineOp, MaskId,
+    NodeId, OklchAdjustSettings, OutputSettings, RadialMaskSettings, RgbCurveSettings,
     SelectiveColorSettings, ThreeWayGradeSettings, ToneZone,
 };
 pub use lut::{

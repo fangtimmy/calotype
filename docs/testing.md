@@ -37,6 +37,13 @@ Cover:
 - Matrix and transfer functions.
 - Color-space conversions.
 - Curve interpolation.
+- Piecewise-linear RGB curves against widening f64 test evaluation, including
+  endpoint extrapolation, independent channels, identity, negative inputs, and
+  values above one.
+- Shared Rec.2020/OKLab conversion and OKLCh adjustment against CPU reference
+  arithmetic for colored, neutral, negative-luminance, and HDR samples.
+- Eight-band OKLCh center, midpoint blending, circular wrap, neutral-chroma, and
+  zero-denominator behavior.
 - Node parameter validation.
 - Mask coordinate mapping.
 - Brush stroke geometry, feathering, overlap, and erase order.
@@ -103,6 +110,12 @@ Cover:
 - Known input/output matrices.
 - Round trips where mathematically valid.
 - Camera profile fixtures independent of one camera.
+- RGB curve anchors reject non-finite values, out-of-range x, duplicate x, and
+  channel counts outside `2..=32`; curve outputs remain unclamped.
+- Global and banded OKLCh controls preserve alpha, preserve neutral pixels where
+  specified, and fall back to the original RGB on non-finite arithmetic.
+- New grading nodes serialize at version 1, produce distinct recursive hashes
+  for changed parameters, and match full-frame output under tiled execution.
 - Built-in sRGB and Display P3 profile input and output.
 - Explicit failure for unsupported ICC profiles.
 - LUT interpolation.

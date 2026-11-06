@@ -60,7 +60,7 @@ Statuses are `Next`, `Pending`, `Complete`, or `Blocked`. Exactly one incomplete
 milestone may be `Next`; later milestones are promoted only after the current
 milestone is accepted.
 
-Active execution slice: `B09.3` (Wave 2, with `B09.4`).
+Active execution slice: `B09.5` (Wave 3, with `B09.6`).
 
 ## Milestone A: general execution core
 
@@ -349,11 +349,12 @@ Implementation waves:
 - `B09.2` (Wave 1, complete): Implement the four tone-zone nodes over one shared
   kernel. Define smooth log-luminance zone weights, preserve chromaticity by
   scaling RGB, leave alpha unchanged, and do not clip whites or blacks.
-- `B09.3` (Wave 2, active): Implement `tone.rgb_curve` with bounded per-channel
+- `B09.3` (Wave 2, complete): Implement `tone.rgb_curve` with bounded per-channel
   anchor counts and an independent CPU reference evaluator used only by tests
   and documentation.
-- `B09.4` (Wave 2): Implement the shared OKLab path, `color.oklch_adjust`, and
-  `color.hue_bands`. Freeze all eight band centers and wrap/feather behavior.
+- `B09.4` (Wave 2, complete): Implement the shared OKLab path,
+  `color.oklch_adjust`, and `color.hue_bands`. Freeze all eight band centers and
+  wrap/feather behavior.
 - `B09.5` (Wave 3): Implement `color.black_white_mix`. A zero-weight vector is
   invalid; output RGB channels are identical and alpha is preserved.
 - `B09.6` (Wave 3): Integrate arbitrary-order and branch-reuse coverage, extend

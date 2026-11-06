@@ -172,7 +172,9 @@ extended outside `0..1`, so negative values and highlights above one are
 evaluated rather than clamped. `y` is any finite value and curve output is not
 clamped. The exact identity curve for each channel is `[[0, 0], [1, 1]]`; an
 identity channel copies the input channel. A non-finite input channel passes
-through unchanged. Alpha is unchanged.
+through unchanged while the other finite channels are evaluated. Alpha is
+unchanged. A separate CPU evaluator used only by tests applies the same
+piecewise-linear rule in wider accumulation; it is not a general CPU renderer.
 
 `color.oklch_adjust` has `hue_shift` in `-180..=180` degrees,
 `chroma_scale` in `0..=4`, and `lightness_offset` in `-1..=1`. Identity is
@@ -181,6 +183,9 @@ through unchanged. Alpha is unchanged.
 `L' = L + lightness_offset`, then converts back without clamping. Hue wraps
 across `0/360`. At chroma `<= 1e-7`, hue is treated as zero so no zero-denominator
 or unstable-hue path exists; chroma scaling and lightness offset still apply.
+The shared WGSL conversion branches before `atan2` and never evaluates
+`atan2(0, 0)`. Negative and non-finite intermediate values follow the common
+pass-through fallback above.
 
 `color.hue_bands` has exactly eight bands centered at
 `0, 45, 90, 135, 180, 225, 270, 315` degrees. Each band has `hue_shift` in

@@ -204,6 +204,9 @@ Implemented numerical nodes currently include:
 | `graph.highlights(image, amount=...)` | `-1..1`, identity `0` | Smooth raised-cosine highlight-zone luminance scale |
 | `graph.whites(image, amount=...)` | `-1..1`, identity `0` | Smooth raised-cosine white-zone luminance scale without endpoint clipping |
 | `graph.blacks(image, amount=...)` | `-1..1`, identity `0` | Smooth raised-cosine black-zone luminance scale without endpoint clipping |
+| `graph.rgb_curve(image, red=[...], green=[...], blue=[...])` | Per channel, 2–32 finite `(x, y)` anchors; `0 <= x <= 1`, strictly increasing x | Unclamped piecewise-linear linear-Rec.2020 channel curves with endpoint-slope extrapolation |
+| `graph.oklch_adjust(image, hue_shift=..., chroma_scale=..., lightness_offset=...)` | Hue `-180..180` degrees, scale `0..4`, lightness `-1..1`; identity `0/1/0` | Global OKLCh hue, chroma, and lightness adjustment |
+| `graph.hue_bands(image, bands=[...])` | Exactly eight `(hue_shift, chroma_scale, lightness_offset)` tuples in 45-degree band order; identity tuples `(0, 1, 0)` | Circular eight-band OKLCh hue mixer |
 | `graph.three_way_grade(image, shadows_hue=..., midtones_hue=..., highlights_hue=...)` | OKLab hue in degrees, per-range strength `0..1`, identity `0` | Smooth shadow/midtone/highlight color wheels |
 | `graph.selective_color(image, hue=..., ...)` | OKLCh angle in degrees, selectable width/feather, hue/saturation/lightness shifts | Circular hue-band grading in OKLab |
 | `graph.luminance_range_mask(image, low_ev=..., high_ev=..., feather_ev=...)` | Scene-linear EV relative to middle gray | Typed scalar luminance-range mask |
@@ -221,6 +224,23 @@ Implemented numerical nodes currently include:
 | `graph.opacity(image, opacity)` | Finite `0..1` | Multiplies straight alpha without changing RGB |
 | `graph.composite(base, top, mode=..., opacity=...)` | Matching branches; eight documented modes | Straight-alpha source-over compositing |
 | `graph.output(image, color_space=..., gamut_mapping=..., dither=..., name=...)` | `srgb` or `display-p3`; `clip` or `compress`; `none` or `ordered-8x8`; optional unique name | Display encoding, gamut policy, dither, ICC metadata, and named endpoint |
+
+For example:
+
+```python
+curve = graph.rgb_curve(
+    image,
+    red=[(0.0, 0.0), (0.5, 0.53), (1.0, 1.04)],
+    green=[(0.0, 0.0), (1.0, 1.0)],
+    blue=[(0.0, 0.0), (1.0, 0.98)],
+)
+graded = graph.oklch_adjust(
+    curve, hue_shift=6.0, chroma_scale=1.05, lightness_offset=-0.01
+)
+bands = [(0.0, 1.0, 0.0)] * 8
+bands[0] = (8.0, 1.15, 0.01)
+graded = graph.hue_bands(graded, bands=bands)
+```
 
 The SDK should offer concise helpers for common sequences, but helpers must be
 ordinary graph builders. There must be no hidden undeletable nodes.

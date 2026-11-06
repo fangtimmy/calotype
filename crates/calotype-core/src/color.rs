@@ -131,6 +131,21 @@ pub(crate) fn lms_to_rec2020_matrix() -> [[f32; 3]; 3] {
     inverse(rec2020_to_lms_matrix())
 }
 
+#[cfg(test)]
+pub(crate) fn rec2020_to_oklab_reference(rgb: [f32; 3]) -> [f32; 3] {
+    let lms = multiply_row(&rec2020_to_lms_matrix(), rgb);
+    multiply_row(&OKLAB_M2, lms.map(f32::cbrt))
+}
+
+#[cfg(test)]
+pub(crate) fn oklab_to_rec2020_reference(lab: [f32; 3]) -> [f32; 3] {
+    let lms_root = multiply_row(&oklab_to_lms_matrix(), lab);
+    multiply_row(
+        &lms_to_rec2020_matrix(),
+        lms_root.map(|value| value * value * value),
+    )
+}
+
 pub(crate) fn rec2020_luminance_weights(color_space: ColorSpace) -> [f32; 3] {
     let target_to_rec2020 = inverse(rec2020_to(color_space));
     std::array::from_fn(|column| {

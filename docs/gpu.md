@@ -135,16 +135,18 @@ optimization must invalidate affected cache entries.
 
 `shaders/color_math.wgsl` contains side-effect-free Rec.2020 luminance,
 Rec.2020-to-OKLab, OKLab-to-Rec.2020, OKLab/OKLCh conversion, signed cube-root,
-hue-wrap, hue-distance, and finite-value helpers. Grading kernels concatenate
-this source fragment before their node entry point; there is no runtime shader
-framework or dynamic include system.
+hue-wrap, hue-distance, neutral-chroma handling, and finite-value helpers.
+OKLCh hue evaluation uses an explicit chroma branch, so exact neutral pixels
+never call `atan2(0, 0)`. Grading kernels concatenate this source fragment
+before their node entry point; there is no runtime shader framework or dynamic
+include system.
 
-The fragment carries the marker `calotype-color-math-v1`. That exact version is
+The fragment carries the marker `calotype-color-math-v2`. That exact version is
 part of `SHADER_MANIFEST` and therefore every Image, Mask, Source, and Output
 cache key. Editing the shared conversion constants or helpers without advancing
 the fragment and manifest versions is a cache-correctness bug. Three-way grade,
-selective color, color-range masks, and tone-zone nodes use the same conversion
-functions.
+selective color, color-range masks, tone-zone, RGB-curve, global OKLCh, and
+eight-band OKLCh nodes all share the applicable conversion functions.
 
 ### 5.2 Analysis reductions
 

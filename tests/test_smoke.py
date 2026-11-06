@@ -735,6 +735,50 @@ def test_invalid_graph_inputs_fail_at_the_boundary() -> None:
         with pytest.raises(ValueError, match="tone-zone amount"):
             method(source, amount=float("nan"))
 
+    identity_curve = [(0.0, 0.0), (1.0, 1.0)]
+    with pytest.raises(ValueError, match="between 2 and 32"):
+        graph.rgb_curve(
+            source,
+            red=[(0.0, 0.0)],
+            green=identity_curve,
+            blue=identity_curve,
+        )
+    with pytest.raises(ValueError, match="between 0 and 1"):
+        graph.rgb_curve(
+            source,
+            red=[(-0.1, 0.0), (1.0, 1.0)],
+            green=identity_curve,
+            blue=identity_curve,
+        )
+    with pytest.raises(ValueError, match="strictly increasing"):
+        graph.rgb_curve(
+            source,
+            red=[(0.5, 0.5), (0.5, 0.6)],
+            green=identity_curve,
+            blue=identity_curve,
+        )
+    with pytest.raises(ValueError, match="finite"):
+        graph.rgb_curve(
+            source,
+            red=[(0.0, 0.0), (1.0, float("nan"))],
+            green=identity_curve,
+            blue=identity_curve,
+        )
+
+    with pytest.raises(ValueError, match="hue_shift"):
+        graph.oklch_adjust(source, hue_shift=181.0)
+    with pytest.raises(ValueError, match="chroma_scale"):
+        graph.oklch_adjust(source, chroma_scale=4.1)
+    with pytest.raises(ValueError, match="lightness_offset"):
+        graph.oklch_adjust(source, lightness_offset=float("inf"))
+
+    with pytest.raises(ValueError, match="exactly 8"):
+        graph.hue_bands(source, bands=[(0.0, 1.0, 0.0)] * 7)
+    invalid_bands = [(0.0, 1.0, 0.0)] * 8
+    invalid_bands[2] = (0.0, -0.1, 0.0)
+    with pytest.raises(ValueError, match="chroma_scale"):
+        graph.hue_bands(source, bands=invalid_bands)
+
     with pytest.raises(ValueError, match="between 2 and 16"):
         graph.log_tone_curve(source, points=[(0.0, 0.0)])
 
@@ -933,6 +977,56 @@ def test_tone_zone_identity_rendering_and_serialization() -> None:
         assert '"type":"tone.highlights"' in document
         assert '"type":"tone.whites"' in document
         assert '"type":"tone.blacks"' in document
+
+
+def test_rgb_curve_and_oklch_controls_render_serialize_and_cache() -> None:
+    with ct.Engine() as engine:
+        graph = ct.Graph()
+        source = graph.synthetic_pattern(width=320, height=200)
+        neutral_output = graph.output(source, name="neutral")
+        neutral = engine.render(neutral_output)
+
+        identity = graph.rgb_curve(
+            source,
+            red=[(0.0, 0.0), (1.0, 1.0)],
+            green=[(0.0, 0.0), (1.0, 1.0)],
+            blue=[(0.0, 0.0), (1.0, 1.0)],
+        )
+        identity = graph.oklch_adjust(identity)
+        identity = graph.hue_bands(identity, bands=[(0.0, 1.0, 0.0)] * 8)
+        identity_output = graph.output(identity, name="identity")
+        identity_result = engine.render(identity_output)
+        assert np.array_equal(identity_result.to_numpy(), neutral.to_numpy())
+
+        curved = graph.rgb_curve(
+            source,
+            red=[(0.0, 0.0), (0.35, 0.42), (1.0, 1.12)],
+            green=[(0.0, 0.0), (1.0, 1.0)],
+            blue=[(0.0, 0.04), (0.5, 0.44), (1.0, 0.9)],
+        )
+        shifted = graph.oklch_adjust(
+            curved,
+            hue_shift=18.0,
+            chroma_scale=1.12,
+            lightness_offset=-0.015,
+        )
+        bands = [(0.0, 1.0, 0.0)] * 8
+        bands[0] = (8.0, 1.18, 0.02)
+        bands[4] = (-6.0, 0.88, -0.01)
+        graded = graph.hue_bands(shifted, bands=bands)
+        graded_output = graph.output(graded, name="graded")
+        graded_result = engine.render(graded_output)
+        repeated = engine.render(graded_output)
+        assert not np.array_equal(graded_result.to_numpy(), neutral.to_numpy())
+        assert repeated.diagnostics.cache_hits > 0
+        assert np.array_equal(graded_result.to_numpy(), repeated.to_numpy())
+
+        document = graph.to_json()
+        loaded = ct.Graph.from_json(document)
+        assert loaded.to_json() == document
+        assert '"type":"tone.rgb_curve"' in document
+        assert '"type":"color.oklch_adjust"' in document
+        assert '"type":"color.hue_bands"' in document
 
 
 def test_three_way_grade_identity_and_tonal_isolation() -> None:

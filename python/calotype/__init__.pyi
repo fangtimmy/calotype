@@ -166,6 +166,28 @@ class Graph:
     def highlights(self, image: Node, *, amount: float = 0.0) -> Node: ...
     def whites(self, image: Node, *, amount: float = 0.0) -> Node: ...
     def blacks(self, image: Node, *, amount: float = 0.0) -> Node: ...
+    def rgb_curve(
+        self,
+        image: Node,
+        *,
+        red: Sequence[tuple[float, float]],
+        green: Sequence[tuple[float, float]],
+        blue: Sequence[tuple[float, float]],
+    ) -> Node: ...
+    def oklch_adjust(
+        self,
+        image: Node,
+        *,
+        hue_shift: float = 0.0,
+        chroma_scale: float = 1.0,
+        lightness_offset: float = 0.0,
+    ) -> Node: ...
+    def hue_bands(
+        self,
+        image: Node,
+        *,
+        bands: Sequence[tuple[float, float, float]],
+    ) -> Node: ...
     def log_tone_curve(self, image: Node, *, points: Sequence[tuple[float, float]]) -> Node: ...
     def black_white_point(
         self, image: Node, *, black_point: float = 0.0, white_point: float = 1.0

@@ -9,6 +9,8 @@ use crate::{Error, Result};
 
 pub type NodeId = u32;
 pub const MAX_TONE_CURVE_POINTS: usize = 16;
+pub const MAX_RGB_CURVE_POINTS: usize = 32;
+pub const HUE_BAND_COUNT: usize = 8;
 pub const MAX_BRUSH_STROKES: usize = 256;
 pub const MAX_BRUSH_POINTS: usize = 4096;
 pub const MAX_MASK_BLUR_SIGMA: f32 = 0.02;
@@ -70,6 +72,71 @@ pub struct SelectiveColorSettings {
 pub struct BlackWhitePointSettings {
     pub black_point: f32,
     pub white_point: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct RgbCurveSettings {
+    pub red: Vec<(f32, f32)>,
+    pub green: Vec<(f32, f32)>,
+    pub blue: Vec<(f32, f32)>,
+}
+
+impl RgbCurveSettings {
+    pub fn identity() -> Self {
+        Self {
+            red: vec![(0.0, 0.0), (1.0, 1.0)],
+            green: vec![(0.0, 0.0), (1.0, 1.0)],
+            blue: vec![(0.0, 0.0), (1.0, 1.0)],
+        }
+    }
+
+    pub fn is_identity(&self) -> bool {
+        is_identity_rgb_curve(&self.red)
+            && is_identity_rgb_curve(&self.green)
+            && is_identity_rgb_curve(&self.blue)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OklchAdjustSettings {
+    pub hue_shift: f32,
+    pub chroma_scale: f32,
+    pub lightness_offset: f32,
+}
+
+impl OklchAdjustSettings {
+    pub fn identity() -> Self {
+        Self {
+            hue_shift: 0.0,
+            chroma_scale: 1.0,
+            lightness_offset: 0.0,
+        }
+    }
+
+    pub fn is_identity(self) -> bool {
+        self.hue_shift == 0.0 && self.chroma_scale == 1.0 && self.lightness_offset == 0.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HueBandSettings {
+    pub hue_shift: f32,
+    pub chroma_scale: f32,
+    pub lightness_offset: f32,
+}
+
+impl HueBandSettings {
+    pub fn identity() -> Self {
+        Self {
+            hue_shift: 0.0,
+            chroma_scale: 1.0,
+            lightness_offset: 0.0,
+        }
+    }
+
+    pub fn is_identity(self) -> bool {
+        self.hue_shift == 0.0 && self.chroma_scale == 1.0 && self.lightness_offset == 0.0
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -410,6 +477,18 @@ pub(crate) enum Node {
         zone: ToneZone,
         amount: f32,
     },
+    RgbCurve {
+        input: NodeId,
+        settings: RgbCurveSettings,
+    },
+    OklchAdjust {
+        input: NodeId,
+        settings: OklchAdjustSettings,
+    },
+    HueBands {
+        input: NodeId,
+        bands: [HueBandSettings; HUE_BAND_COUNT],
+    },
     ThreeWayGrade {
         input: NodeId,
         settings: ThreeWayGradeSettings,
@@ -515,6 +594,9 @@ impl Node {
                 | Self::LogToneCurve { .. }
                 | Self::BlackWhitePoint { .. }
                 | Self::ToneZone { .. }
+                | Self::RgbCurve { .. }
+                | Self::OklchAdjust { .. }
+                | Self::HueBands { .. }
                 | Self::ThreeWayGrade { .. }
                 | Self::Blend { .. }
                 | Self::SelectiveColor { .. }
@@ -656,6 +738,32 @@ impl Graph {
 
     pub fn blacks(&mut self, input: NodeId, amount: f32) -> Result<NodeId> {
         self.tone_zone(input, ToneZone::Blacks, amount)
+    }
+
+    pub fn rgb_curve(&mut self, input: NodeId, settings: RgbCurveSettings) -> Result<NodeId> {
+        self.require_working_image(input)?;
+        validate_rgb_curve(&settings.red, "red")?;
+        validate_rgb_curve(&settings.green, "green")?;
+        validate_rgb_curve(&settings.blue, "blue")?;
+        Ok(self.push(Node::RgbCurve { input, settings }))
+    }
+
+    pub fn oklch_adjust(&mut self, input: NodeId, settings: OklchAdjustSettings) -> Result<NodeId> {
+        self.require_working_image(input)?;
+        validate_oklch_adjust(settings)?;
+        Ok(self.push(Node::OklchAdjust { input, settings }))
+    }
+
+    pub fn hue_bands(
+        &mut self,
+        input: NodeId,
+        bands: [HueBandSettings; HUE_BAND_COUNT],
+    ) -> Result<NodeId> {
+        self.require_working_image(input)?;
+        for (index, band) in bands.iter().enumerate() {
+            validate_hue_band(*band, index)?;
+        }
+        Ok(self.push(Node::HueBands { input, bands }))
     }
 
     pub fn three_way_grade(
@@ -1036,6 +1144,9 @@ impl Graph {
             | Node::LogToneCurve { input, .. }
             | Node::BlackWhitePoint { input, .. }
             | Node::ToneZone { input, .. }
+            | Node::RgbCurve { input, .. }
+            | Node::OklchAdjust { input, .. }
+            | Node::HueBands { input, .. }
             | Node::ThreeWayGrade { input, .. }
             | Node::Blend { base: input, .. }
             | Node::SelectiveColor { input, .. }
@@ -1110,6 +1221,9 @@ impl Graph {
             | Node::LogToneCurve { .. }
             | Node::BlackWhitePoint { .. }
             | Node::ToneZone { .. }
+            | Node::RgbCurve { .. }
+            | Node::OklchAdjust { .. }
+            | Node::HueBands { .. }
             | Node::ThreeWayGrade { .. }
             | Node::SelectiveColor { .. } => Ok(ColorSpace::Rec2020Linear),
             Node::Blend { base, .. } | Node::Opacity { input: base, .. } => {
@@ -1427,6 +1541,71 @@ fn validate_tone_zone_amount(amount: f32) -> Result<()> {
         return Err(Error::graph(
             "tone-zone amount must be finite and between -1 and 1",
         ));
+    }
+    Ok(())
+}
+
+fn validate_rgb_curve(points: &[(f32, f32)], channel: &str) -> Result<()> {
+    if !(2..=MAX_RGB_CURVE_POINTS).contains(&points.len()) {
+        return Err(Error::graph(format!(
+            "rgb curve {channel} requires between 2 and {MAX_RGB_CURVE_POINTS} points"
+        )));
+    }
+    if points.iter().any(|(input, output)| {
+        !input.is_finite() || !output.is_finite() || !(0.0..=1.0).contains(input)
+    }) {
+        return Err(Error::graph(format!(
+            "rgb curve {channel} x values must be finite and between 0 and 1; y values must be finite"
+        )));
+    }
+    if points.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+        return Err(Error::graph(format!(
+            "rgb curve {channel} x values must be strictly increasing"
+        )));
+    }
+    Ok(())
+}
+
+fn is_identity_rgb_curve(points: &[(f32, f32)]) -> bool {
+    points == [(0.0, 0.0), (1.0, 1.0)]
+}
+
+fn validate_oklch_adjust(settings: OklchAdjustSettings) -> Result<()> {
+    if !settings.hue_shift.is_finite() || !(-180.0..=180.0).contains(&settings.hue_shift) {
+        return Err(Error::graph(
+            "oklch hue_shift must be finite and between -180 and 180 degrees",
+        ));
+    }
+    if !settings.chroma_scale.is_finite() || !(0.0..=4.0).contains(&settings.chroma_scale) {
+        return Err(Error::graph(
+            "oklch chroma_scale must be finite and between 0 and 4",
+        ));
+    }
+    if !settings.lightness_offset.is_finite() || !(-1.0..=1.0).contains(&settings.lightness_offset)
+    {
+        return Err(Error::graph(
+            "oklch lightness_offset must be finite and between -1 and 1",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_hue_band(settings: HueBandSettings, index: usize) -> Result<()> {
+    if !settings.hue_shift.is_finite() || !(-180.0..=180.0).contains(&settings.hue_shift) {
+        return Err(Error::graph(format!(
+            "hue band {index} hue_shift must be finite and between -180 and 180 degrees"
+        )));
+    }
+    if !settings.chroma_scale.is_finite() || !(0.0..=4.0).contains(&settings.chroma_scale) {
+        return Err(Error::graph(format!(
+            "hue band {index} chroma_scale must be finite and between 0 and 4"
+        )));
+    }
+    if !settings.lightness_offset.is_finite() || !(-1.0..=1.0).contains(&settings.lightness_offset)
+    {
+        return Err(Error::graph(format!(
+            "hue band {index} lightness_offset must be finite and between -1 and 1"
+        )));
     }
     Ok(())
 }

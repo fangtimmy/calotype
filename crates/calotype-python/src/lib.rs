@@ -9,11 +9,12 @@ use calotype_core::{
     BlackWhitePointSettings, BlendMode, BrushMaskSettings, BrushStroke as CoreBrushStroke,
     CUBE_FORMAT_VERSION, ColorRangeMaskSettings, ColorSpace, ColorWheelSettings, DitherMode,
     Engine as CoreEngine, Frame, FrameStats, GamutMapping, GpuCapabilities, Graph as CoreGraph,
-    ImageAnalysis as CoreImageAnalysis, LinearGradientMaskSettings, LuminanceRangeMaskSettings,
-    Lut as CoreLut, MaskAnalysis as CoreMaskAnalysis, MaskBlurSettings, MaskCombineOp, MaskId,
-    NodeId, OutputSettings, PatchStatistics as CorePatchStatistics, Photo as CorePhoto,
-    RadialMaskSettings, RenderDiagnostics as CoreRenderDiagnostics, SelectiveColorSettings,
-    ThreeWayGradeSettings, ToneZone,
+    HUE_BAND_COUNT, HueBandSettings, ImageAnalysis as CoreImageAnalysis,
+    LinearGradientMaskSettings, LuminanceRangeMaskSettings, Lut as CoreLut,
+    MaskAnalysis as CoreMaskAnalysis, MaskBlurSettings, MaskCombineOp, MaskId, NodeId,
+    OklchAdjustSettings, OutputSettings, PatchStatistics as CorePatchStatistics,
+    Photo as CorePhoto, RadialMaskSettings, RenderDiagnostics as CoreRenderDiagnostics,
+    RgbCurveSettings, SelectiveColorSettings, ThreeWayGradeSettings, ToneZone,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -640,6 +641,83 @@ impl Graph {
     #[pyo3(signature = (image, *, amount=0.0))]
     fn blacks(&self, image: &Node, amount: f32) -> PyResult<Node> {
         self.tone_zone(image, ToneZone::Blacks, amount)
+    }
+
+    #[pyo3(signature = (image, *, red, green, blue))]
+    fn rgb_curve(
+        &self,
+        image: &Node,
+        red: Vec<(f32, f32)>,
+        green: Vec<(f32, f32)>,
+        blue: Vec<(f32, f32)>,
+    ) -> PyResult<Node> {
+        self.ensure_same_graph(image)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .rgb_curve(image.id, RgbCurveSettings { red, green, blue })
+            .map_err(to_value_error)?;
+        Ok(self.node(id))
+    }
+
+    #[pyo3(signature = (
+        image,
+        *,
+        hue_shift=0.0,
+        chroma_scale=1.0,
+        lightness_offset=0.0
+    ))]
+    fn oklch_adjust(
+        &self,
+        image: &Node,
+        hue_shift: f32,
+        chroma_scale: f32,
+        lightness_offset: f32,
+    ) -> PyResult<Node> {
+        self.ensure_same_graph(image)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .oklch_adjust(
+                image.id,
+                OklchAdjustSettings {
+                    hue_shift,
+                    chroma_scale,
+                    lightness_offset,
+                },
+            )
+            .map_err(to_value_error)?;
+        Ok(self.node(id))
+    }
+
+    #[pyo3(signature = (image, *, bands))]
+    fn hue_bands(&self, image: &Node, bands: Vec<(f32, f32, f32)>) -> PyResult<Node> {
+        self.ensure_same_graph(image)?;
+        let bands: [(f32, f32, f32); HUE_BAND_COUNT] =
+            bands.try_into().map_err(|bands: Vec<_>| {
+                PyValueError::new_err(format!(
+                    "hue bands requires exactly {HUE_BAND_COUNT} (hue_shift, chroma_scale, lightness_offset) entries; got {}",
+                    bands.len()
+                ))
+            })?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .hue_bands(
+                image.id,
+                bands.map(
+                    |(hue_shift, chroma_scale, lightness_offset)| HueBandSettings {
+                        hue_shift,
+                        chroma_scale,
+                        lightness_offset,
+                    },
+                ),
+            )
+            .map_err(to_value_error)?;
+        Ok(self.node(id))
     }
 
     #[pyo3(signature = (image, *, points))]

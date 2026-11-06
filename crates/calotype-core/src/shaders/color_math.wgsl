@@ -1,9 +1,10 @@
-// calotype-color-math-v1
+// calotype-color-math-v2
 // Shared, pure Rec.2020 <-> OKLab/OKLCh conversion helpers.
 
 const REC2020_LUMA: vec3<f32> = vec3<f32>(0.2627, 0.677998, 0.059302);
 const MIDDLE_GRAY: f32 = 0.18;
 const MAX_F32: f32 = 3.402823466e+38;
+const NEUTRAL_CHROMA: f32 = 1.0e-7;
 
 const REC2020_TO_LMS_0: vec3<f32> = vec3<f32>(0.61668837, 0.36015910, 0.02304343);
 const REC2020_TO_LMS_1: vec3<f32> = vec3<f32>(0.26514001, 0.63585645, 0.09903050);
@@ -72,7 +73,11 @@ fn wrap_hue_degrees(hue: f32) -> f32 {
 
 fn oklab_to_oklch(lab: vec3<f32>) -> vec3<f32> {
     let chroma = length(lab.yz);
-    let hue = wrap_hue_degrees(degrees(atan2(lab.z, lab.y)));
+    var hue = 0.0;
+    // Keep exact neutrals away from backend-dependent atan2(0, 0).
+    if (chroma > NEUTRAL_CHROMA) {
+        hue = wrap_hue_degrees(degrees(atan2(lab.z, lab.y)));
+    }
     return vec3<f32>(lab.x, chroma, hue);
 }
 

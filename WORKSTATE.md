@@ -2,7 +2,7 @@
 
 Updated: 2026-11-07
 Branch: `rewrite/rust-core`
-Latest feature commit: `feat: add tone contracts and zone controls` (this
+Latest feature commit: `feat: add RGB curves and OKLCh color controls` (this
 commit).
 
 ## Objective
@@ -24,8 +24,9 @@ Iterate toward a general, cross-platform professional RAW grading engine:
   exact identities, alpha preservation, non-finite input/arithmetic fallback,
   and unclamped negative/`>1` behavior.
 - Shared pure WGSL color math now owns Rec.2020 luminance, Rec.2020/OKLab
-  conversion, signed cube root, OKLCh conversion, hue wrapping/distance, and
-  finite checks. Its `calotype-color-math-v1` marker is included in the
+  conversion, signed cube root, OKLCh conversion, hue wrapping/distance,
+  neutral-chroma handling, and finite checks. Its `calotype-color-math-v2`
+  marker is included in the
   shader manifest, so changes invalidate Image, Mask, Source, and Output cache
   entries.
 - `tone.shadows`, `tone.highlights`, `tone.whites`, and `tone.blacks` are
@@ -33,6 +34,17 @@ Iterate toward a general, cross-platform professional RAW grading engine:
   log-luminance weights centered at `-1`, `+1`, `+3`, and `-3 EV`, scale RGB by
   a luminance ratio, preserve alpha, pass through non-positive/non-finite
   luminance, and never clamp endpoints.
+- B09 Wave 2 adds `tone.rgb_curve` with independent red, green, and blue
+  piecewise-linear anchors over unclamped linear Rec.2020 channels. The first
+  and last segment slopes extend outside `0..1`; the exact two-point identity
+  reuses the upstream texture without a dispatch. A separate f64 test evaluator
+  checks interpolation and extrapolation without becoming a second CPU renderer.
+- B09 Wave 2 also adds global `color.oklch_adjust` and eight-band
+  `color.hue_bands`. Both use the shared OKLab/OKLCh conversion path. Global
+  adjustment applies hue rotation, chroma scale, and lightness offset; the band
+  node uses raised-cosine circular weights centered every 45 degrees and
+  normalizes overlapping influences. Exact neutral chroma uses a branch rather
+  than `atan2(0, 0)`, and all-identity controls reuse the upstream texture.
 - The ignored internal `common-grading-v1` benchmark renders a 2048x1365
   synthetic graph, excludes one warmup, reports seven-run medians, separates
   graph execution from encoded-output cache hits, and includes adapter,
@@ -282,11 +294,11 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 ## Next Batch
 
 The authoritative execution queue is [PLAN.md](PLAN.md). The next batch is
-`B09.3: Implement RGB curves with an independent test/reference evaluator`.
+`B09.5: Implement normalized black-and-white channel mixing`.
 
 ## Verification
 
-Run before every batch commit:
+Run before every wave commit:
 
 ```bash
 cargo fmt --all -- --check
@@ -300,6 +312,18 @@ uv run pytest -q
 
 Latest batch verification:
 
+- B09 Wave 2 passes the portable gate with 132 Rust tests passed and one
+  ignored benchmark, Clippy with `-D warnings`, Ruff check/format, release
+  `maturin develop`, and 45 Python tests on the current Linux/Vulkan host.
+- B09 Wave 2 focused Rust verification passes 132 tests with the benchmark
+  ignored. Coverage includes RGB-curve interpolation and
+  extrapolation against an independent f64 evaluator, all parameter bounds,
+  exact identity, alpha, negative and `>1` values, serialization, cache-key
+  invalidation, and full-frame/tiled equality. OKLCh tests cover CPU-reference
+  agreement for colored, neutral, negative-luminance, and HDR pixels, all eight
+  band centers, midpoint blending, hue wrap, neutral chroma, and finite output.
+  Focused Python SDK tests pass for the three new methods, validation,
+  identity, altered rendering, serialization, and repeated-output cache reuse.
 - B09 Wave 1 passes the portable gate with 126 Rust tests passed and one
   ignored benchmark, Ruff check/format, release `maturin develop`, and 44
   Python tests. The gate used the uv-managed Python 3.12 environment and Rust

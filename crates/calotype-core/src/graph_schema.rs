@@ -8,8 +8,9 @@ use sha2::{Digest, Sha256};
 use crate::graph::{
     BUILTIN_COLOR_PROFILE, BUILTIN_COLOR_PROFILE_VERSION, BlackWhitePointSettings, BlendMode,
     BrushMaskSettings, BrushStroke, ColorRangeMaskSettings, ColorSpace, ColorWheelSettings,
-    DitherMode, GamutMapping, Graph, LinearGradientMaskSettings, LuminanceRangeMaskSettings,
-    MaskBlurSettings, MaskCombineOp, MaskId, Node, NodeId, OutputSettings, RadialMaskSettings,
+    DitherMode, GamutMapping, Graph, HUE_BAND_COUNT, HueBandSettings, LinearGradientMaskSettings,
+    LuminanceRangeMaskSettings, MaskBlurSettings, MaskCombineOp, MaskId, Node, NodeId,
+    OklchAdjustSettings, OutputSettings, RadialMaskSettings, RgbCurveSettings,
     SelectiveColorSettings, ThreeWayGradeSettings, ToneZone,
 };
 use crate::lut::{CUBE_FORMAT_VERSION, Lut};
@@ -201,6 +202,9 @@ fn node_spec(node_type: &str) -> Result<NodeSpec> {
         | "tone.highlights"
         | "tone.whites"
         | "tone.blacks"
+        | "tone.rgb_curve"
+        | "color.oklch_adjust"
+        | "color.hue_bands"
         | "color.three_way_grade"
         | "color.selective" => (IMAGE_INPUT, PortKind::Image, 1),
         "color.convert" => (IMAGE_INPUT, PortKind::Image, 1),
@@ -437,6 +441,36 @@ struct BlackWhitePointParams {
 #[serde(deny_unknown_fields)]
 struct ToneZoneParams {
     amount: f32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RgbCurveParams {
+    red: Vec<[f32; 2]>,
+    green: Vec<[f32; 2]>,
+    blue: Vec<[f32; 2]>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OklchAdjustParams {
+    hue_shift: f32,
+    chroma_scale: f32,
+    lightness_offset: f32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HueBandDocument {
+    hue_shift: f32,
+    chroma_scale: f32,
+    lightness_offset: f32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HueBandsParams {
+    bands: Vec<HueBandDocument>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -702,6 +736,41 @@ fn encode_node(graph: &Graph, node: &Node, id: NodeId) -> Result<NodeDocument> {
             vec![input_document("image", PortKind::Image, *input)],
             PortKind::Image,
             to_params(ToneZoneParams { amount: *amount })?,
+        ),
+        Node::RgbCurve { input, settings } => (
+            "tone.rgb_curve",
+            vec![input_document("image", PortKind::Image, *input)],
+            PortKind::Image,
+            to_params(RgbCurveParams {
+                red: settings.red.iter().map(|(x, y)| [*x, *y]).collect(),
+                green: settings.green.iter().map(|(x, y)| [*x, *y]).collect(),
+                blue: settings.blue.iter().map(|(x, y)| [*x, *y]).collect(),
+            })?,
+        ),
+        Node::OklchAdjust { input, settings } => (
+            "color.oklch_adjust",
+            vec![input_document("image", PortKind::Image, *input)],
+            PortKind::Image,
+            to_params(OklchAdjustParams {
+                hue_shift: settings.hue_shift,
+                chroma_scale: settings.chroma_scale,
+                lightness_offset: settings.lightness_offset,
+            })?,
+        ),
+        Node::HueBands { input, bands } => (
+            "color.hue_bands",
+            vec![input_document("image", PortKind::Image, *input)],
+            PortKind::Image,
+            to_params(HueBandsParams {
+                bands: bands
+                    .iter()
+                    .map(|band| HueBandDocument {
+                        hue_shift: band.hue_shift,
+                        chroma_scale: band.chroma_scale,
+                        lightness_offset: band.lightness_offset,
+                    })
+                    .collect(),
+            })?,
         ),
         Node::ThreeWayGrade { input, settings } => (
             "color.three_way_grade",
@@ -1103,6 +1172,47 @@ pub(crate) fn from_bytes(json: &[u8], sources: &[Photo], luts: &[Lut]) -> Result
                     _ => unreachable!("tone-zone type was matched above"),
                 };
                 graph.tone_zone(input_id(node, "image")?, zone, params.amount)?;
+            }
+            "tone.rgb_curve" => {
+                let params: RgbCurveParams = parse_params(&node.params, &node.id)?;
+                graph.rgb_curve(
+                    input_id(node, "image")?,
+                    RgbCurveSettings {
+                        red: params.red.into_iter().map(|[x, y]| (x, y)).collect(),
+                        green: params.green.into_iter().map(|[x, y]| (x, y)).collect(),
+                        blue: params.blue.into_iter().map(|[x, y]| (x, y)).collect(),
+                    },
+                )?;
+            }
+            "color.oklch_adjust" => {
+                let params: OklchAdjustParams = parse_params(&node.params, &node.id)?;
+                graph.oklch_adjust(
+                    input_id(node, "image")?,
+                    OklchAdjustSettings {
+                        hue_shift: params.hue_shift,
+                        chroma_scale: params.chroma_scale,
+                        lightness_offset: params.lightness_offset,
+                    },
+                )?;
+            }
+            "color.hue_bands" => {
+                let params: HueBandsParams = parse_params(&node.params, &node.id)?;
+                let bands: [HueBandDocument; HUE_BAND_COUNT] =
+                    params.bands.try_into().map_err(|bands: Vec<_>| {
+                        Error::graph(format!(
+                            "node {} color.hue_bands requires exactly {HUE_BAND_COUNT} bands, got {}",
+                            node.id,
+                            bands.len()
+                        ))
+                    })?;
+                graph.hue_bands(
+                    input_id(node, "image")?,
+                    bands.map(|band| HueBandSettings {
+                        hue_shift: band.hue_shift,
+                        chroma_scale: band.chroma_scale,
+                        lightness_offset: band.lightness_offset,
+                    }),
+                )?;
             }
             "color.three_way_grade" => {
                 let params: ThreeWayGradeParams = parse_params(&node.params, &node.id)?;
@@ -1626,6 +1736,36 @@ mod tests {
         image = graph.whites(image, 0.2).unwrap();
         image = graph.blacks(image, -0.05).unwrap();
         image = graph
+            .rgb_curve(
+                image,
+                RgbCurveSettings {
+                    red: vec![(0.0, 0.0), (0.5, 0.52), (1.0, 1.05)],
+                    green: vec![(0.0, 0.0), (1.0, 1.0)],
+                    blue: vec![(0.0, 0.01), (0.4, 0.35), (1.0, 0.98)],
+                },
+            )
+            .unwrap();
+        image = graph
+            .oklch_adjust(
+                image,
+                OklchAdjustSettings {
+                    hue_shift: 12.0,
+                    chroma_scale: 1.1,
+                    lightness_offset: -0.02,
+                },
+            )
+            .unwrap();
+        image = graph
+            .hue_bands(
+                image,
+                std::array::from_fn(|index| HueBandSettings {
+                    hue_shift: index as f32 * 2.0 - 7.0,
+                    chroma_scale: 1.0 + index as f32 * 0.02,
+                    lightness_offset: (index as f32 - 3.5) * 0.002,
+                }),
+            )
+            .unwrap();
+        image = graph
             .three_way_grade(
                 image,
                 ThreeWayGradeSettings {
@@ -1826,7 +1966,7 @@ mod tests {
             .iter()
             .map(|node| node["type"].as_str().unwrap())
             .collect();
-        assert_eq!(types.len(), 24);
+        assert_eq!(types.len(), 27);
         assert!(types.contains("source.photo"));
         assert!(types.contains("color.white_balance"));
         assert!(types.contains("color.saturation"));
@@ -1834,6 +1974,9 @@ mod tests {
         assert!(types.contains("tone.highlights"));
         assert!(types.contains("tone.whites"));
         assert!(types.contains("tone.blacks"));
+        assert!(types.contains("tone.rgb_curve"));
+        assert!(types.contains("color.oklch_adjust"));
+        assert!(types.contains("color.hue_bands"));
     }
 
     #[test]
