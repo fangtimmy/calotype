@@ -7,8 +7,9 @@ exports PNG or JPEG. The grading node set is still intentionally small, with
 exposure, white balance, saturation, and contrast
 plus scene-linear black/white point, log-luminance tone curve, independent
 smooth shadows/highlights/whites/blacks zones, per-channel linear RGB curves,
-global OKLCh adjustment, an eight-band OKLCh hue mixer, and OKLCh selective-color
-plus three-way color-grade nodes currently available. Typed
+global OKLCh adjustment, an eight-band OKLCh hue mixer, an unclamped
+black-and-white channel mixer, and OKLCh selective-color plus three-way
+color-grade nodes currently available. Typed
 luminance, geometric, OKLCh color-range, and freehand brush masks, mask inversion
 and combination, typed mask blur, and masked blending support local adjustments.
 Registered 1D/3D `.cube` LUTs, explicit color-space conversions, straight-alpha

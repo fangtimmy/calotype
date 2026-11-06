@@ -3,6 +3,7 @@ from pathlib import Path
 import calotype as ct
 
 output = Path(__file__).parent.parent / "artifacts" / "synthetic-preview.png"
+monochrome_output = Path(__file__).parent.parent / "artifacts" / "synthetic-monochrome.png"
 output.parent.mkdir(parents=True, exist_ok=True)
 
 with ct.Engine() as engine:
@@ -31,6 +32,8 @@ with ct.Engine() as engine:
     bands[4] = (-4.0, 0.95, -0.01)
     graded = graph.hue_bands(graded, bands=bands)
     result = graph.output(graded, color_space="display-p3")
+    monochrome = graph.black_white_mix(graded, weights=[0.2, 0.7, 0.1])
+    monochrome_result = graph.output(monochrome, color_space="display-p3")
 
     analysis = engine.analyze(
         result,
@@ -44,5 +47,7 @@ with ct.Engine() as engine:
     preview = engine.render(result, long_edge=1200)
     print(preview.diagnostics)
     preview.save(output)
+    engine.render(monochrome_result, long_edge=1200).save(monochrome_output)
 
 print(output)
+print(monochrome_output)

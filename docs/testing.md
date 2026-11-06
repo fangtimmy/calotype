@@ -204,10 +204,17 @@ correctness but contributes no performance result.
 
 ### 4.1 Deterministic fixture
 
-`tests/conformance/render_fixture.py` builds `grading-mask-chain-v2` entirely
+`tests/conformance/render_fixture.py` builds `grading-mask-chain-v3` entirely
 from the SDK's procedural test pattern. The graph includes white balance,
-exposure, contrast, three-way grading, selective color, brush and radial masks,
-mask combination, mask blur, masked exposure fusion, and sRGB/Display P3 output.
+exposure, contrast, all four tone zones, RGB curves, global and eight-band OKLCh
+controls, three-way grading, selective color, black-and-white mixing, brush and
+radial masks, mask combination, mask blur, masked exposure fusion, and
+sRGB/Display P3 output. A separate high-exposure monochrome branch uses opacity
+to carry alpha `115/255` through the black-and-white mixer. The fixture extracts
+the alpha channel from the RGBA PNG and records its exact bytes separately from
+RGB; cross-platform comparison requires those alpha bytes to match even when
+the normal RGB tolerance path is used. The RGB curve produces negative shadow
+values and the exposure branch carries highlights above one into the new nodes.
 It renders at a presentation definition of 320x200 and an execution size of
 160x100.
 

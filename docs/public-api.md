@@ -207,6 +207,7 @@ Implemented numerical nodes currently include:
 | `graph.rgb_curve(image, red=[...], green=[...], blue=[...])` | Per channel, 2–32 finite `(x, y)` anchors; `0 <= x <= 1`, strictly increasing x | Unclamped piecewise-linear linear-Rec.2020 channel curves with endpoint-slope extrapolation |
 | `graph.oklch_adjust(image, hue_shift=..., chroma_scale=..., lightness_offset=...)` | Hue `-180..180` degrees, scale `0..4`, lightness `-1..1`; identity `0/1/0` | Global OKLCh hue, chroma, and lightness adjustment |
 | `graph.hue_bands(image, bands=[...])` | Exactly eight `(hue_shift, chroma_scale, lightness_offset)` tuples in 45-degree band order; identity tuples `(0, 1, 0)` | Circular eight-band OKLCh hue mixer |
+| `graph.black_white_mix(image, weights=...)` | Three finite nonnegative weights normalized to sum to one; default Rec.2020 luminance weights; all-zero invalid | Unclamped equal-channel mix with alpha preserved |
 | `graph.three_way_grade(image, shadows_hue=..., midtones_hue=..., highlights_hue=...)` | OKLab hue in degrees, per-range strength `0..1`, identity `0` | Smooth shadow/midtone/highlight color wheels |
 | `graph.selective_color(image, hue=..., ...)` | OKLCh angle in degrees, selectable width/feather, hue/saturation/lightness shifts | Circular hue-band grading in OKLab |
 | `graph.luminance_range_mask(image, low_ev=..., high_ev=..., feather_ev=...)` | Scene-linear EV relative to middle gray | Typed scalar luminance-range mask |
@@ -240,6 +241,7 @@ graded = graph.oklch_adjust(
 bands = [(0.0, 1.0, 0.0)] * 8
 bands[0] = (8.0, 1.15, 0.01)
 graded = graph.hue_bands(graded, bands=bands)
+monochrome = graph.black_white_mix(graded)
 ```
 
 The SDK should offer concise helpers for common sequences, but helpers must be

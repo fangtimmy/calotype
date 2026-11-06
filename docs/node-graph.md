@@ -340,6 +340,7 @@ The implemented node registry is:
 | `tone.rgb_curve` | Image | Image |
 | `color.oklch_adjust` | Image | Image |
 | `color.hue_bands` | Image | Image |
+| `color.black_white_mix` | Image | Image |
 | `color.three_way_grade` | Image | Image |
 | `color.selective` | Image | Image |
 | `color.lut_1d` | Image, Lut | Image |
@@ -364,14 +365,11 @@ versions are independent: upgrading one row does not change or invalidate any
 other row. A document using the previous `output.display` version is rejected
 rather than migrated implicitly.
 
-The remaining B09 type `color.black_white_mix` is contract-frozen at version 1
-and enters this registry when its implementation wave lands. Its parameter
-object is
-`{"weights": [f32; 3]}`. The implemented B09 parameter objects are
+The B09 parameter objects are
 `{"red": [[x, y], ...], "green": [[x, y], ...], "blue": [[x, y], ...]}`,
 `{"hue_shift": f32, "chroma_scale": f32, "lightness_offset": f32}`,
-and
-`{"bands": [{"hue_shift": f32, "chroma_scale": f32, "lightness_offset": f32}; 8]}`.
+`{"bands": [{"hue_shift": f32, "chroma_scale": f32, "lightness_offset": f32}; 8]}`
+and `{"weights": [f32; 3]}`.
 Units, ranges, identity, alpha, non-finite input, and out-of-range behavior are
 specified in [color.md](color.md).
 

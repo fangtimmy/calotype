@@ -6,12 +6,12 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::graph::{
-    BUILTIN_COLOR_PROFILE, BUILTIN_COLOR_PROFILE_VERSION, BlackWhitePointSettings, BlendMode,
-    BrushMaskSettings, BrushStroke, ColorRangeMaskSettings, ColorSpace, ColorWheelSettings,
-    DitherMode, GamutMapping, Graph, HUE_BAND_COUNT, HueBandSettings, LinearGradientMaskSettings,
-    LuminanceRangeMaskSettings, MaskBlurSettings, MaskCombineOp, MaskId, Node, NodeId,
-    OklchAdjustSettings, OutputSettings, RadialMaskSettings, RgbCurveSettings,
-    SelectiveColorSettings, ThreeWayGradeSettings, ToneZone,
+    BUILTIN_COLOR_PROFILE, BUILTIN_COLOR_PROFILE_VERSION, BlackWhiteMixSettings,
+    BlackWhitePointSettings, BlendMode, BrushMaskSettings, BrushStroke, ColorRangeMaskSettings,
+    ColorSpace, ColorWheelSettings, DitherMode, GamutMapping, Graph, HUE_BAND_COUNT,
+    HueBandSettings, LinearGradientMaskSettings, LuminanceRangeMaskSettings, MaskBlurSettings,
+    MaskCombineOp, MaskId, Node, NodeId, OklchAdjustSettings, OutputSettings, RadialMaskSettings,
+    RgbCurveSettings, SelectiveColorSettings, ThreeWayGradeSettings, ToneZone,
 };
 use crate::lut::{CUBE_FORMAT_VERSION, Lut};
 use crate::raw::{SourceIdentity, SourceProfile};
@@ -205,6 +205,7 @@ fn node_spec(node_type: &str) -> Result<NodeSpec> {
         | "tone.rgb_curve"
         | "color.oklch_adjust"
         | "color.hue_bands"
+        | "color.black_white_mix"
         | "color.three_way_grade"
         | "color.selective" => (IMAGE_INPUT, PortKind::Image, 1),
         "color.convert" => (IMAGE_INPUT, PortKind::Image, 1),
@@ -471,6 +472,12 @@ struct HueBandDocument {
 #[serde(deny_unknown_fields)]
 struct HueBandsParams {
     bands: Vec<HueBandDocument>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BlackWhiteMixParams {
+    weights: [f32; 3],
 }
 
 #[derive(Serialize, Deserialize)]
@@ -770,6 +777,14 @@ fn encode_node(graph: &Graph, node: &Node, id: NodeId) -> Result<NodeDocument> {
                         lightness_offset: band.lightness_offset,
                     })
                     .collect(),
+            })?,
+        ),
+        Node::BlackWhiteMix { input, settings } => (
+            "color.black_white_mix",
+            vec![input_document("image", PortKind::Image, *input)],
+            PortKind::Image,
+            to_params(BlackWhiteMixParams {
+                weights: settings.weights,
             })?,
         ),
         Node::ThreeWayGrade { input, settings } => (
@@ -1212,6 +1227,15 @@ pub(crate) fn from_bytes(json: &[u8], sources: &[Photo], luts: &[Lut]) -> Result
                         chroma_scale: band.chroma_scale,
                         lightness_offset: band.lightness_offset,
                     }),
+                )?;
+            }
+            "color.black_white_mix" => {
+                let params: BlackWhiteMixParams = parse_params(&node.params, &node.id)?;
+                graph.black_white_mix(
+                    input_id(node, "image")?,
+                    BlackWhiteMixSettings {
+                        weights: params.weights,
+                    },
                 )?;
             }
             "color.three_way_grade" => {
@@ -1766,6 +1790,14 @@ mod tests {
             )
             .unwrap();
         image = graph
+            .black_white_mix(
+                image,
+                BlackWhiteMixSettings {
+                    weights: [0.35, 0.5, 0.15],
+                },
+            )
+            .unwrap();
+        image = graph
             .three_way_grade(
                 image,
                 ThreeWayGradeSettings {
@@ -1966,7 +1998,7 @@ mod tests {
             .iter()
             .map(|node| node["type"].as_str().unwrap())
             .collect();
-        assert_eq!(types.len(), 27);
+        assert_eq!(types.len(), 28);
         assert!(types.contains("source.photo"));
         assert!(types.contains("color.white_balance"));
         assert!(types.contains("color.saturation"));
@@ -1977,6 +2009,7 @@ mod tests {
         assert!(types.contains("tone.rgb_curve"));
         assert!(types.contains("color.oklch_adjust"));
         assert!(types.contains("color.hue_bands"));
+        assert!(types.contains("color.black_white_mix"));
     }
 
     #[test]

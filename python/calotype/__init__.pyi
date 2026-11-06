@@ -188,6 +188,12 @@ class Graph:
         *,
         bands: Sequence[tuple[float, float, float]],
     ) -> Node: ...
+    def black_white_mix(
+        self,
+        image: Node,
+        *,
+        weights: Sequence[float] | None = None,
+    ) -> Node: ...
     def log_tone_curve(self, image: Node, *, points: Sequence[tuple[float, float]]) -> Node: ...
     def black_white_point(
         self, image: Node, *, black_point: float = 0.0, white_point: float = 1.0

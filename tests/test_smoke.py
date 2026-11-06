@@ -779,6 +779,15 @@ def test_invalid_graph_inputs_fail_at_the_boundary() -> None:
     with pytest.raises(ValueError, match="chroma_scale"):
         graph.hue_bands(source, bands=invalid_bands)
 
+    with pytest.raises(ValueError, match="exactly 3"):
+        graph.black_white_mix(source, weights=[0.5, 0.5])
+    with pytest.raises(ValueError, match="all be zero"):
+        graph.black_white_mix(source, weights=[0.0, 0.0, 0.0])
+    with pytest.raises(ValueError, match="nonnegative"):
+        graph.black_white_mix(source, weights=[0.5, -0.1, 0.6])
+    with pytest.raises(ValueError, match="finite"):
+        graph.black_white_mix(source, weights=[0.5, float("nan"), 0.5])
+
     with pytest.raises(ValueError, match="between 2 and 16"):
         graph.log_tone_curve(source, points=[(0.0, 0.0)])
 
@@ -1027,6 +1036,34 @@ def test_rgb_curve_and_oklch_controls_render_serialize_and_cache() -> None:
         assert '"type":"tone.rgb_curve"' in document
         assert '"type":"color.oklch_adjust"' in document
         assert '"type":"color.hue_bands"' in document
+
+
+def test_black_white_mix_normalizes_preserves_alpha_and_serializes() -> None:
+    with ct.Engine() as engine:
+        graph = ct.Graph()
+        source = graph.synthetic_pattern(width=320, height=200)
+        mixed = graph.black_white_mix(source)
+        output = graph.output(mixed, name="mixed")
+        analysis = engine.analyze(mixed, patches=[(0.0, 0.0, 1.0, 1.0)])
+        means = analysis.patches[0].rgb_mean
+        assert np.allclose(means, means[0], rtol=0.0, atol=2.0e-6)
+        frame = engine.render(output)
+
+        custom = graph.black_white_mix(
+            source,
+            weights=[2.0e38, 2.0e38, 1.0e38],
+        )
+        custom_output = graph.output(custom, name="custom")
+        custom_analysis = engine.analyze(custom, patches=[(0.0, 0.0, 1.0, 1.0)])
+        custom_means = custom_analysis.patches[0].rgb_mean
+        assert np.allclose(custom_means, custom_means[0], rtol=0.0, atol=2.0e-6)
+        custom_frame = engine.render(custom_output)
+        assert not np.array_equal(frame.to_numpy(), custom_frame.to_numpy())
+
+        document = graph.to_json()
+        loaded = ct.Graph.from_json(document)
+        assert loaded.to_json() == document
+        assert '"type":"color.black_white_mix"' in document
 
 
 def test_three_way_grade_identity_and_tonal_isolation() -> None:

@@ -6,13 +6,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use calotype_core::{
     AnalysisDiagnostics as CoreAnalysisDiagnostics, AnalysisOptions, AnalysisPatch,
-    BlackWhitePointSettings, BlendMode, BrushMaskSettings, BrushStroke as CoreBrushStroke,
-    CUBE_FORMAT_VERSION, ColorRangeMaskSettings, ColorSpace, ColorWheelSettings, DitherMode,
-    Engine as CoreEngine, Frame, FrameStats, GamutMapping, GpuCapabilities, Graph as CoreGraph,
-    HUE_BAND_COUNT, HueBandSettings, ImageAnalysis as CoreImageAnalysis,
-    LinearGradientMaskSettings, LuminanceRangeMaskSettings, Lut as CoreLut,
-    MaskAnalysis as CoreMaskAnalysis, MaskBlurSettings, MaskCombineOp, MaskId, NodeId,
-    OklchAdjustSettings, OutputSettings, PatchStatistics as CorePatchStatistics,
+    BlackWhiteMixSettings, BlackWhitePointSettings, BlendMode, BrushMaskSettings,
+    BrushStroke as CoreBrushStroke, CUBE_FORMAT_VERSION, ColorRangeMaskSettings, ColorSpace,
+    ColorWheelSettings, DEFAULT_BLACK_WHITE_MIX_WEIGHTS, DitherMode, Engine as CoreEngine, Frame,
+    FrameStats, GamutMapping, GpuCapabilities, Graph as CoreGraph, HUE_BAND_COUNT, HueBandSettings,
+    ImageAnalysis as CoreImageAnalysis, LinearGradientMaskSettings, LuminanceRangeMaskSettings,
+    Lut as CoreLut, MaskAnalysis as CoreMaskAnalysis, MaskBlurSettings, MaskCombineOp, MaskId,
+    NodeId, OklchAdjustSettings, OutputSettings, PatchStatistics as CorePatchStatistics,
     Photo as CorePhoto, RadialMaskSettings, RenderDiagnostics as CoreRenderDiagnostics,
     RgbCurveSettings, SelectiveColorSettings, ThreeWayGradeSettings, ToneZone,
 };
@@ -716,6 +716,25 @@ impl Graph {
                     },
                 ),
             )
+            .map_err(to_value_error)?;
+        Ok(self.node(id))
+    }
+
+    #[pyo3(signature = (image, *, weights=None))]
+    fn black_white_mix(&self, image: &Node, weights: Option<Vec<f32>>) -> PyResult<Node> {
+        self.ensure_same_graph(image)?;
+        let weights = weights.unwrap_or_else(|| DEFAULT_BLACK_WHITE_MIX_WEIGHTS.to_vec());
+        let weights: [f32; 3] = weights.try_into().map_err(|weights: Vec<_>| {
+            PyValueError::new_err(format!(
+                "black-white mix requires exactly 3 weights; got {}",
+                weights.len()
+            ))
+        })?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .black_white_mix(image.id, BlackWhiteMixSettings { weights })
             .map_err(to_value_error)?;
         Ok(self.node(id))
     }

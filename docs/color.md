@@ -209,11 +209,15 @@ Weights must be finite and nonnegative, and an all-zero vector is invalid. The
 default is the Rec.2020 luminance weights
 `[0.2627, 0.677998, 0.059302]`. The core normalizes the weights to sum to one
 before serialization; normalization uses wider accumulation so large finite
-weights do not create an intermediate `f32` sum overflow. For finite RGB input,
+weights do not create an intermediate `f32` sum overflow. The stored `f32`
+components sum to one within normal IEEE-754 rounding, and re-normalizing an
+already normalized vector preserves it exactly across load/save. For finite RGB input,
 the result is `(dot(weights, RGB), dot(weights, RGB), dot(weights, RGB))` with
 alpha unchanged. Negative values and values above one are mixed without
-clipping. A pixel whose RGB channels are already equal is unchanged apart from
-quantization by the normalized-weight sum.
+clipping. If any input RGB channel is non-finite, or the weighted result
+overflows to a non-finite value, the original pixel and alpha pass through
+unchanged. A pixel whose RGB channels are already equal is preserved by the
+normalized mix apart from floating-point evaluation order.
 
 ### 3.2 Encoded images
 

@@ -60,7 +60,7 @@ Statuses are `Next`, `Pending`, `Complete`, or `Blocked`. Exactly one incomplete
 milestone may be `Next`; later milestones are promoted only after the current
 milestone is accepted.
 
-Active execution slice: `B09.5` (Wave 3, with `B09.6`).
+Active execution slice: `B09.6` (macOS/Metal milestone acceptance).
 
 ## Milestone A: general execution core
 
@@ -355,12 +355,13 @@ Implementation waves:
 - `B09.4` (Wave 2, complete): Implement the shared OKLab path,
   `color.oklch_adjust`, and `color.hue_bands`. Freeze all eight band centers and
   wrap/feather behavior.
-- `B09.5` (Wave 3): Implement `color.black_white_mix`. A zero-weight vector is
+- `B09.5` (Wave 3, complete): Implement `color.black_white_mix`. A zero-weight vector is
   invalid; output RGB channels are identical and alpha is preserved.
-- `B09.6` (Wave 3): Integrate arbitrary-order and branch-reuse coverage, extend
-  the conformance fixture to `grading-mask-chain-v3`, run the exact performance
-  scenarios, update public docs/examples/stubs, run the final macOS gate and one
-  Linux acceptance, then mark B09 complete.
+- `B09.6` (Wave 3, active): Arbitrary-order and branch-reuse coverage, the
+  `grading-mask-chain-v3` fixture, performance scenarios, public docs/examples/
+  stubs, the portable gate, Linux/Vulkan acceptance, and real-RAW acceptance are
+  complete. The current host is Linux/Vulkan only, so the required macOS/Metal
+  acceptance remains before B09 can be marked complete.
 
 Exit criteria:
 

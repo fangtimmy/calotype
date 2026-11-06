@@ -11,7 +11,7 @@ from typing import Any
 import calotype as ct
 import numpy as np
 
-FIXTURE_NAME = "grading-mask-chain-v2"
+FIXTURE_NAME = "grading-mask-chain-v3"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 ANALYSIS_PERCENTILES = (0.01, 0.50, 0.99)
 LUMA_ORACLE_EPSILON = 4.0e-6
@@ -21,13 +21,33 @@ ENCODED_LUMA_WEIGHTS = {
 }
 
 
-def build_graph() -> tuple[ct.Node, ct.Node, ct.Node, ct.Node, ct.Mask]:
+def build_graph() -> tuple[ct.Node, ct.Node, ct.Node, ct.Node, ct.Node, ct.Mask]:
     graph = ct.Graph()
     source = graph.synthetic_pattern(width=320, height=200)
 
     image = graph.white_balance(source, temperature=5200.0, tint=8.0)
     image = graph.exposure(image, ev=0.35)
     image = graph.contrast(image, amount=0.18)
+    image = graph.shadows(image, amount=0.22)
+    image = graph.highlights(image, amount=-0.16)
+    image = graph.whites(image, amount=0.08)
+    image = graph.blacks(image, amount=-0.12)
+    image = graph.rgb_curve(
+        image,
+        red=[(0.0, -0.04), (0.3, 0.22), (1.0, 1.07)],
+        green=[(0.0, 0.0), (1.0, 1.02)],
+        blue=[(0.0, 0.02), (0.5, 0.46), (1.0, 0.95)],
+    )
+    image = graph.oklch_adjust(
+        image,
+        hue_shift=7.0,
+        chroma_scale=1.06,
+        lightness_offset=-0.008,
+    )
+    bands = [(0.0, 1.0, 0.0)] * 8
+    bands[0] = (4.0, 1.1, 0.01)
+    bands[4] = (-5.0, 0.92, -0.01)
+    image = graph.hue_bands(image, bands=bands)
     image = graph.three_way_grade(
         image,
         shadows_hue=215.0,
@@ -67,6 +87,11 @@ def build_graph() -> tuple[ct.Node, ct.Node, ct.Node, ct.Node, ct.Mask]:
     mask = graph.combine_masks(brush, radial, operation="multiply")
     mask = graph.blur_mask(mask, sigma=0.012)
     localized = graph.blend(image, adjusted, mask)
+    transparent_highlight = graph.opacity(graph.exposure(image, ev=1.4), 0.45)
+    monochrome = graph.black_white_mix(
+        transparent_highlight,
+        weights=[0.2, 0.65, 0.15],
+    )
 
     quantization_source = graph.synthetic_pattern(width=97, height=61)
     quantization = graph.output(graph.exposure(quantization_source, ev=-0.5))
@@ -75,6 +100,7 @@ def build_graph() -> tuple[ct.Node, ct.Node, ct.Node, ct.Node, ct.Mask]:
         graph.output(localized, color_space="srgb"),
         graph.output(localized, color_space="display-p3"),
         quantization,
+        graph.output(monochrome, color_space="srgb"),
         localized,
         mask,
     )
@@ -99,6 +125,74 @@ def png_icc_profile(path: Path) -> bytes:
         return zlib.decompress(compressed[1:])
 
     raise ValueError(f"{path} has no iCCP profile")
+
+
+def png_alpha_channel(path: Path) -> bytes:
+    data = path.read_bytes()
+    if not data.startswith(PNG_SIGNATURE):
+        raise ValueError(f"{path} is not a PNG")
+
+    width = height = 0
+    bit_depth = color_type = interlace = -1
+    compressed = bytearray()
+    offset = len(PNG_SIGNATURE)
+    while offset < len(data):
+        length = struct.unpack(">I", data[offset : offset + 4])[0]
+        chunk_type = data[offset + 4 : offset + 8]
+        payload = data[offset + 8 : offset + 8 + length]
+        offset += 12 + length
+        if chunk_type == b"IHDR":
+            width, height, bit_depth, color_type, _, _, interlace = struct.unpack(
+                ">IIBBBBB", payload
+            )
+        elif chunk_type == b"IDAT":
+            compressed.extend(payload)
+    if (bit_depth, color_type, interlace) != (8, 6, 0):
+        raise ValueError(
+            f"{path} must be an 8-bit non-interlaced RGBA PNG, "
+            f"got depth={bit_depth}, color_type={color_type}, interlace={interlace}"
+        )
+
+    bytes_per_pixel = 4
+    row_bytes = width * bytes_per_pixel
+    raw = zlib.decompress(compressed)
+    if len(raw) != height * (row_bytes + 1):
+        raise ValueError(f"{path} has an unexpected decompressed byte count")
+    previous = bytearray(row_bytes)
+    alpha = bytearray(width * height)
+    for y in range(height):
+        row_offset = y * (row_bytes + 1)
+        filter_type = raw[row_offset]
+        row = bytearray(raw[row_offset + 1 : row_offset + 1 + row_bytes])
+        for index in range(row_bytes):
+            left = row[index - bytes_per_pixel] if index >= bytes_per_pixel else 0
+            above = previous[index]
+            upper_left = previous[index - bytes_per_pixel] if index >= bytes_per_pixel else 0
+            if filter_type == 1:
+                predictor = left
+            elif filter_type == 2:
+                predictor = above
+            elif filter_type == 3:
+                predictor = (left + above) // 2
+            elif filter_type == 4:
+                estimate = left + above - upper_left
+                left_distance = abs(estimate - left)
+                above_distance = abs(estimate - above)
+                upper_left_distance = abs(estimate - upper_left)
+                if left_distance <= above_distance and left_distance <= upper_left_distance:
+                    predictor = left
+                elif above_distance <= upper_left_distance:
+                    predictor = above
+                else:
+                    predictor = upper_left
+            elif filter_type == 0:
+                predictor = 0
+            else:
+                raise ValueError(f"{path} uses unsupported PNG filter {filter_type}")
+            row[index] = (row[index] + predictor) & 0xFF
+        alpha[y * width : (y + 1) * width] = row[3::bytes_per_pixel]
+        previous = row
+    return bytes(alpha)
 
 
 def sha256(data: bytes) -> str:
@@ -492,6 +586,7 @@ def render_output(
     output_dir: Path,
     patches: list[tuple[float, float, float, float]] | None = None,
     cross_platform_analysis: bool = True,
+    expected_alpha: int | None = None,
 ) -> dict[str, Any]:
     if patches is None:
         patches = [
@@ -501,10 +596,15 @@ def render_output(
     result = engine.render(output, long_edge=160)
     png_path = output_dir / f"{name}.png"
     rgb_path = output_dir / f"{name}.rgb"
+    alpha_path = output_dir / f"{name}.alpha"
     result.save(png_path)
     pixels = result.to_numpy(max_edge=160)
     pixel_bytes = pixels.tobytes(order="C")
     rgb_path.write_bytes(pixel_bytes)
+    alpha = png_alpha_channel(png_path)
+    if expected_alpha is not None and any(value != expected_alpha for value in alpha):
+        raise ValueError(f"{name} alpha channel does not equal {expected_alpha}")
+    alpha_path.write_bytes(alpha)
     analysis = engine.analyze(
         output,
         bins=64,
@@ -569,6 +669,14 @@ def render_output(
             "bytes": len(pixel_bytes),
             "sha256": sha256(pixel_bytes),
         },
+        "alpha": {
+            "file": alpha_path.name,
+            "bytes": len(alpha),
+            "sha256": sha256(alpha),
+            "minimum": min(alpha),
+            "maximum": max(alpha),
+            "distinct": len(set(alpha)),
+        },
         "cross_platform_analysis": cross_platform_analysis,
         "analysis": analysis_data,
         "analysis_oracle": oracle,
@@ -582,7 +690,14 @@ def main() -> None:
     args = parser.parse_args()
 
     args.output.mkdir(parents=True, exist_ok=True)
-    srgb_output, p3_output, quantization_output, upstream_image, mask = build_graph()
+    (
+        srgb_output,
+        p3_output,
+        quantization_output,
+        monochrome_output,
+        upstream_image,
+        mask,
+    ) = build_graph()
 
     with ct.Engine() as engine:
         manifest = {
@@ -619,6 +734,14 @@ def main() -> None:
                     args.output,
                     patches=[(76.01 / 97.0, 55.01 / 61.0, 0.99 / 97.0, 0.99 / 61.0)],
                     cross_platform_analysis=False,
+                ),
+                "monochrome-alpha": render_output(
+                    engine,
+                    monochrome_output,
+                    "monochrome-alpha",
+                    args.output,
+                    cross_platform_analysis=False,
+                    expected_alpha=115,
                 ),
             },
             "upstream_image_analysis": analysis_manifest(

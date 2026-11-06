@@ -2,7 +2,7 @@
 
 Updated: 2026-11-07
 Branch: `rewrite/rust-core`
-Latest feature commit: `feat: add RGB curves and OKLCh color controls` (this
+Latest feature commit: `feat: complete tone and color grading breadth` (this
 commit).
 
 ## Objective
@@ -45,6 +45,16 @@ Iterate toward a general, cross-platform professional RAW grading engine:
   node uses raised-cosine circular weights centered every 45 degrees and
   normalizes overlapping influences. Exact neutral chroma uses a branch rather
   than `atan2(0, 0)`, and all-identity controls reuse the upstream texture.
+- B09 Wave 3 adds `color.black_white_mix` with finite nonnegative weights,
+  f64 accumulation before `f32` normalization, a Rec.2020-luminance default,
+  explicit all-zero rejection, unclamped equal-channel output, and unchanged
+  alpha. Already-normalized vectors are preserved within `f32` round-off so
+  graph load/save remains byte-stable.
+- The B09 wave covers arbitrary node order, shared branches with multiple
+  outputs, non-finite and overflow fallback, negative values, highlights above
+  one, transparent alpha, cache/hash invalidation, and full-frame/tiled equality.
+  `grading-mask-chain-v3` exercises the complete B09 node set and compares
+  extracted PNG alpha independently from RGB.
 - The ignored internal `common-grading-v1` benchmark renders a 2048x1365
   synthetic graph, excludes one warmup, reports seven-run medians, separates
   graph execution from encoded-output cache hits, and includes adapter,
@@ -294,7 +304,7 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 ## Next Batch
 
 The authoritative execution queue is [PLAN.md](PLAN.md). The next batch is
-`B09.5: Implement normalized black-and-white channel mixing`.
+`B09.6: macOS/Metal milestone acceptance`. B10 remains blocked until B09 closes.
 
 ## Verification
 
@@ -312,6 +322,31 @@ uv run pytest -q
 
 Latest batch verification:
 
+- B09 Wave 3 final portable gate passes on the `uv`-managed Python 3.12
+  environment with 137 Rust tests and one ignored benchmark, Clippy with
+  `-D warnings`, Ruff check/format, release `maturin develop`, and 46 Python
+  tests.
+- Both a 32-vector Rust serialization regression and 10,000 randomized Python
+  weight round trips preserve `color.black_white_mix` graph bytes.
+- `common-grading-v1` on `Intel(R) UHD Graphics 630 (CFL GT2)`,
+  Vulkan/IntegratedGpu, Mesa 26.1.6-1: cache-miss graph median `229.356 ms`,
+  single-leaf-change median `26.986 ms`, and output-cache-hit median
+  `6.143 ms`. The output-cache-hit value is not graph execution. This host is
+  not the named Apple M4 Pro/Metal budget profile, so budget enforcement is
+  off and `within_budget=false`; the leaf-change result is within `50 ms`.
+- Current-tree Linux acceptance passes in the Debian/lavapipe container:
+  137 Rust tests, 46 Python tests, abi3 wheel build/install, Vulkan smoke, and
+  source-vs-installed-wheel `grading-mask-chain-v3` conformance. All four RGB
+  outputs are byte-identical with `max_delta=0`, and alpha bytes match exactly.
+  The verified adapter is `llvmpipe (LLVM 15.0.6, 256 bits)` through Vulkan,
+  Mesa 22.3.6.
+- Real-RAW acceptance opened three Sony ARW files through `rawler 0.8.0`,
+  verified scene-linear Rec.2020 and camera profile metadata, exercised
+  orientations `1`, `6`, and `8`, and rendered 800-pixel sRGB and Display P3
+  outputs through the B09 grading nodes with embedded ICC profiles.
+- macOS/Metal acceptance has not run on this Linux-only host. B09 therefore
+  remains `Next`, B10 remains `Pending`, and the named M4 Pro performance budget
+  is not yet verified.
 - B09 Wave 2 passes the portable gate with 132 Rust tests passed and one
   ignored benchmark, Clippy with `-D warnings`, Ruff check/format, release
   `maturin develop`, and 45 Python tests on the current Linux/Vulkan host.

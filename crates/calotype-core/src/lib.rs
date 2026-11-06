@@ -2,6 +2,7 @@
 
 // The workspace targets Rust 1.89, where this newer Clippy suggestion is not
 // part of the accepted gate. Keep the existing slice checks unchanged for now.
+#![allow(unknown_lints)]
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
 mod color;
@@ -16,12 +17,13 @@ mod source;
 
 pub use error::{Error, Result};
 pub use graph::{
-    BUILTIN_COLOR_PROFILE, BUILTIN_COLOR_PROFILE_VERSION, BlackWhitePointSettings, BlendMode,
-    BrushMaskSettings, BrushStroke, ColorRangeMaskSettings, ColorSpace, ColorWheelSettings,
-    DitherMode, GamutMapping, Graph, HUE_BAND_COUNT, HueBandSettings, LinearGradientMaskSettings,
-    LuminanceRangeMaskSettings, MAX_RGB_CURVE_POINTS, MaskBlurSettings, MaskCombineOp, MaskId,
-    NodeId, OklchAdjustSettings, OutputSettings, RadialMaskSettings, RgbCurveSettings,
-    SelectiveColorSettings, ThreeWayGradeSettings, ToneZone,
+    BUILTIN_COLOR_PROFILE, BUILTIN_COLOR_PROFILE_VERSION, BlackWhiteMixSettings,
+    BlackWhitePointSettings, BlendMode, BrushMaskSettings, BrushStroke, ColorRangeMaskSettings,
+    ColorSpace, ColorWheelSettings, DEFAULT_BLACK_WHITE_MIX_WEIGHTS, DitherMode, GamutMapping,
+    Graph, HUE_BAND_COUNT, HueBandSettings, LinearGradientMaskSettings, LuminanceRangeMaskSettings,
+    MAX_RGB_CURVE_POINTS, MaskBlurSettings, MaskCombineOp, MaskId, NodeId, OklchAdjustSettings,
+    OutputSettings, RadialMaskSettings, RgbCurveSettings, SelectiveColorSettings,
+    ThreeWayGradeSettings, ToneZone,
 };
 pub use lut::{
     CUBE_FORMAT_VERSION, Lut, LutDimension, MAX_CUBE_FILE_BYTES, MAX_LUT_1D_SIZE, MAX_LUT_3D_SIZE,

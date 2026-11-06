@@ -11,6 +11,7 @@ pub type NodeId = u32;
 pub const MAX_TONE_CURVE_POINTS: usize = 16;
 pub const MAX_RGB_CURVE_POINTS: usize = 32;
 pub const HUE_BAND_COUNT: usize = 8;
+pub const DEFAULT_BLACK_WHITE_MIX_WEIGHTS: [f32; 3] = [0.2627, 0.677998, 0.059302];
 pub const MAX_BRUSH_STROKES: usize = 256;
 pub const MAX_BRUSH_POINTS: usize = 4096;
 pub const MAX_MASK_BLUR_SIGMA: f32 = 0.02;
@@ -136,6 +137,19 @@ impl HueBandSettings {
 
     pub fn is_identity(self) -> bool {
         self.hue_shift == 0.0 && self.chroma_scale == 1.0 && self.lightness_offset == 0.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlackWhiteMixSettings {
+    pub weights: [f32; 3],
+}
+
+impl Default for BlackWhiteMixSettings {
+    fn default() -> Self {
+        Self {
+            weights: DEFAULT_BLACK_WHITE_MIX_WEIGHTS,
+        }
     }
 }
 
@@ -489,6 +503,10 @@ pub(crate) enum Node {
         input: NodeId,
         bands: [HueBandSettings; HUE_BAND_COUNT],
     },
+    BlackWhiteMix {
+        input: NodeId,
+        settings: BlackWhiteMixSettings,
+    },
     ThreeWayGrade {
         input: NodeId,
         settings: ThreeWayGradeSettings,
@@ -597,6 +615,7 @@ impl Node {
                 | Self::RgbCurve { .. }
                 | Self::OklchAdjust { .. }
                 | Self::HueBands { .. }
+                | Self::BlackWhiteMix { .. }
                 | Self::ThreeWayGrade { .. }
                 | Self::Blend { .. }
                 | Self::SelectiveColor { .. }
@@ -764,6 +783,18 @@ impl Graph {
             validate_hue_band(*band, index)?;
         }
         Ok(self.push(Node::HueBands { input, bands }))
+    }
+
+    pub fn black_white_mix(
+        &mut self,
+        input: NodeId,
+        settings: BlackWhiteMixSettings,
+    ) -> Result<NodeId> {
+        self.require_working_image(input)?;
+        Ok(self.push(Node::BlackWhiteMix {
+            input,
+            settings: normalize_black_white_mix(settings)?,
+        }))
     }
 
     pub fn three_way_grade(
@@ -1147,6 +1178,7 @@ impl Graph {
             | Node::RgbCurve { input, .. }
             | Node::OklchAdjust { input, .. }
             | Node::HueBands { input, .. }
+            | Node::BlackWhiteMix { input, .. }
             | Node::ThreeWayGrade { input, .. }
             | Node::Blend { base: input, .. }
             | Node::SelectiveColor { input, .. }
@@ -1224,6 +1256,7 @@ impl Graph {
             | Node::RgbCurve { .. }
             | Node::OklchAdjust { .. }
             | Node::HueBands { .. }
+            | Node::BlackWhiteMix { .. }
             | Node::ThreeWayGrade { .. }
             | Node::SelectiveColor { .. } => Ok(ColorSpace::Rec2020Linear),
             Node::Blend { base, .. } | Node::Opacity { input: base, .. } => {
@@ -1608,6 +1641,37 @@ fn validate_hue_band(settings: HueBandSettings, index: usize) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+fn normalize_black_white_mix(settings: BlackWhiteMixSettings) -> Result<BlackWhiteMixSettings> {
+    if settings
+        .weights
+        .iter()
+        .any(|weight| !weight.is_finite() || *weight < 0.0)
+    {
+        return Err(Error::graph(
+            "black-white mix weights must be finite and nonnegative",
+        ));
+    }
+    let total: f64 = settings
+        .weights
+        .iter()
+        .map(|weight| f64::from(*weight))
+        .sum();
+    if total == 0.0 {
+        return Err(Error::graph("black-white mix weights must not all be zero"));
+    }
+    let f32_total = settings.weights.iter().copied().sum::<f32>();
+    if (f32_total - 1.0).abs() <= 4.0 * f32::EPSILON {
+        return Ok(settings);
+    }
+
+    let normalized = settings
+        .weights
+        .map(|weight| (f64::from(weight) / total) as f32);
+    Ok(BlackWhiteMixSettings {
+        weights: normalized,
+    })
 }
 
 fn validate_tone_curve(points: &[(f32, f32)]) -> Result<()> {

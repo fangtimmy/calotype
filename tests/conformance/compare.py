@@ -365,6 +365,10 @@ def compare_output(
     actual = (candidate_root / candidate["pixels"]["file"]).read_bytes()
     if len(expected) != len(actual):
         raise SystemExit(f"{name}: pixel byte lengths differ")
+    require_equal(f"{name}.alpha", reference["alpha"], candidate["alpha"])
+    expected_alpha = (reference_root / reference["alpha"]["file"]).read_bytes()
+    actual_alpha = (candidate_root / candidate["alpha"]["file"]).read_bytes()
+    require_equal(f"{name}.alpha.pixels", expected_alpha, actual_alpha)
 
     differing_pixels = 0
     max_delta = 0

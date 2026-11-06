@@ -12,10 +12,10 @@ use wgpu::util::DeviceExt;
 
 use crate::color::{linear_to_linear, rec2020_luminance_weights, rec2020_to};
 use crate::graph::{
-    BlendMode, BrushMaskSettings, ColorSpace, DitherMode, GamutMapping, Graph, HUE_BAND_COUNT,
-    HaloSemantics, HueBandSettings, MAX_RGB_CURVE_POINTS, MAX_TONE_CURVE_POINTS, MaskBlurSettings,
-    MaskCombineOp, MaskId, Node, NodeId, OklchAdjustSettings, OutputSettings, RgbCurveSettings,
-    ToneZone,
+    BlackWhiteMixSettings, BlendMode, BrushMaskSettings, ColorSpace, DitherMode, GamutMapping,
+    Graph, HUE_BAND_COUNT, HaloSemantics, HueBandSettings, MAX_RGB_CURVE_POINTS,
+    MAX_TONE_CURVE_POINTS, MaskBlurSettings, MaskCombineOp, MaskId, Node, NodeId,
+    OklchAdjustSettings, OutputSettings, RgbCurveSettings, ToneZone,
 };
 use crate::lut::{Lut, LutDimension};
 use crate::source::synthetic_pattern_region;
@@ -27,7 +27,7 @@ const WORKGROUP_X: u32 = 8;
 const WORKGROUP_Y: u32 = 8;
 const CACHE_SCHEMA_VERSION: u32 = 3;
 pub(crate) const COLOR_MATH_VERSION: &str = "calotype-color-math-v2";
-const SHADER_MANIFEST: &str = "calotype-shaders-v6+calotype-color-math-v2";
+const SHADER_MANIFEST: &str = "calotype-shaders-v7+calotype-color-math-v2";
 pub const DEFAULT_MEMORY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_ANALYSIS_BINS: u32 = 256;
 pub const DEFAULT_WAVEFORM_WIDTH: u32 = 256;
@@ -1014,6 +1014,7 @@ struct GpuRenderer {
     rgb_curve: Kernel,
     oklch_adjust: Kernel,
     hue_bands: Kernel,
+    black_white_mix: Kernel,
     three_way_grade: Kernel,
     selective_color: Kernel,
     luminance_range_mask: Kernel,
@@ -1228,6 +1229,7 @@ impl GpuRenderer {
         let rgb_curve = Kernel::rgb_curve(&device);
         let oklch_adjust = Kernel::oklch_adjust(&device);
         let hue_bands = Kernel::hue_bands(&device);
+        let black_white_mix = Kernel::black_white_mix(&device);
         let three_way_grade = Kernel::three_way_grade(&device);
         let selective_color = Kernel::selective_color(&device);
         let luminance_range_mask = Kernel::luminance_range_mask(&device);
@@ -1264,6 +1266,7 @@ impl GpuRenderer {
             rgb_curve,
             oklch_adjust,
             hue_bands,
+            black_white_mix,
             three_way_grade,
             selective_color,
             luminance_range_mask,
@@ -2176,6 +2179,10 @@ impl GpuRenderer {
                 }
                 self.apply_hue_bands(&source, bands)
             }
+            Node::BlackWhiteMix { input, settings } => {
+                let source = self.evaluate_image(context, *input, region)?;
+                self.apply_black_white_mix(&source, *settings)
+            }
             Node::ThreeWayGrade { input, settings } => {
                 let source = self.evaluate_image(context, *input, region)?;
                 self.apply_three_way_grade(&source, *settings)
@@ -3025,6 +3032,61 @@ impl GpuRenderer {
             source.width,
             source.height,
             "hue bands",
+        );
+        Ok(destination)
+    }
+
+    fn apply_black_white_mix(
+        &self,
+        source: &GpuImage,
+        settings: BlackWhiteMixSettings,
+    ) -> Result<GpuImage> {
+        let destination = self.create_float_like(source, "black-white mix");
+        let params = BlackWhiteMixParams {
+            weights: [
+                settings.weights[0],
+                settings.weights[1],
+                settings.weights[2],
+                0.0,
+            ],
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("black-white mix parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let source_view = source
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("black-white mix bind group"),
+            layout: &self.black_white_mix.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: param_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(
+            &self.black_white_mix,
+            &bind_group,
+            source.width,
+            source.height,
+            "black-white mix",
         );
         Ok(destination)
     }
@@ -4099,6 +4161,12 @@ impl GpuRenderer {
     ) -> GpuImage {
         #[cfg(test)]
         self.record_allocation(label, region.width, region.height);
+        #[cfg(test)]
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::COPY_SRC;
+        #[cfg(not(test))]
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING;
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: extent(region.width, region.height),
@@ -4106,7 +4174,7 @@ impl GpuRenderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba32Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+            usage,
             view_formats: &[],
         });
         GpuImage {
@@ -4862,6 +4930,7 @@ fn cumulative_halo(graph: &Graph, node: NodeId, execution: (u32, u32)) -> Result
         | Node::RgbCurve { input, .. }
         | Node::OklchAdjust { input, .. }
         | Node::HueBands { input, .. }
+        | Node::BlackWhiteMix { input, .. }
         | Node::ThreeWayGrade { input, .. }
         | Node::SelectiveColor { input, .. }
         | Node::Lut1d { input, .. }
@@ -4933,6 +5002,7 @@ fn collect_working_set_counts(
         | Node::RgbCurve { input, .. }
         | Node::OklchAdjust { input, .. }
         | Node::HueBands { input, .. }
+        | Node::BlackWhiteMix { input, .. }
         | Node::ThreeWayGrade { input, .. }
         | Node::SelectiveColor { input, .. }
         | Node::Lut1d { input, .. }
@@ -5240,6 +5310,7 @@ fn collect_source_kinds(graph: &Graph, node: NodeId, sources: &mut SourceKinds) 
         | Node::RgbCurve { input, .. }
         | Node::OklchAdjust { input, .. }
         | Node::HueBands { input, .. }
+        | Node::BlackWhiteMix { input, .. }
         | Node::ThreeWayGrade { input, .. }
         | Node::SelectiveColor { input, .. }
         | Node::Lut1d { input, .. }
@@ -5554,6 +5625,28 @@ impl Kernel {
                 include_str!("shaders/color_math.wgsl"),
                 "\n",
                 include_str!("shaders/hue_bands.wgsl")
+            ),
+            bind_group_layout,
+        )
+    }
+
+    fn black_white_mix(device: &wgpu::Device) -> Self {
+        let label = "black-white mix";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                storage_texture_entry(1, wgpu::TextureFormat::Rgba32Float),
+                uniform_entry(2),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            concat!(
+                include_str!("shaders/color_math.wgsl"),
+                "\n",
+                include_str!("shaders/black_white_mix.wgsl")
             ),
             bind_group_layout,
         )
@@ -6050,6 +6143,12 @@ struct HueBandsParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct BlackWhiteMixParams {
+    weights: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct ThreeWayGradeParams {
     shadows_hue: f32,
     shadows_strength: f32,
@@ -6399,26 +6498,27 @@ fn extent(width: u32, height: u32) -> wgpu::Extent3d {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, mpsc};
 
     use super::{
         AnalysisOptions, AnalysisPatch, COLOR_MATH_VERSION, CacheKind, CachedResource, Engine,
-        ExecutionMode, Frame, GpuCapabilities, GpuImage, PixelRegion, RenderCache,
-        RenderDiagnostics, RenderSchedule, ResamplingPolicy, SHADER_MANIFEST, TilingContract,
-        cache_key, choose_schedule, cumulative_halo, decoded_sources_fit_tile, encode_icc_profile,
-        estimate_full_frame_bytes, estimate_tiled_bytes, extent, maximum_expanded_tile_extent,
-        patch_pixel_bounds, require_format_usages, required_rgba8unorm_usages,
-        source_region_for_target, srgb_decode, target_dimensions, validate_analysis_options,
+        ExecutionMode, Frame, GpuCapabilities, GpuImage, PixelRegion, RenderCache, RenderContext,
+        RenderDiagnostics, RenderPlan, RenderSchedule, ResamplingPolicy, SHADER_MANIFEST,
+        TilingContract, cache_key, choose_schedule, cumulative_halo, decoded_sources_fit_tile,
+        encode_icc_profile, estimate_full_frame_bytes, estimate_tiled_bytes, extent,
+        maximum_expanded_tile_extent, patch_pixel_bounds, require_format_usages,
+        required_rgba8unorm_usages, source_region_for_target, srgb_decode, target_dimensions,
+        validate_analysis_options,
     };
     use crate::color::{oklab_to_rec2020_reference, rec2020_to, rec2020_to_oklab_reference};
     use crate::source::Image;
     use crate::{
-        BlackWhitePointSettings, BlendMode, BrushMaskSettings, BrushStroke, ColorRangeMaskSettings,
-        ColorSpace, ColorWheelSettings, DitherMode, Error, GamutMapping, Graph, HUE_BAND_COUNT,
-        HueBandSettings, LinearGradientMaskSettings, LuminanceRangeMaskSettings, Lut,
-        MAX_RGB_CURVE_POINTS, MaskBlurSettings, MaskCombineOp, OklchAdjustSettings, OutputSettings,
-        RadialMaskSettings, RgbCurveSettings, SelectiveColorSettings, ThreeWayGradeSettings,
-        ToneZone,
+        BlackWhiteMixSettings, BlackWhitePointSettings, BlendMode, BrushMaskSettings, BrushStroke,
+        ColorRangeMaskSettings, ColorSpace, ColorWheelSettings, DitherMode, Error, GamutMapping,
+        Graph, HUE_BAND_COUNT, HueBandSettings, LinearGradientMaskSettings,
+        LuminanceRangeMaskSettings, Lut, MAX_RGB_CURVE_POINTS, MaskBlurSettings, MaskCombineOp,
+        OklchAdjustSettings, OutputSettings, RadialMaskSettings, RgbCurveSettings,
+        SelectiveColorSettings, ThreeWayGradeSettings, ToneZone,
     };
 
     #[test]
@@ -8137,6 +8237,44 @@ mod tests {
         image = graph.shadows(image, 0.45).unwrap();
         image = graph.highlights(image, -0.25).unwrap();
         image = graph.whites(image, 0.2).unwrap();
+        image = graph
+            .rgb_curve(
+                image,
+                RgbCurveSettings {
+                    red: vec![(0.0, 0.0), (0.5, 0.53), (1.0, 1.04)],
+                    green: vec![(0.0, 0.0), (0.5, 0.51), (1.0, 1.02)],
+                    blue: vec![(0.0, 0.01), (0.5, 0.49), (1.0, 0.98)],
+                },
+            )
+            .unwrap();
+        image = graph
+            .oklch_adjust(
+                image,
+                OklchAdjustSettings {
+                    hue_shift: 6.0,
+                    chroma_scale: 1.04,
+                    lightness_offset: 0.005,
+                },
+            )
+            .unwrap();
+        image = graph
+            .hue_bands(
+                image,
+                std::array::from_fn(|index| HueBandSettings {
+                    hue_shift: index as f32 - 3.5,
+                    chroma_scale: 1.0 + index as f32 * 0.005,
+                    lightness_offset: 0.0,
+                }),
+            )
+            .unwrap();
+        image = graph
+            .black_white_mix(
+                image,
+                BlackWhiteMixSettings {
+                    weights: [0.2, 0.6, 0.2],
+                },
+            )
+            .unwrap();
         image = graph.exposure(image, 0.15).unwrap();
         let output = graph.output(image, ColorSpace::Srgb).unwrap();
 
@@ -8204,6 +8342,10 @@ mod tests {
                 "tone.shadows",
                 "tone.highlights",
                 "tone.whites",
+                "tone.rgb_curve",
+                "color.oklch_adjust",
+                "color.hue_bands",
+                "color.black_white_mix",
                 "tone.exposure",
                 "output.display"
             ],
@@ -8888,6 +9030,103 @@ mod tests {
             .remove(0)
     }
 
+    fn render_black_white_working_pixel(
+        engine: &Engine,
+        rgb: [f32; 3],
+        alpha: f32,
+        weights: [f32; 3],
+    ) -> [f32; 4] {
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(test_image(1, 1, move |_, _| {
+            [rgb[0], rgb[1], rgb[2], alpha]
+        }));
+        let mixed = graph
+            .black_white_mix(source, BlackWhiteMixSettings { weights })
+            .unwrap();
+        let plan = RenderPlan::new(
+            &graph,
+            mixed,
+            None,
+            engine.capabilities(),
+            engine.memory_budget_bytes(),
+        )
+        .unwrap();
+        let region = plan.regions()[0];
+        let mut context = RenderContext::new(
+            &graph,
+            mixed,
+            plan.execution,
+            region,
+            plan.schedule,
+            &engine.renderer.cache,
+            false,
+        )
+        .unwrap();
+        let image = engine
+            .renderer
+            .evaluate_image(&mut context, mixed, region)
+            .unwrap();
+        read_working_pixel(engine, &image)
+    }
+
+    fn read_working_pixel(engine: &Engine, image: &GpuImage) -> [f32; 4] {
+        let padded_bytes_per_row = 256_u32;
+        let buffer_size = u64::from(padded_bytes_per_row) * u64::from(image.height);
+        let readback = engine
+            .renderer
+            .device
+            .create_buffer(&wgpu::BufferDescriptor {
+                label: Some("working pixel readback"),
+                size: buffer_size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+        let mut encoder =
+            engine
+                .renderer
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("working pixel readback"),
+                });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &image.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(image.height),
+                },
+            },
+            extent(image.width, image.height),
+        );
+        let submission = engine.renderer.queue.submit(Some(encoder.finish()));
+        let slice = readback.slice(..);
+        let (sender, receiver) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        engine
+            .renderer
+            .device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            })
+            .unwrap();
+        receiver.recv().unwrap().unwrap();
+        let mapped = slice.get_mapped_range().unwrap();
+        let pixel: [f32; 4] = bytemuck::pod_read_unaligned(&mapped[..16]);
+        drop(mapped);
+        readback.unmap();
+        pixel
+    }
+
     fn rgb_curve_reference(points: &[(f32, f32)], value: f32) -> f64 {
         let points: Vec<(f64, f64)> = points
             .iter()
@@ -9538,6 +9777,309 @@ mod tests {
             }
         }
         assert_ne!(first_curve.unwrap().pixels, second_curve.unwrap().pixels);
+    }
+
+    #[test]
+    fn black_white_mix_validates_and_normalizes_weights_without_overflow() {
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(8, 8).unwrap();
+        for weights in [
+            [0.0, 0.0, 0.0],
+            [-0.1, 0.5, 0.6],
+            [f32::NAN, 0.5, 0.5],
+            [f32::INFINITY, 0.5, 0.5],
+        ] {
+            assert!(
+                graph
+                    .black_white_mix(source, BlackWhiteMixSettings { weights })
+                    .is_err()
+            );
+        }
+
+        let mixed = graph
+            .black_white_mix(
+                source,
+                BlackWhiteMixSettings {
+                    weights: [f32::MAX, 1.0, 0.0],
+                },
+            )
+            .unwrap();
+        let document: serde_json::Value =
+            serde_json::from_slice(&graph.canonical_bytes().unwrap()).unwrap();
+        let params = document["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["id"] == format!("n{mixed}"))
+            .unwrap()["params"]
+            .clone();
+        let weights = params["weights"].as_array().unwrap();
+        let sum: f64 = weights.iter().map(|weight| weight.as_f64().unwrap()).sum();
+        assert!((sum - 1.0).abs() < 1.0e-7);
+        assert!(weights.iter().all(|weight| weight.as_f64().unwrap() >= 0.0));
+
+        let default_mix = graph
+            .black_white_mix(source, BlackWhiteMixSettings::default())
+            .unwrap();
+        let changed_mix = graph
+            .black_white_mix(
+                source,
+                BlackWhiteMixSettings {
+                    weights: [0.2, 0.3, 0.5],
+                },
+            )
+            .unwrap();
+        assert_ne!(
+            graph.node_hash(default_mix).unwrap(),
+            graph.node_hash(changed_mix).unwrap()
+        );
+
+        let mut state = 1_u32;
+        for _ in 0..32 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let first = state as f32 / u32::MAX as f32 + 0.001;
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let second = state as f32 / u32::MAX as f32 + 0.001;
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let third = state as f32 / u32::MAX as f32 + 0.001;
+            graph
+                .black_white_mix(
+                    source,
+                    BlackWhiteMixSettings {
+                        weights: [first, second, third],
+                    },
+                )
+                .unwrap();
+            let document = graph.canonical_bytes().unwrap();
+            let loaded = Graph::from_json(&document, &[], &[]).unwrap();
+            assert_eq!(loaded.canonical_bytes().unwrap(), document);
+        }
+    }
+
+    #[test]
+    fn black_white_mix_equalizes_rgb_and_preserves_alpha_and_extremes() {
+        let engine = Engine::new().unwrap();
+        let weights = [0.2, 0.5, 0.3];
+        for (rgb, expected) in [
+            ([0.4, 0.1, 0.7], 0.34),
+            ([2.5, -0.25, 0.0], 0.375),
+            ([0.25, 0.25, 0.25], 0.25),
+        ] {
+            let actual = analyze_working_pixel(&engine, rgb, 0.37, |graph, source| {
+                graph
+                    .black_white_mix(source, BlackWhiteMixSettings { weights })
+                    .unwrap()
+            });
+            for channel in actual.rgb_mean {
+                assert!((channel - expected).abs() < 2.0e-5);
+            }
+        }
+
+        for (weights, expected) in [([1.0, 0.0, 0.0], 2.5), ([0.0, 1.0, 0.0], -0.25)] {
+            let actual =
+                analyze_working_pixel(&engine, [2.5, -0.25, 0.0], 0.37, |graph, source| {
+                    graph
+                        .black_white_mix(source, BlackWhiteMixSettings { weights })
+                        .unwrap()
+                });
+            for channel in actual.rgb_mean {
+                assert!((channel - expected).abs() < 1.0e-6);
+            }
+        }
+
+        let mut alpha_graph = Graph::new();
+        let source = alpha_graph.decoded_for_test(test_image(8, 8, |x, _| {
+            [0.08 + x as f32 * 0.01, 0.08, 0.06, 0.37]
+        }));
+        let mixed = alpha_graph
+            .black_white_mix(source, BlackWhiteMixSettings::default())
+            .unwrap();
+        let output = alpha_graph.output(mixed, ColorSpace::Srgb).unwrap();
+        let frame = engine.render(&alpha_graph, output, None).unwrap();
+        assert!(
+            frame
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 94)
+        );
+
+        let mut neutral_graph = Graph::new();
+        let neutral_source =
+            neutral_graph.decoded_for_test(test_image(8, 8, |_, _| [0.25, 0.25, 0.25, 0.6]));
+        let neutral_output = neutral_graph
+            .output(neutral_source, ColorSpace::Srgb)
+            .unwrap();
+        let mixed = neutral_graph
+            .black_white_mix(neutral_source, BlackWhiteMixSettings::default())
+            .unwrap();
+        let mixed_output = neutral_graph.output(mixed, ColorSpace::Srgb).unwrap();
+        let neutral = engine.render(&neutral_graph, neutral_output, None).unwrap();
+        let mixed = engine.render(&neutral_graph, mixed_output, None).unwrap();
+        assert_eq!(neutral.pixels, mixed.pixels);
+    }
+
+    #[test]
+    fn black_white_mix_passes_through_nonfinite_input_and_overflow_result() {
+        let engine = Engine::new().unwrap();
+        let nonfinite = render_black_white_working_pixel(
+            &engine,
+            [f32::NAN, 0.25, f32::INFINITY],
+            0.37,
+            [0.2, 0.5, 0.3],
+        );
+        assert!(nonfinite[0].is_nan());
+        assert_eq!(nonfinite[1], 0.25);
+        assert!(nonfinite[2].is_infinite());
+        assert_eq!(nonfinite[3], 0.37);
+
+        let source = engine
+            .renderer
+            .upload_float_tile(
+                (1, 1),
+                PixelRegion::new(0, 0, 1, 1),
+                &[f32::MAX, f32::MAX, -0.25, 0.62],
+                "overflow test source",
+            )
+            .unwrap();
+        let overflow = engine
+            .renderer
+            .apply_black_white_mix(
+                &source,
+                BlackWhiteMixSettings {
+                    weights: [1.0, 1.0, 0.0],
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            read_working_pixel(&engine, &overflow),
+            [f32::MAX, f32::MAX, -0.25, 0.62]
+        );
+    }
+
+    #[test]
+    fn black_white_mix_preserves_alpha_through_upstream_grading() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(test_image(8, 8, |x, _| {
+            [0.08 + x as f32 * 0.005, 0.13, 0.21, 0.8]
+        }));
+        let opacity = graph.opacity(source, 0.5).unwrap();
+        let exposure = graph.exposure(opacity, 0.75).unwrap();
+        let mixed = graph
+            .black_white_mix(exposure, BlackWhiteMixSettings::default())
+            .unwrap();
+        let opacity_output = graph.output(opacity, ColorSpace::Srgb).unwrap();
+        let mixed_output = graph.output(mixed, ColorSpace::Srgb).unwrap();
+
+        let opacity_frame = engine.render(&graph, opacity_output, None).unwrap();
+        let mixed_frame = engine.render(&graph, mixed_output, None).unwrap();
+        for (opacity, mixed) in opacity_frame
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(mixed_frame.pixels.as_chunks::<4>().0)
+        {
+            assert_eq!(opacity[3], 102);
+            assert_eq!(mixed[3], opacity[3]);
+        }
+    }
+
+    #[test]
+    fn b09_nodes_compose_in_any_order_with_shared_branches_and_outputs() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(320, 200).unwrap();
+        let upstream = graph
+            .rgb_curve(
+                source,
+                RgbCurveSettings {
+                    red: vec![(0.0, 0.0), (0.5, 0.58), (1.0, 1.1)],
+                    green: vec![(0.0, 0.0), (1.0, 1.0)],
+                    blue: vec![(0.0, 0.02), (1.0, 0.92)],
+                },
+            )
+            .unwrap();
+        let shadow_branch = graph.shadows(upstream, 0.4).unwrap();
+        let highlight_branch = graph.highlights(upstream, -0.3).unwrap();
+        let mixed = graph
+            .black_white_mix(
+                shadow_branch,
+                BlackWhiteMixSettings {
+                    weights: [0.2, 0.6, 0.2],
+                },
+            )
+            .unwrap();
+        let color_adjusted = graph
+            .oklch_adjust(
+                highlight_branch,
+                OklchAdjustSettings {
+                    hue_shift: 12.0,
+                    chroma_scale: 1.08,
+                    lightness_offset: 0.01,
+                },
+            )
+            .unwrap();
+        let color = graph
+            .hue_bands(
+                color_adjusted,
+                std::array::from_fn(|index| HueBandSettings {
+                    hue_shift: index as f32 - 3.0,
+                    chroma_scale: 1.0 + index as f32 * 0.01,
+                    lightness_offset: 0.0,
+                }),
+            )
+            .unwrap();
+        let first = graph
+            .output_named(mixed, ColorSpace::Srgb, "mixed")
+            .unwrap();
+        let second = graph
+            .output_named(color, ColorSpace::Srgb, "color")
+            .unwrap();
+        let third = graph
+            .output_named(color, ColorSpace::DisplayP3, "color-p3")
+            .unwrap();
+
+        let first = engine.render(&graph, first, None).unwrap();
+        let second = engine.render(&graph, second, None).unwrap();
+        assert!(second.diagnostics().cache_hits >= 1);
+        let third = engine.render(&graph, third, None).unwrap();
+        assert!(third.diagnostics().cache_hits >= 1);
+        assert_ne!(first.pixels, second.pixels);
+
+        let mut reversed = Graph::new();
+        let reversed_source = reversed.synthetic_pattern(320, 200).unwrap();
+        let reversed_mix = reversed
+            .black_white_mix(
+                reversed_source,
+                BlackWhiteMixSettings {
+                    weights: [0.2, 0.6, 0.2],
+                },
+            )
+            .unwrap();
+        let reversed_color = reversed
+            .hue_bands(
+                reversed_mix,
+                [HueBandSettings {
+                    hue_shift: 9.0,
+                    chroma_scale: 1.08,
+                    lightness_offset: 0.01,
+                }; HUE_BAND_COUNT],
+            )
+            .unwrap();
+        let reversed_output = reversed
+            .output_named(reversed_color, ColorSpace::Srgb, "reversed")
+            .unwrap();
+        let reversed_frame = engine.render(&reversed, reversed_output, None).unwrap();
+        assert_ne!(first.pixels, reversed_frame.pixels);
+
+        let tiled_engine = Engine::with_memory_budget(512 * 1024).unwrap();
+        let tiled_output = graph.output_handle("color").unwrap();
+        let tiled = tiled_engine.render(&graph, tiled_output, None).unwrap();
+        assert_eq!(tiled.diagnostics().execution_mode, ExecutionMode::Tiled);
+        assert_eq!(tiled.pixels, second.pixels);
     }
 
     fn pixel(frame: &Frame, x: u32, y: u32) -> [u8; 4] {
