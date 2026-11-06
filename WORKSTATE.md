@@ -2,8 +2,8 @@
 
 Updated: 2026-11-07
 Branch: `rewrite/rust-core`
-Latest code commit: `63b48f4 perf: keep cache-miss grading source warm`.
-Milestone acceptance: GitHub Actions run `42266542975` (success).
+Latest code commit: `9f9bb57 feat: add spatial detail and imported masks`.
+Milestone acceptance: GitHub Actions run `42272582539` (success after retry).
 
 ## Objective
 
@@ -203,10 +203,12 @@ Iterate toward a general, cross-platform professional RAW grading engine:
   scene-linear black/white point, log-luminance contrast, log-luminance tone
   curve, OKLCh selective color, three-way color grading, typed luminance,
   geometric, OKLCh color-range and freehand brush masks, typed mask blur,
-  inversion and combination, masked blending, sRGB/Display P3 export, bounded
-  node and mask inspection, a bounded diagnostic RGB view, and bounded
-  process-local GPU caches, creative 1D/3D LUTs, explicit color conversion,
-  straight-alpha blend-mode compositing, and output gamut/dither policy.
+  imported grayscale/alpha raster masks, inversion and combination, masked
+  blending, separable image blur, local contrast, edge-aware denoise,
+  sRGB/Display P3 export, bounded node and mask inspection, a bounded
+  diagnostic RGB view, and bounded process-local GPU caches, creative 1D/3D
+  LUTs, explicit color conversion, straight-alpha blend-mode compositing, and
+  output gamut/dither policy.
 - B01 separates graph definition dimensions from render execution dimensions.
   A preview applies exact GPU area-average box filtering in scene-linear RGBA,
   and executes every reachable image and mask node at the requested execution
@@ -304,9 +306,9 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 
 ## Current Wave
 
-- B10 Wave 1 (`B10.1` + `B10.2`) is implemented and has passed the complete
-  portable gate. The wave commit is the handoff point to `B10.3`; no B10.3
-  implementation starts before that commit exists.
+- B10 Wave 1 (`B10.1` + `B10.2`) is complete in commit `9f9bb57`, has passed
+  the complete portable gate, and is accepted by GitHub Actions run
+  [`42272582539`](https://github.com/fangtimmy/calotype/actions/runs/42272582539).
 - `spatial.gaussian_blur` v1, `spatial.local_contrast` v1, and
   `spatial.edge_aware_denoise` v1 share the existing halo planner. They preserve
   straight alpha, do not clamp negative or `>1` RGB, pass through non-finite
@@ -325,15 +327,16 @@ Iterate toward a general, cross-platform professional RAW grading engine:
   diagnostics.
 - The complete local portable gate passes 147 Rust tests with two ignored
   benchmarks, Clippy with `-D warnings`, Ruff check/format, the release
-  extension rebuild, and 48 Python tests. GitHub Actions macOS 26/Metal,
-  Linux/Vulkan, conformance, and both enforced performance gates remain the
-  final remote acceptance for this wave.
+  extension rebuild, and 48 Python tests. GitHub Actions macOS 26/Metal and
+  Linux/Vulkan pass the same 147/2 Rust and 48 Python tests, wheel builds, and
+  conformance. The first macOS timing attempt was a runner outlier at
+  `117.499 ms`; an unchanged retry passed at `72.673 ms`.
 
 ## Next Batch
 
-The authoritative execution queue is [PLAN.md](PLAN.md). B10 Wave 1 is complete
-after commit and remote acceptance. The next wave is the double-sized
-`B10.3: crop, rotate, scale, and explicit mask-coordinate transforms`.
+The authoritative execution queue is [PLAN.md](PLAN.md). The next wave is the
+double-sized `B10.3: crop, rotate, scale, and explicit mask-coordinate
+transforms`. Freeze its geometry contract before implementation.
 
 ## Verification
 
@@ -359,6 +362,21 @@ Latest batch verification:
   straight-alpha preservation, halo boundaries, full-frame/tiled equality,
   imported-mask EXIF normalization, binding errors, preview resampling, and
   pre-allocation decoded-size rejection.
+- GitHub Actions run
+  [`42272582539`](https://github.com/fangtimmy/calotype/actions/runs/42272582539)
+  passes on commit `9f9bb57`: macOS 26/Metal, Linux/Vulkan, and cross-backend
+  conformance. Linux reports `llvmpipe (LLVM 15.0.6, 256 bits)` in the portable
+  container.
+- `common-grading-v1` on the macOS 26 Apple Paravirtual Metal runner reports a
+  cache-miss graph median of `72.673 ms`, single-leaf change median of
+  `17.736 ms`, and output-cache-hit median of `4.690 ms`. Output-cache hits are
+  recorded separately and are not treated as graph execution.
+- `brush-mask-1024-v1` on the same runner reports `25.275 ms` at `2048x1365`,
+  below the enforced `50 ms` budget. The local Intel UHD 630/Vulkan result was
+  `40.819 ms`.
+- Cross-backend conformance reports `max_delta=1` for sRGB, Display P3, and
+  quantization-boundary fixtures, `max_delta=0` for monochrome alpha, and
+  byte-identical alpha.
 - GitHub Actions run
   [`42266542975`](https://github.com/fangtimmy/calotype/actions/runs/42266542975)
   passes the complete Linux, macOS, and conformance workflow on commit
