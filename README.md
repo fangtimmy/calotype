@@ -1,15 +1,16 @@
 # calotype
 
-**Status:** early implementation. The native vertical slice decodes camera RAW,
-takes it into linear Rec.2020 with camera balancing and profiling, grades it
-through a Rust graph on `wgpu`, then exports PNG or JPEG. The grading node set is
-still intentionally small, with exposure, white balance, saturation, and contrast
+**Status:** early implementation. The native vertical slice decodes camera RAW
+and JPEG, PNG, and TIFF inputs, takes them into linear Rec.2020 with explicit
+camera or ICC profiling, grades the result through a Rust graph on `wgpu`, then
+exports PNG or JPEG. The grading node set is still intentionally small, with
+exposure, white balance, saturation, and contrast
 plus scene-linear black/white point, log-luminance tone curve, and OKLCh
 selective-color plus three-way color-grade nodes currently available. Typed
 luminance, geometric, OKLCh color-range, and freehand brush masks, mask inversion
 and combination, typed mask blur, and masked blending support local adjustments.
-Graphs serialize as deterministic, versioned JSON and rebind RAW sources by
-content hash when loaded. Any Image or Output node can be inspected directly
+Graphs serialize as deterministic, versioned JSON and rebind RAW or encoded
+sources by content hash when loaded. Any Image or Output node can be inspected directly
 with bounded GPU histograms, waveform and vectorscope reductions, clipping and
 percentiles, normalized patch statistics, and typed mask coverage summaries.
 

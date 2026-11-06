@@ -2,7 +2,7 @@
 
 Updated: 2026-11-06
 Branch: `rewrite/rust-core`
-Latest feature commit: `feat: add large-image tiled execution` (pending B06 commit).
+Latest feature commit: `feat: add encoded image ingestion` (this commit).
 
 ## Objective
 
@@ -17,6 +17,29 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 
 ## Current State
 
+- B07 adds content-based encoded-image ingestion for camera RAW, JPEG, PNG, and
+  TIFF. Extension names are not authoritative. JPEG and PNG dispatch directly
+  from their signatures; TIFF first goes through rawler and falls back to the
+  encoded decoder only after rawler reports an unsupported format and structural
+  scanning finds no CR2, DNG/CFA, SubIFD, or other camera-RAW markers.
+- B07 decodes 8-bit and 16-bit grayscale, grayscale-alpha, RGB, and RGBA encoded
+  layouts into normalized straight-alpha scene-linear Rec.2020 RGBA32Float.
+  Embedded sRGB and Display P3 matrix-shaper ICC profiles are accepted when the
+  transfer curve matches sRGB; other profiles raise
+  `UnsupportedProfileError`. Untagged JPEG and PNG use their sRGB convention,
+  while untagged TIFF is rejected instead of guessed.
+- Encoded EXIF orientation is applied before graph execution while the original
+  value remains in `Photo.orientation`. TIFF associated alpha is
+  unpremultiplied before transfer decoding. PNG `gAMA`/`cHRM` metadata is
+  validated when no ICC profile is present, and APNG is rejected explicitly.
+- Encoded input limits are 1 GiB per compressed file, 2 GiB per normalized
+  RGBA32Float image, and the `image` decoder's 512 MiB intermediate allocation
+  limit. Violations raise `DecodeLimitError`. HEIF/AVIF and floating-point
+  encoded containers raise `UnsupportedFormatError`.
+- `Photo` now exposes `color_profile`, `camera_profile`, optional
+  `camera_make`/`camera_model`, format, decoder, orientation, and content hash.
+  Encoded sources participate in the same graph persistence and cache identity
+  contract as RAW without claiming camera-profile metadata.
 - B06 unifies preview and full-resolution work under one `RenderPlan` and
   `RenderSchedule`. Planning uses definition dimensions, reachable nodes,
   recursively accumulated pixel halos, adapter texture and dispatch limits, and
@@ -214,7 +237,7 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 ## Next Batch
 
 The authoritative execution queue is [PLAN.md](PLAN.md). The next batch is
-`B07: Encoded input and ICC handling`.
+`B08: LUTs, color transforms, and compositing`.
 
 ## Verification
 
@@ -232,6 +255,27 @@ uv run pytest -q
 
 Latest batch verification:
 
+- B07 passes `cargo fmt --all -- --check`, Clippy with `-D warnings`, 103 Rust
+  tests, Ruff check/format, release `maturin develop`, and 39 Python tests on
+  Apple M4 Pro/Metal.
+- Linux current-tree acceptance passes in the Debian/lavapipe container: 103
+  Rust tests, 39 Python tests, wheel build and install, Vulkan smoke, and
+  Linux-vs-wheel conformance with `max_delta=0` for normal sRGB, Display P3, and
+  quantization-boundary outputs. The verified adapter is
+  `llvmpipe (LLVM 15.0.6, 128 bits)` through Vulkan, Mesa 22.3.6.
+- B07 synthetic tests cover content/extension conflicts, 16-bit precision,
+  grayscale replication, straight alpha, TIFF associated alpha, embedded sRGB
+  and Display P3 ICC, unsupported ICC rejection, orientation, PNG
+  `gAMA`/`cHRM` validation, APNG rejection, camera-RAW TIFF markers, and
+  `Photo::open` TIFF fallback after rawler rejects a tagged ordinary TIFF.
+- B07 real-file acceptance opened a 7008x4672 Sony JPEG as `JPEG` through
+  `image 0.25.10` with sRGB color and rendered an 800x533 Display P3 preview. A
+  3072x4608 Sony ARW opened through `rawler 0.8.0`, retained orientation 6 and
+  camera identity, reported scene-linear Rec.2020, and rendered a 533x800
+  Display P3 preview. A Sony HIF raised `UnsupportedFormatError`.
+- Synthetic Display P3 PNG, JPEG, and TIFF fixtures were all recognized as
+  `display-p3`, and a Display P3 TIFF carrying camera make/model tags was
+  decoded as an ordinary tagged TIFF rather than a camera RAW.
 - B06 passes `cargo fmt --all -- --check`, Clippy with `-D warnings`, 94 Rust
   tests, Ruff check/format, release `maturin develop`, an import smoke test, and
   37 Python tests on Apple M4 Pro/Metal.

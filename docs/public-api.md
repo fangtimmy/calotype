@@ -124,6 +124,11 @@ photo = engine.open(path)
 Opening performs format detection and may decode the file eagerly or prepare a
 lazy source. The distinction is private; callers see one `Photo` handle.
 
+The current supported input set is camera RAW formats supplied by rawler `0.8.0`
+plus 8-bit or 16-bit JPEG, PNG, and TIFF. Content determines the decoder; file
+extensions are not authoritative. HEIF/AVIF and floating-point encoded images
+raise `UnsupportedFormatError` until supported.
+
 The API accepts path-like objects and returns a source object with metadata:
 
 ```python
@@ -138,6 +143,29 @@ photo.metadata
 
 Metadata is read-only. Fields vary by input format; unsupported values are
 explicitly `None`, not fabricated defaults.
+
+| Field | Meaning |
+| --- | --- |
+| `format` | Content-detected format name such as `ARW`, `JPEG`, `PNG`, or `TIFF` |
+| `decoder` | Decoder name and pinned version |
+| `color_profile` | `srgb`, `display-p3`, or `linear-rec2020` after input normalization |
+| `camera_profile` | Camera-profile identifier for RAW, otherwise `None` |
+| `camera_make`, `camera_model` | Camera identity for RAW, otherwise `None` |
+| `lens_model` | Lens metadata when provided by the source |
+| `orientation` | Original EXIF orientation value before upright rendering |
+
+Encoded images cannot use camera identity as a color profile. Their source
+identity records the accepted embedded profile or the format's documented
+untagged convention.
+
+Decode failures use stable Python exception classes:
+
+| Exception | Meaning |
+| --- | --- |
+| `DecodeError` | Input could not be read or decoded |
+| `DecodeLimitError` | Decoder allocation limit was exceeded |
+| `UnsupportedFormatError` | Container, layout, or feature is not supported |
+| `UnsupportedProfileError` | ICC profile is invalid or outside the supported subset |
 
 `photo.source_hash` is `sha256:<hex>` over the exact file bytes supplied to the
 decoder. It is the persistent source identity used by graph documents, not a

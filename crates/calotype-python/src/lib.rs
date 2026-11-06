@@ -32,6 +32,30 @@ pyo3::create_exception!(
 );
 pyo3::create_exception!(
     _native,
+    DecodeError,
+    PyRuntimeError,
+    "The input file could not be decoded."
+);
+pyo3::create_exception!(
+    _native,
+    DecodeLimitError,
+    DecodeError,
+    "The input file exceeds the decoder's allocation limits."
+);
+pyo3::create_exception!(
+    _native,
+    UnsupportedFormatError,
+    DecodeError,
+    "The input file format is unsupported or ambiguous."
+);
+pyo3::create_exception!(
+    _native,
+    UnsupportedProfileError,
+    DecodeError,
+    "The embedded input color profile is unsupported."
+);
+pyo3::create_exception!(
+    _native,
     GraphError,
     PyValueError,
     "A graph document or source binding is invalid."
@@ -959,12 +983,22 @@ impl Photo {
     }
 
     #[getter]
-    fn camera_make(&self) -> &str {
+    fn color_profile(&self) -> &str {
+        self.inner.color_profile()
+    }
+
+    #[getter]
+    fn camera_profile(&self) -> Option<&str> {
+        self.inner.camera_profile()
+    }
+
+    #[getter]
+    fn camera_make(&self) -> Option<&str> {
         self.inner.camera_make()
     }
 
     #[getter]
-    fn camera_model(&self) -> &str {
+    fn camera_model(&self) -> Option<&str> {
         self.inner.camera_model()
     }
 
@@ -988,14 +1022,19 @@ impl Photo {
                 self.inner.source_hash().to_string(),
             ),
             (
-                "camera_make".to_string(),
-                self.inner.camera_make().to_string(),
-            ),
-            (
-                "camera_model".to_string(),
-                self.inner.camera_model().to_string(),
+                "color_profile".to_string(),
+                self.inner.color_profile().to_string(),
             ),
         ]);
+        if let Some(camera_profile) = self.inner.camera_profile() {
+            metadata.insert("camera_profile".to_string(), camera_profile.to_string());
+        }
+        if let Some(camera_make) = self.inner.camera_make() {
+            metadata.insert("camera_make".to_string(), camera_make.to_string());
+        }
+        if let Some(camera_model) = self.inner.camera_model() {
+            metadata.insert("camera_model".to_string(), camera_model.to_string());
+        }
         if let Some(lens_model) = self.inner.lens_model() {
             metadata.insert("lens_model".to_string(), lens_model.to_string());
         }
@@ -1006,14 +1045,21 @@ impl Photo {
     }
 
     fn __repr__(&self) -> String {
-        format!(
-            "<calotype.Photo format={} camera={} {} size={}x{}>",
-            self.inner.format(),
-            self.inner.camera_make(),
-            self.inner.camera_model(),
-            self.inner.width(),
-            self.inner.height()
-        )
+        match (self.inner.camera_make(), self.inner.camera_model()) {
+            (Some(make), Some(model)) => format!(
+                "<calotype.Photo format={} camera={make} {model} size={}x{}>",
+                self.inner.format(),
+                self.inner.width(),
+                self.inner.height()
+            ),
+            _ => format!(
+                "<calotype.Photo format={} profile={} size={}x{}>",
+                self.inner.format(),
+                self.inner.color_profile(),
+                self.inner.width(),
+                self.inner.height()
+            ),
+        }
     }
 }
 
@@ -1655,6 +1701,19 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
         "ImageTooLargeError",
         module.py().get_type::<ImageTooLargeError>(),
     )?;
+    module.add("DecodeError", module.py().get_type::<DecodeError>())?;
+    module.add(
+        "DecodeLimitError",
+        module.py().get_type::<DecodeLimitError>(),
+    )?;
+    module.add(
+        "UnsupportedFormatError",
+        module.py().get_type::<UnsupportedFormatError>(),
+    )?;
+    module.add(
+        "UnsupportedProfileError",
+        module.py().get_type::<UnsupportedProfileError>(),
+    )?;
     module.add("GraphError", module.py().get_type::<GraphError>())?;
     module.add("AnalysisError", module.py().get_type::<AnalysisError>())?;
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
@@ -1665,6 +1724,14 @@ fn to_runtime_error(error: calotype_core::Error) -> PyErr {
     match &error {
         calotype_core::Error::Capability(_) => CapabilityError::new_err(error.to_string()),
         calotype_core::Error::ImageTooLarge(_) => ImageTooLargeError::new_err(error.to_string()),
+        calotype_core::Error::Decode(_) => DecodeError::new_err(error.to_string()),
+        calotype_core::Error::DecodeLimit(_) => DecodeLimitError::new_err(error.to_string()),
+        calotype_core::Error::UnsupportedFormat(_) => {
+            UnsupportedFormatError::new_err(error.to_string())
+        }
+        calotype_core::Error::UnsupportedProfile(_) => {
+            UnsupportedProfileError::new_err(error.to_string())
+        }
         _ => PyRuntimeError::new_err(error.to_string()),
     }
 }

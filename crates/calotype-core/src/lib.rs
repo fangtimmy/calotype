@@ -1,6 +1,7 @@
 //! Core graph evaluation and GPU rendering.
 
 mod color;
+mod encoded;
 mod error;
 mod graph;
 mod graph_schema;

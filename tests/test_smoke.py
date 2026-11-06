@@ -2,11 +2,51 @@ import copy
 import importlib.util
 import json
 import math
+import struct
+import zlib
 from pathlib import Path
 
 import calotype as ct
 import numpy as np
 import pytest
+
+
+def _png_chunk(kind: bytes, data: bytes) -> bytes:
+    return (
+        struct.pack(">I", len(data))
+        + kind
+        + data
+        + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    )
+
+
+def _png(
+    width: int,
+    height: int,
+    rows: list[bytes],
+    *,
+    bit_depth: int = 8,
+    color_type: int = 6,
+    icc: bytes | None = None,
+    chromaticities: tuple[int, ...] | None = None,
+) -> bytes:
+    channels = {0: 1, 2: 3, 4: 2, 6: 4}[color_type]
+    row_size = width * channels * (bit_depth // 8)
+    assert len(rows) == height and all(len(row) == row_size for row in rows)
+    payload = b"".join(b"\0" + row for row in rows)
+    chunks = [
+        b"\x89PNG\r\n\x1a\n",
+        _png_chunk(
+            b"IHDR",
+            struct.pack(">IIBBBBB", width, height, bit_depth, color_type, 0, 0, 0),
+        ),
+    ]
+    if icc is not None:
+        chunks.append(_png_chunk(b"iCCP", b"profile\0\0" + zlib.compress(icc)))
+    if chromaticities is not None:
+        chunks.append(_png_chunk(b"cHRM", struct.pack(">8I", *chromaticities)))
+    chunks.extend([_png_chunk(b"IDAT", zlib.compress(payload)), _png_chunk(b"IEND", b"")])
+    return b"".join(chunks)
 
 
 def test_synthetic_render_and_save(tmp_path: Path) -> None:
@@ -34,6 +74,75 @@ def test_synthetic_render_and_save(tmp_path: Path) -> None:
         assert (diagnostics.tile_width, diagnostics.tile_height) == (160, 100)
         assert path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
         assert b"iCCP" in path.read_bytes()
+
+
+def test_encoded_png_is_detected_by_content_and_round_trips(tmp_path: Path) -> None:
+    path = tmp_path / "renamed.ARW"
+    path.write_bytes(
+        _png(
+            2,
+            1,
+            [bytes([12, 40, 120, 255, 240, 180, 20, 96])],
+        )
+    )
+
+    with ct.Engine(memory_budget_mb=4) as engine:
+        photo = engine.open(path)
+        assert (photo.width, photo.height) == (2, 1)
+        assert photo.format == "PNG"
+        assert photo.decoder == "image 0.25.10"
+        assert photo.color_profile == "srgb"
+        assert photo.camera_profile is None
+        assert photo.camera_make is None
+        assert photo.camera_model is None
+        assert photo.orientation is None
+        assert photo.source_hash.startswith("sha256:")
+        assert path.name not in photo.metadata.values()
+
+        graph = ct.Graph()
+        output = graph.output(graph.source(photo))
+        result = engine.render(output)
+        pixels = result.to_numpy()
+        assert pixels.shape == (1, 2, 3)
+        assert np.max(np.abs(pixels.astype(int) - np.array([[[12, 40, 120], [240, 180, 20]]]))) <= 1
+
+        reopened = ct.Graph.from_json(graph.to_json(), sources=[photo])
+        assert np.array_equal(engine.render(reopened.output_handle("main")).to_numpy(), pixels)
+
+
+def test_encoded_grayscale_and_unsupported_profiles_are_typed(tmp_path: Path) -> None:
+    gray_path = tmp_path / "gray.png"
+    gray_path.write_bytes(_png(1, 1, [bytes([128])], color_type=0))
+    with ct.Engine() as engine:
+        photo = engine.open(gray_path)
+        assert photo.color_profile == "srgb"
+        graph = ct.Graph()
+        result = engine.render(graph.output(graph.source(photo)))
+        assert np.max(np.abs(result.to_numpy().astype(int) - 128)) <= 1
+
+    bad_profile = tmp_path / "bad-profile.png"
+    bad_profile.write_bytes(_png(1, 1, [bytes([1, 2, 3, 255])], icc=b"not-an-icc"))
+    with (
+        ct.Engine() as engine,
+        pytest.raises(ct.UnsupportedProfileError, match="invalid ICC profile"),
+    ):
+        engine.open(bad_profile)
+
+    p3_chromaticities = (31_270, 32_900, 68_000, 32_000, 26_500, 69_000, 15_000, 6_000)
+    chromaticity_only_p3 = tmp_path / "chromaticity-only-p3.png"
+    chromaticity_only_p3.write_bytes(
+        _png(1, 1, [bytes([1, 2, 3, 255])], chromaticities=p3_chromaticities)
+    )
+    with (
+        ct.Engine() as engine,
+        pytest.raises(ct.UnsupportedProfileError, match="non-sRGB chromaticities"),
+    ):
+        engine.open(chromaticity_only_p3)
+
+    unsupported = tmp_path / "photo.heic"
+    unsupported.write_bytes(b"\0\0\0\x18ftypheic\0\0\0\0mif1heic" + b"\0" * 12)
+    with ct.Engine() as engine, pytest.raises(ct.UnsupportedFormatError, match="HEIF"):
+        engine.open(unsupported)
 
 
 def test_render_diagnostics_identify_no_resampling_for_full_resolution() -> None:
@@ -750,15 +859,12 @@ def test_log_tone_curve_preserves_identity_and_alters_tonality(tmp_path: Path) -
         )
         curved = graph.output(curved)
 
-        neutral_path = tmp_path / "neutral.png"
-        identity_path = tmp_path / "identity.png"
-        curved_path = tmp_path / "curved.png"
-        engine.render(neutral, long_edge=120).save(neutral_path)
-        engine.render(identity, long_edge=120).save(identity_path)
-        engine.render(curved, long_edge=120).save(curved_path)
+        neutral_pixels = engine.render(neutral, long_edge=120).to_numpy(max_edge=120)
+        identity_pixels = engine.render(identity, long_edge=120).to_numpy(max_edge=120)
+        curved_pixels = engine.render(curved, long_edge=120).to_numpy(max_edge=120)
 
-        assert identity_path.read_bytes() == neutral_path.read_bytes()
-        assert curved_path.read_bytes() != neutral_path.read_bytes()
+        assert np.array_equal(identity_pixels, neutral_pixels)
+        assert not np.array_equal(curved_pixels, neutral_pixels)
 
 
 def test_black_white_point_identity_and_endpoint_mapping() -> None:
@@ -1030,15 +1136,12 @@ def test_selective_color_preserves_identity_and_alters_selected_hue(tmp_path: Pa
         )
         adjusted = graph.output(adjusted)
 
-        neutral_path = tmp_path / "neutral.png"
-        identity_path = tmp_path / "identity.png"
-        adjusted_path = tmp_path / "adjusted.png"
-        engine.render(neutral, long_edge=120).save(neutral_path)
-        engine.render(identity, long_edge=120).save(identity_path)
-        engine.render(adjusted, long_edge=120).save(adjusted_path)
+        neutral_pixels = engine.render(neutral, long_edge=120).to_numpy(max_edge=120)
+        identity_pixels = engine.render(identity, long_edge=120).to_numpy(max_edge=120)
+        adjusted_pixels = engine.render(adjusted, long_edge=120).to_numpy(max_edge=120)
 
-        assert identity_path.read_bytes() == neutral_path.read_bytes()
-        assert adjusted_path.read_bytes() != neutral_path.read_bytes()
+        assert np.array_equal(identity_pixels, neutral_pixels)
+        assert not np.array_equal(adjusted_pixels, neutral_pixels)
 
 
 def test_color_range_mask_and_inversion_blend_selected_colors() -> None:
@@ -1126,7 +1229,7 @@ def test_closed_engine_cannot_render() -> None:
 def test_open_missing_file_reports_decode_error(tmp_path: Path) -> None:
     with (
         ct.Engine() as engine,
-        pytest.raises(RuntimeError, match="failed to open RAW file"),
+        pytest.raises(ct.DecodeError, match="failed to read image file"),
     ):
         engine.open(tmp_path / "missing.arw")
 

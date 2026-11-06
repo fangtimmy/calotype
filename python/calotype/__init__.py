@@ -4,6 +4,8 @@ from ._native import (
     BrushStroke,
     Capabilities,
     CapabilityError,
+    DecodeError,
+    DecodeLimitError,
     Engine,
     Graph,
     GraphError,
@@ -17,6 +19,8 @@ from ._native import (
     RenderDiagnostics,
     RenderResult,
     Statistics,
+    UnsupportedFormatError,
+    UnsupportedProfileError,
 )
 
 __all__ = [
@@ -25,6 +29,8 @@ __all__ = [
     "BrushStroke",
     "Capabilities",
     "CapabilityError",
+    "DecodeError",
+    "DecodeLimitError",
     "Engine",
     "Graph",
     "GraphError",
@@ -38,4 +44,6 @@ __all__ = [
     "RenderDiagnostics",
     "RenderResult",
     "Statistics",
+    "UnsupportedFormatError",
+    "UnsupportedProfileError",
 ]

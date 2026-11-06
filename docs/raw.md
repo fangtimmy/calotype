@@ -18,7 +18,13 @@ APIs or core branches.
 
 ## 2. Format detection
 
-Detection is based on file content and decoder probes, not extension alone.
+Detection is based on file content and decoder probes, not extension alone. The
+current implementation reads the leading bytes, dispatches JPEG and PNG through
+the encoded decoder, probes all other candidates with rawler, and falls back to
+the encoded TIFF path only after inspecting the TIFF structure for camera-RAW
+markers. DNG/CFA/SubIFD metadata and the CR2 header make fallback
+non-destructive: a recognized or structurally raw TIFF never exposes an
+embedded preview as the full decoded image.
 
 The order is:
 
@@ -29,6 +35,16 @@ The order is:
 
 Renaming a TIFF to `.ARW` or a JPEG to `.DNG` must not automatically select a
 camera-specific interpretation.
+
+The initial format set is:
+
+- Camera RAW formats supported by rawler `0.8.0`.
+- 8-bit and 16-bit JPEG, PNG, and TIFF without floating-point samples.
+- Grayscale, grayscale-alpha, RGB, and RGBA encoded layouts.
+
+HEIF/AVIF is detected and rejected with `UnsupportedFormatError` until a decoder
+is added. Animated PNG and floating-point encoded images are also rejected
+explicitly.
 
 ## 3. Normalized input description
 
@@ -196,6 +212,28 @@ JPEG, PNG, TIFF, and HEIF use the same normalized-input concept:
 Input capabilities vary. The SDK exposes availability rather than pretending all
 formats support all metadata.
 
+Current encoded-image behavior:
+
+- The main image is decoded. Embedded thumbnails and previews are never used as
+  substitutes.
+- JPEG and PNG without an ICC profile use the format's sRGB convention.
+- TIFF without an ICC profile is rejected instead of guessing sRGB.
+- Embedded sRGB and Display P3 ICC profiles are accepted for RGB and grayscale
+  images with the sRGB transfer curve. Other ICC profiles raise
+  `UnsupportedProfileError`.
+- PNG `cHRM` without an ICC profile is accepted only when it matches sRGB.
+  Display P3 PNG input therefore requires an embedded Display P3 ICC profile.
+- Pixels enter the graph as normalized straight-alpha scene-linear Rec.2020.
+  TIFF associated-alpha samples are unpremultiplied before transfer decoding.
+  Preview downsampling weights RGB by alpha so transparent pixels do not bleed
+  color into visible edges.
+- EXIF orientation is applied before graph execution while the original
+  orientation value remains available through `Photo.orientation`.
+- Encoded files are capped at 1 GiB compressed input and 2 GiB normalized
+  RGBA32Float working data. The `image` decoder also enforces its 512 MiB
+  intermediate allocation limit. Exceeding any limit raises
+  `DecodeLimitError`; there is no separate public decode-size configuration.
+
 ## 11. Lens correction
 
 Lens correction is optional and metadata-driven:
@@ -275,5 +313,6 @@ the generic model:
 - rawler as the only linked RAW decoder.
 - Built-in sRGB and Display P3 profile resolution.
 - Explicit failure for unsupported ICC profiles.
+- Encoded JPEG, PNG, and TIFF ingestion through the same scene-linear graph path.
 
 Adding a new decoder or profile pack must not require a graph schema change.

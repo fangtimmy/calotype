@@ -295,8 +295,8 @@ The initial implementation stack is deliberately small:
 | Native binding | PyO3, packaged with `maturin` |
 | Engine | Rust 1.89 minimum, Rust 2024 edition |
 | RAW input | rawler `0.8.0`, pinned exactly |
-| Encoded input | `image` 0.25 for the supported JPEG, PNG, and TIFF subset |
-| Color | Built-in transforms; standard ICC profiles serialized with moxcms |
+| Encoded input | `image` 0.25.10 for JPEG/PNG/TIFF; `tiff` 0.11.3 for TIFF metadata including the ICC tag |
+| Color | Built-in transforms; supported ICC profiles parsed with moxcms |
 | GPU | `wgpu` and shared WGSL |
 
 OpenColorIO, LittleCMS, a second RAW decoder, and C++ native dependencies are

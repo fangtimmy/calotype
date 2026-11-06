@@ -1,3 +1,5 @@
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 use std::{fmt, fmt::Display};
@@ -10,12 +12,14 @@ use rawler::rawsource::RawSource;
 use sha2::{Digest, Sha256};
 
 use crate::color::REC2020_TO_XYZ;
+use crate::encoded;
 use crate::source::Image;
 use crate::{Error, Result};
 
 const DECODER_NAME: &str = "rawler";
 const DECODER_VERSION: &str = "0.8.0";
-const CAMERA_PROFILE_KIND: &str = "rawler-camera-matrix";
+const MAX_ENCODED_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+pub(crate) const CAMERA_PROFILE_KIND: &str = "rawler-camera-matrix";
 
 const PRIORITY_ILLUMINANTS: [Illuminant; 8] = [
     Illuminant::D65,
@@ -37,11 +41,15 @@ pub(crate) struct SourceProfile {
 
 impl Display for SourceProfile {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "{}:{}:{}",
-            self.kind, self.camera_make, self.camera_model
-        )
+        if self.camera_make.is_empty() && self.camera_model.is_empty() {
+            formatter.write_str(&self.kind)
+        } else {
+            write!(
+                formatter,
+                "{}:{}:{}",
+                self.kind, self.camera_make, self.camera_model
+            )
+        }
     }
 }
 
@@ -55,7 +63,7 @@ pub(crate) struct SourceIdentity {
 }
 
 impl SourceIdentity {
-    fn from_metadata(
+    fn from_raw(
         content_hash: String,
         format: String,
         camera_make: String,
@@ -74,9 +82,23 @@ impl SourceIdentity {
         }
     }
 
+    fn from_encoded(content_hash: String, format: String, profile: String) -> Self {
+        Self {
+            content_hash,
+            decoder: encoded::DECODER_NAME.to_string(),
+            decoder_version: encoded::DECODER_VERSION.to_string(),
+            format,
+            profile: SourceProfile {
+                kind: profile,
+                camera_make: String::new(),
+                camera_model: String::new(),
+            },
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(image_id: u64) -> Self {
-        Self::from_metadata(
+        Self::from_raw(
             format!("sha256:{image_id:064x}"),
             "TEST".to_string(),
             "calotype".to_string(),
@@ -97,7 +119,7 @@ impl Photo {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         std::panic::catch_unwind(|| decode(path))
-            .map_err(|_| Error::decode("rawler panicked while decoding the RAW file"))?
+            .map_err(|_| Error::decode("image decoder panicked while reading the file"))?
     }
 
     pub fn width(&self) -> u32 {
@@ -113,19 +135,35 @@ impl Photo {
     }
 
     pub fn decoder(&self) -> String {
-        format!("{DECODER_NAME} {DECODER_VERSION}")
+        format!("{} {}", self.source.decoder, self.source.decoder_version)
     }
 
     pub fn source_hash(&self) -> &str {
         &self.source.content_hash
     }
 
-    pub fn camera_make(&self) -> &str {
-        &self.source.profile.camera_make
+    pub fn color_profile(&self) -> &str {
+        match self.source.profile.kind.as_str() {
+            "builtin-srgb" | "embedded-icc-srgb" => "srgb",
+            "embedded-icc-display-p3" => "display-p3",
+            CAMERA_PROFILE_KIND => "linear-rec2020",
+            _ => "unknown",
+        }
     }
 
-    pub fn camera_model(&self) -> &str {
-        &self.source.profile.camera_model
+    pub fn camera_profile(&self) -> Option<&str> {
+        (self.source.profile.kind == CAMERA_PROFILE_KIND)
+            .then_some(self.source.profile.kind.as_str())
+    }
+
+    pub fn camera_make(&self) -> Option<&str> {
+        (!self.source.profile.camera_make.is_empty())
+            .then_some(self.source.profile.camera_make.as_str())
+    }
+
+    pub fn camera_model(&self) -> Option<&str> {
+        (!self.source.profile.camera_model.is_empty())
+            .then_some(self.source.profile.camera_model.as_str())
     }
 
     pub fn lens_model(&self) -> Option<&str> {
@@ -144,11 +182,26 @@ impl Photo {
         &self.source
     }
 
+    pub(crate) fn from_encoded(
+        image: Image,
+        content_hash: String,
+        format: String,
+        profile: String,
+        orientation: Option<u16>,
+    ) -> Self {
+        Self {
+            image: Arc::new(image),
+            source: SourceIdentity::from_encoded(content_hash, format, profile),
+            lens_model: None,
+            orientation,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(image: Image, content_hash: &str) -> Self {
         Self {
             image: Arc::new(image),
-            source: SourceIdentity::from_metadata(
+            source: SourceIdentity::from_raw(
                 content_hash.to_string(),
                 "TEST".to_string(),
                 "calotype".to_string(),
@@ -175,20 +228,154 @@ fn content_hash(bytes: &[u8]) -> String {
 }
 
 fn decode(path: &Path) -> Result<Photo> {
+    let prefix = read_prefix(path)?;
+    let encoded_format = image::guess_format(&prefix).ok();
+
+    if matches!(
+        encoded_format,
+        Some(image::ImageFormat::Jpeg | image::ImageFormat::Png)
+    ) {
+        let bytes = read_bytes(path)?;
+        let digest = content_hash(&bytes);
+        return encoded::decode(&bytes, digest, encoded_format.expect("format was matched"));
+    }
+
+    if matches!(
+        encoded_format,
+        Some(image::ImageFormat::Avif | image::ImageFormat::OpenExr)
+    ) || is_heif(&prefix)
+    {
+        return Err(Error::unsupported_format(
+            "HEIF/AVIF and floating-point container input are not supported",
+        ));
+    }
+
     let source = RawSource::new(path).map_err(|error| {
         Error::decode(format!(
-            "failed to open RAW file {}: {error}",
+            "failed to open image file {}: {error}",
             path.display()
         ))
     })?;
     let digest = content_hash(source.buf());
-    let decoder = rawler::get_decoder(&source).map_err(rawler_error)?;
+    match decode_raw(&source, digest) {
+        Ok(photo) => Ok(photo),
+        Err(raw_error @ Error::UnsupportedFormat(_))
+            if encoded_format == Some(image::ImageFormat::Tiff) =>
+        {
+            let bytes = read_bytes(path)?;
+            if is_camera_raw_tiff(&bytes) {
+                Err(raw_error)
+            } else {
+                encoded::decode(&bytes, content_hash(&bytes), image::ImageFormat::Tiff)
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn read_prefix(path: &Path) -> Result<Vec<u8>> {
+    let mut file = File::open(path).map_err(|error| {
+        Error::decode(format!(
+            "failed to read image file {}: {error}",
+            path.display()
+        ))
+    })?;
+    let mut prefix = vec![0; 32];
+    let length = file.read(&mut prefix).map_err(|error| {
+        Error::decode(format!(
+            "failed to read image file {}: {error}",
+            path.display()
+        ))
+    })?;
+    prefix.truncate(length);
+    Ok(prefix)
+}
+
+fn read_bytes(path: &Path) -> Result<Vec<u8>> {
+    let length = std::fs::metadata(path)
+        .map_err(|error| {
+            Error::decode(format!(
+                "failed to read image file {}: {error}",
+                path.display()
+            ))
+        })?
+        .len();
+    if length > MAX_ENCODED_FILE_BYTES {
+        return Err(Error::decode_limit(format!(
+            "encoded input is {length} bytes; limit is {MAX_ENCODED_FILE_BYTES}"
+        )));
+    }
+    std::fs::read(path).map_err(|error| {
+        Error::decode(format!(
+            "failed to read image file {}: {error}",
+            path.display()
+        ))
+    })
+}
+
+fn is_camera_raw_tiff(bytes: &[u8]) -> bool {
+    if bytes.get(8..10) == Some(b"CR") {
+        return true;
+    }
+    let Some(header) = bytes.get(..8) else {
+        return false;
+    };
+    let little_endian = match &header[..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return false,
+    };
+    let read_u16 = |bytes: &[u8], offset: usize| -> Option<u16> {
+        let value: [u8; 2] = bytes.get(offset..offset + 2)?.try_into().ok()?;
+        Some(if little_endian {
+            u16::from_le_bytes(value)
+        } else {
+            u16::from_be_bytes(value)
+        })
+    };
+    let read_u32 = |bytes: &[u8], offset: usize| -> Option<u32> {
+        let value: [u8; 4] = bytes.get(offset..offset + 4)?.try_into().ok()?;
+        Some(if little_endian {
+            u32::from_le_bytes(value)
+        } else {
+            u32::from_be_bytes(value)
+        })
+    };
+    if read_u16(bytes, 2) != Some(42) {
+        return false;
+    }
+    let Some(ifd) = read_u32(bytes, 4).map(|offset| offset as usize) else {
+        return false;
+    };
+    let Some(entries) = read_u16(bytes, ifd) else {
+        return false;
+    };
+    for index in 0..entries {
+        let entry = ifd + 2 + usize::from(index) * 12;
+        let Some(tag) = read_u16(bytes, entry) else {
+            return false;
+        };
+        if matches!(
+            tag,
+            330 | 33_421 | 33_422 | 50_706 | 50_707 | 50_708 | 50_717 | 50_721 | 50_722
+        ) {
+            return true;
+        }
+        if tag == 262 && read_u16(bytes, entry + 8) == Some(32_803) {
+            return true;
+        }
+    }
+    false
+}
+
+fn decode_raw(source: &RawSource, digest: String) -> Result<Photo> {
+    let decoder = rawler::get_decoder(source).map_err(rawler_error)?;
     let params = RawDecodeParams::default();
     let raw = decoder
-        .raw_image(&source, &params, false)
+        .raw_image(source, &params, false)
         .map_err(rawler_error)?;
     let metadata = decoder
-        .raw_metadata(&source, &params)
+        .raw_metadata(source, &params)
         .map_err(rawler_error)?;
     let format = format!("{:?}", decoder.format_hint());
     let orientation = metadata.exif.orientation;
@@ -206,10 +393,22 @@ fn decode(path: &Path) -> Result<Photo> {
 
     Ok(Photo {
         image: Arc::new(image),
-        source: SourceIdentity::from_metadata(digest, format, metadata.make, metadata.model),
+        source: SourceIdentity::from_raw(digest, format, metadata.make, metadata.model),
         lens_model: metadata.lens.map(|lens| lens.lens_name),
         orientation,
     })
+}
+
+fn is_heif(bytes: &[u8]) -> bool {
+    let Some(header) = bytes.get(..32) else {
+        return false;
+    };
+    if &header[4..8] != b"ftyp" {
+        return false;
+    }
+    header[8..]
+        .chunks_exact(4)
+        .any(|brand| matches!(brand, b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1"))
 }
 
 fn to_working_image(raw: &RawImage, intermediate: Intermediate) -> Result<Image> {
@@ -329,10 +528,15 @@ fn dot<const N: usize>(left: &[f32; N], right: &[f32; N]) -> f32 {
 }
 
 fn rawler_error(error: rawler::RawlerError) -> Error {
-    Error::decode(format!("{DECODER_NAME}: {error}"))
+    match error {
+        error @ rawler::RawlerError::Unsupported { .. } => {
+            Error::unsupported_format(format!("{DECODER_NAME}: {error}"))
+        }
+        error => Error::decode(format!("{DECODER_NAME}: {error}")),
+    }
 }
 
-fn apply_orientation(image: Image, orientation: Option<u16>) -> Result<Image> {
+pub(crate) fn apply_orientation(image: Image, orientation: Option<u16>) -> Result<Image> {
     let orientation = match orientation {
         Some(orientation @ 2..=8) => orientation,
         _ => return Ok(image),
@@ -405,5 +609,23 @@ mod tests {
             assert_eq!((image.width(), image.height()), (width, height));
             assert_eq!(reds(&image), expected);
         }
+    }
+
+    #[test]
+    fn camera_raw_tiff_structure_is_distinct_from_an_encoded_image() {
+        fn tiff_with_tag(tag: u16) -> Vec<u8> {
+            let mut bytes = b"II*\0\x08\0\0\0\x01\0".to_vec();
+            bytes.extend_from_slice(&tag.to_le_bytes());
+            bytes.extend_from_slice(&[4, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            bytes
+        }
+
+        assert!(is_camera_raw_tiff(&tiff_with_tag(330)));
+        assert!(is_camera_raw_tiff(&tiff_with_tag(50_706)));
+        assert!(!is_camera_raw_tiff(&tiff_with_tag(256)));
+
+        let mut cr2 = b"II*\0\x08\0\0\0".to_vec();
+        cr2.extend_from_slice(b"CR\x02\0");
+        assert!(is_camera_raw_tiff(&cr2));
     }
 }

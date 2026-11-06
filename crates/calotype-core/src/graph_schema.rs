@@ -233,11 +233,27 @@ impl SourceParams {
                 "source decoder, decoder version, and format must not be empty",
             ));
         }
-        if self.profile.kind != "rawler-camera-matrix" {
-            return Err(Error::graph(format!(
-                "unsupported source profile kind {:?}",
-                self.profile.kind
-            )));
+        match self.profile.kind.as_str() {
+            "rawler-camera-matrix" => {
+                if self.profile.camera_make.is_empty() || self.profile.camera_model.is_empty() {
+                    return Err(Error::graph(
+                        "RAW source profile requires camera make and model",
+                    ));
+                }
+            }
+            "builtin-srgb" | "embedded-icc-srgb" | "embedded-icc-display-p3" => {
+                if !self.profile.camera_make.is_empty() || !self.profile.camera_model.is_empty() {
+                    return Err(Error::graph(
+                        "encoded source profile must not contain camera identity",
+                    ));
+                }
+            }
+            _ => {
+                return Err(Error::graph(format!(
+                    "unsupported source profile kind {:?}",
+                    self.profile.kind
+                )));
+            }
         }
         Ok(SourceIdentity {
             content_hash: self.content_hash,

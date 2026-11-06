@@ -131,6 +131,27 @@ before creative grading.
 - 8-bit, 16-bit, and floating-point inputs retain their declared precision and
   range metadata.
 
+The initial encoded-input implementation accepts matrix-shaper RGB and grayscale
+profiles whose transfer curve matches sRGB and whose primaries match either sRGB
+or Display P3. TIFF profile bytes are read directly from the `IccProfile` tag so
+support does not depend on a decoder's metadata convenience method. JPEG and PNG
+are treated as sRGB when they are untagged; untagged TIFF is rejected. Invalid
+or unsupported profiles raise `UnsupportedProfileError`.
+
+An untagged PNG that declares `cHRM` chromaticities is accepted only if they
+match sRGB. A non-sRGB `cHRM` requires an ICC profile rather than being silently
+misclassified.
+
+For Display P3 input, encoded channel values are decoded with the sRGB transfer
+function and converted by the Display P3 to Rec.2020 matrix. Grayscale input is
+replicated into RGB before the same transform. Straight alpha is retained and
+does not pass through a color matrix.
+
+Animated PNG, non-sRGB untagged `gAMA` or `cHRM` PNG, HEIF/AVIF, and encoded
+floating-point pixels are outside the current supported subset and fail
+explicitly. TIFF associated alpha is unpremultiplied before the transfer
+function; all graph inputs then use straight alpha.
+
 ### 3.3 Already-linear images
 
 Linear TIFF, LinearRaw DNG, and generated buffers may enter the graph directly if

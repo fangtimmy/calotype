@@ -10,6 +10,12 @@ pub enum Error {
     Analysis(String),
     #[error("decode error: {0}")]
     Decode(String),
+    #[error("decode limit exceeded: {0}")]
+    DecodeLimit(String),
+    #[error("unsupported input format: {0}")]
+    UnsupportedFormat(String),
+    #[error("unsupported input color profile: {0}")]
+    UnsupportedProfile(String),
     #[error("unsupported GPU capability: {0}")]
     Capability(String),
     #[error("image is too large for the current GPU: {0}")]
@@ -37,6 +43,18 @@ impl Error {
 
     pub(crate) fn decode(message: impl fmt::Display) -> Self {
         Self::Decode(message.to_string())
+    }
+
+    pub(crate) fn decode_limit(message: impl fmt::Display) -> Self {
+        Self::DecodeLimit(message.to_string())
+    }
+
+    pub(crate) fn unsupported_format(message: impl fmt::Display) -> Self {
+        Self::UnsupportedFormat(message.to_string())
+    }
+
+    pub(crate) fn unsupported_profile(message: impl fmt::Display) -> Self {
+        Self::UnsupportedProfile(message.to_string())
     }
 
     pub(crate) fn capability(message: impl fmt::Display) -> Self {

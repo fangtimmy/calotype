@@ -116,6 +116,20 @@ Cover:
 
 - Content-based probing.
 - Extension/content disagreement.
+- Encoded PNG detection when the extension names a RAW format.
+- JPEG, PNG, and TIFF decoding into the shared scene-linear path.
+- 8-bit and 16-bit encoded precision, grayscale replication, and straight alpha.
+- Embedded sRGB and Display P3 ICC recognition.
+- PNG `cHRM` acceptance for sRGB and explicit rejection of non-sRGB
+  chromaticities without ICC.
+- TIFF associated-alpha metadata and unpremultiplication before transfer
+  decoding.
+- Untagged JPEG/PNG conventions, untagged TIFF rejection, and unsupported or
+  malformed ICC rejection.
+- Encoded EXIF orientation and preservation of the original orientation value.
+- Animated PNG, HEIF/AVIF, and explicit decode-limit errors.
+- TIFF structural markers prevent RAW or embedded-preview fallback to the
+  encoded-image decoder.
 - Dynamic black and white levels.
 - Per-channel metadata.
 - Multiple CFA layouts where supported.
@@ -127,6 +141,11 @@ Cover:
 
 The private validation corpus may be broad, but committed fixtures must be small
 and legally distributable.
+
+Synthetic encoded fixtures are generated in tests rather than committed as
+camera-specific images. The TIFF ICC fixture is produced with the Rust encoder
+and normalized to the ICC tag's required TIFF `UNDEFINED` field type before
+decoding.
 
 The first RAW implementation is manually checked against a private camera corpus
 for metadata, orientation, visual sanity, and preview latency. Those local files

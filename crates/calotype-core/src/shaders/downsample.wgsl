@@ -33,7 +33,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let first = clamp(vec2<i32>(floor(start)), local_origin, local_end);
     let last = clamp(vec2<i32>(ceil(end)), local_origin, local_end);
 
-    var sum = vec4<f32>(0.0);
+    var rgb_sum = vec3<f32>(0.0);
+    var alpha_sum = 0.0;
+    var total_weight = 0.0;
     for (var y = first.y; y < last.y; y += 1) {
         let y_start = max(start.y, f32(y));
         let y_end = min(end.y, f32(y + 1));
@@ -42,13 +44,20 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             let x_start = max(start.x, f32(x));
             let x_end = min(end.x, f32(x + 1));
             let weight = max(0.0, x_end - x_start) * y_weight;
-            sum += textureLoad(source, vec2<i32>(x, y) - local_origin, 0) * weight;
+            let pixel = textureLoad(source, vec2<i32>(x, y) - local_origin, 0);
+            rgb_sum += pixel.rgb * pixel.a * weight;
+            alpha_sum += pixel.a * weight;
+            total_weight += weight;
         }
     }
 
-    let area = max(0.0, end.x - start.x) * max(0.0, end.y - start.y);
-    if (area > 0.0) {
-        textureStore(destination, vec2<i32>(id.xy), sum / area);
+    if (total_weight > 0.0) {
+        let alpha = alpha_sum / total_weight;
+        var rgb = vec3<f32>(0.0);
+        if (alpha_sum > 0.0) {
+            rgb = rgb_sum / alpha_sum;
+        }
+        textureStore(destination, vec2<i32>(id.xy), vec4<f32>(rgb, alpha));
     } else {
         textureStore(destination, vec2<i32>(id.xy), vec4<f32>(0.0));
     }
