@@ -9,9 +9,10 @@ mod source;
 
 pub use error::{Error, Result};
 pub use graph::{
-    BlackWhitePointSettings, ColorRangeMaskSettings, ColorSpace, ColorWheelSettings, Graph,
-    LinearGradientMaskSettings, LuminanceRangeMaskSettings, MaskCombineOp, MaskId, NodeId,
-    RadialMaskSettings, SelectiveColorSettings, ThreeWayGradeSettings,
+    BlackWhitePointSettings, BrushMaskSettings, BrushStroke, ColorRangeMaskSettings, ColorSpace,
+    ColorWheelSettings, Graph, LinearGradientMaskSettings, LuminanceRangeMaskSettings,
+    MaskCombineOp, MaskId, NodeId, RadialMaskSettings, SelectiveColorSettings,
+    ThreeWayGradeSettings,
 };
 pub use raw::Photo;
 pub use render::{AdapterInfo, Engine, Frame, FrameStats, RgbFrame};

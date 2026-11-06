@@ -6,8 +6,8 @@ through a Rust graph on `wgpu`, then exports PNG or JPEG. The grading node set i
 still intentionally small, with exposure, white balance, saturation, and contrast
 plus scene-linear black/white point, log-luminance tone curve, and OKLCh
 selective-color plus three-way color-grade nodes currently available. Typed
-luminance, geometric, and OKLCh color-range masks, mask inversion and combination,
-and masked blending support local adjustments.
+luminance, geometric, OKLCh color-range, and freehand brush masks, mask inversion
+and combination, and masked blending support local adjustments.
 
 calotype is a local, deterministic, non-destructive image color-grading engine
 designed to be driven by AI-written Python programs.

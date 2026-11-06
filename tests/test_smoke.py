@@ -136,6 +136,27 @@ def test_invalid_graph_inputs_fail_at_the_boundary() -> None:
     with pytest.raises(ValueError, match="chroma_feather"):
         graph.color_range_mask(source, hue=0.0, chroma_feather=-0.1)
 
+    with pytest.raises(ValueError, match="at least one point"):
+        graph.brush_mask(source, strokes=[ct.BrushStroke(points=[])])
+
+    with pytest.raises(ValueError, match="radius"):
+        graph.brush_mask(
+            source,
+            strokes=[ct.BrushStroke(points=[(0.5, 0.5)], radius=0.0)],
+        )
+
+    with pytest.raises(ValueError, match="hardness"):
+        graph.brush_mask(
+            source,
+            strokes=[ct.BrushStroke(points=[(0.5, 0.5)], hardness=1.1)],
+        )
+
+    with pytest.raises(ValueError, match="flow"):
+        graph.brush_mask(
+            source,
+            strokes=[ct.BrushStroke(points=[(0.5, 0.5)], flow=-0.1)],
+        )
+
     mismatched = graph.synthetic_pattern(width=16, height=12)
     mask = graph.luminance_range_mask(source)
     with pytest.raises(ValueError, match="dimensions"):
@@ -372,6 +393,62 @@ def test_geometric_masks_and_combine_blend_selected_regions() -> None:
         assert np.array_equal(multiplied[100, 160], bright[100, 160])
         assert np.array_equal(multiplied[5, 315], neutral[5, 315])
         assert repr(combined) == "<calotype.Mask>"
+
+
+def test_brush_mask_paints_erases_and_composes() -> None:
+    with ct.Engine() as engine:
+        graph = ct.Graph()
+        source = graph.synthetic_pattern(width=320, height=200)
+        adjusted = graph.exposure(source, ev=1.0)
+        paint = ct.BrushStroke(
+            points=[(0.5, 0.5)],
+            radius=0.25,
+            hardness=1.0,
+            flow=1.0,
+        )
+        erase = ct.BrushStroke(
+            points=[(0.5, 0.5)],
+            radius=0.1,
+            hardness=1.0,
+            flow=1.0,
+            erase=True,
+        )
+        painted = graph.brush_mask(source, strokes=[paint])
+        erased = graph.brush_mask(source, strokes=[paint, erase])
+        radial = graph.radial_mask(
+            source,
+            center_x=0.5,
+            center_y=0.5,
+            radius_x=0.4,
+            radius_y=0.4,
+            feather=0.0,
+        )
+        combined = graph.combine_masks(painted, radial, operation="multiply")
+
+        assert paint.points == [(0.5, 0.5)]
+        assert paint.radius == 0.25
+        assert paint.hardness == 1.0
+        assert paint.flow == 1.0
+        assert paint.erase is False
+        assert repr(paint) == (
+            "<calotype.BrushStroke points=1 radius=0.25 hardness=1 flow=1 erase=false>"
+        )
+
+        neutral = engine.render(graph.output(source)).to_numpy()
+        bright = engine.render(graph.output(adjusted)).to_numpy()
+        painted_rgb = engine.render(graph.output(graph.blend(source, adjusted, painted))).to_numpy()
+        erased_rgb = engine.render(graph.output(graph.blend(source, adjusted, erased))).to_numpy()
+        combined_rgb = engine.render(
+            graph.output(graph.blend(source, adjusted, combined))
+        ).to_numpy()
+
+        assert np.array_equal(painted_rgb[100, 160], bright[100, 160])
+        assert np.array_equal(painted_rgb[20, 20], neutral[20, 20])
+        assert np.array_equal(erased_rgb[100, 160], neutral[100, 160])
+        assert np.array_equal(erased_rgb[100, 190], bright[100, 190])
+        assert np.array_equal(erased_rgb[20, 20], neutral[20, 20])
+        assert np.array_equal(combined_rgb[100, 160], bright[100, 160])
+        assert np.array_equal(combined_rgb[20, 20], neutral[20, 20])
 
 
 def test_selective_color_preserves_identity_and_alters_selected_hue(tmp_path: Path) -> None:

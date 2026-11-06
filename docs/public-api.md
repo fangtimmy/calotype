@@ -153,6 +153,7 @@ Implemented numerical nodes currently include:
 | `graph.linear_gradient_mask(image, start_x=..., start_y=..., end_x=..., end_y=...)` | Normalized start and end coordinates | Smooth projected gradient from zero to one |
 | `graph.radial_mask(image, center_x=..., center_y=..., radius_x=..., radius_y=..., feather=...)` | Normalized center, short-edge-relative radii, feather `0..1` | Typed elliptical radial mask |
 | `graph.color_range_mask(image, hue=..., ...)` | OKLCh hue band, chroma interval, scene-linear EV interval, independent feathers | Typed color qualifier mask |
+| `graph.brush_mask(image, strokes=[...])` | Ordered `BrushStroke` values with normalized polyline points, short-edge-relative radius, hardness, flow, and erase | Typed freehand coverage mask |
 | `graph.invert_mask(mask)` | One mask | Scalar coverage inversion |
 | `graph.combine_masks(left, right, operation=...)` | Matching masks; `add`, `multiply`, or `subtract` | Clamped coverage composition |
 | `graph.blend(base, adjusted, mask)` | Two matching image branches and one matching mask | Normal blend from base to adjusted |
@@ -226,6 +227,29 @@ and combination preserve dimensions and can be chained before `blend`. The
 `invert_mask`, `combine_masks`, and `blend`; passing it as an image is rejected.
 Imported and semantic mask generators fit the same typed-port contract when
 implemented.
+
+Freehand painting uses the same typed mask port:
+
+```python
+paint = ct.BrushStroke(
+    points=[(0.25, 0.7), (0.4, 0.55), (0.62, 0.6)],
+    radius=0.08,
+    hardness=0.4,
+    flow=0.8,
+)
+erase = ct.BrushStroke(points=[(0.5, 0.6)], radius=0.04, erase=True)
+brush = graph.brush_mask(source, strokes=[paint, erase])
+```
+
+Stroke coordinates follow the upright image, with the origin at the top-left.
+Points form a round-capped polyline; `radius` is measured in shorter-image-edge
+units and must be greater than zero and at most four. `hardness=1` gives a hard
+edge, while lower values smooth the transition from `hardness * radius` to
+`radius`. `flow` scales each stroke's coverage.
+Strokes are applied in list order: paint uses source-over coverage and erase
+removes coverage, so overlapping paint strokes accumulate and later erase strokes
+can carve into earlier coverage. Empty stroke lists produce a zero mask. A brush
+mask accepts at most 256 strokes and 4096 total points.
 
 ## 7. Rendering
 

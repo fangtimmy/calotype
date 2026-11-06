@@ -12,7 +12,10 @@ use crate::color::{
     lms_to_rec2020_matrix, oklab_to_lms_matrix, rec2020_luminance_weights, rec2020_to,
     rec2020_to_lms_matrix,
 };
-use crate::graph::{ColorSpace, Graph, MAX_TONE_CURVE_POINTS, MaskCombineOp, MaskId, Node, NodeId};
+use crate::graph::{
+    BrushMaskSettings, ColorSpace, Graph, MAX_TONE_CURVE_POINTS, MaskCombineOp, MaskId, Node,
+    NodeId,
+};
 use crate::source::synthetic_pattern;
 use crate::{Error, Result};
 
@@ -233,6 +236,7 @@ struct GpuRenderer {
     linear_gradient_mask: Kernel,
     radial_mask: Kernel,
     color_range_mask: Kernel,
+    brush_mask: Kernel,
     mask_combine: Kernel,
     blend: Kernel,
     masked_exposure: Kernel,
@@ -286,6 +290,7 @@ impl GpuRenderer {
         let linear_gradient_mask = Kernel::linear_gradient_mask(&device);
         let radial_mask = Kernel::radial_mask(&device);
         let color_range_mask = Kernel::color_range_mask(&device);
+        let brush_mask = Kernel::brush_mask(&device);
         let mask_combine = Kernel::mask_combine(&device);
         let blend = Kernel::blend(&device);
         let masked_exposure = Kernel::masked_exposure(&device);
@@ -307,6 +312,7 @@ impl GpuRenderer {
             linear_gradient_mask,
             radial_mask,
             color_range_mask,
+            brush_mask,
             mask_combine,
             blend,
             masked_exposure,
@@ -514,6 +520,7 @@ impl GpuRenderer {
             | Node::LinearGradientMask { .. }
             | Node::RadialMask { .. }
             | Node::ColorRangeMask { .. }
+            | Node::BrushMask { .. }
             | Node::MaskInvert { .. }
             | Node::MaskCombine { .. } => {
                 Err(Error::render("mask node cannot be evaluated as an image"))
@@ -550,6 +557,10 @@ impl GpuRenderer {
             Node::ColorRangeMask { input, settings } => {
                 let source = self.evaluate_image(context, *input)?;
                 self.apply_color_range_mask(&source, *settings)
+            }
+            Node::BrushMask { settings, .. } => {
+                let (width, height) = context.graph.mask_dimensions(mask)?;
+                self.apply_brush_mask(width, height, settings)
             }
             Node::MaskInvert { .. } => {
                 return Err(Error::render(
@@ -1176,6 +1187,107 @@ impl GpuRenderer {
         destination
     }
 
+    fn apply_brush_mask(&self, width: u32, height: u32, settings: &BrushMaskSettings) -> GpuMask {
+        let destination = self.create_mask_texture(width, height, "brush mask");
+        let min_dimension = width.min(height) as f32;
+        let x_scale = width as f32 / min_dimension;
+        let y_scale = height as f32 / min_dimension;
+        let mut gpu_points = Vec::new();
+        let mut gpu_strokes = Vec::with_capacity(settings.strokes.len());
+
+        for stroke in &settings.strokes {
+            let point_offset = gpu_points.len() as u32;
+            let mut bbox_min = [f32::INFINITY; 2];
+            let mut bbox_max = [f32::NEG_INFINITY; 2];
+            for [x, y] in &stroke.points {
+                let point = [x * x_scale, y * y_scale];
+                bbox_min[0] = bbox_min[0].min(point[0]);
+                bbox_min[1] = bbox_min[1].min(point[1]);
+                bbox_max[0] = bbox_max[0].max(point[0]);
+                bbox_max[1] = bbox_max[1].max(point[1]);
+                gpu_points.push(point);
+            }
+            bbox_min[0] -= stroke.radius;
+            bbox_min[1] -= stroke.radius;
+            bbox_max[0] += stroke.radius;
+            bbox_max[1] += stroke.radius;
+            gpu_strokes.push(BrushStrokeData {
+                point_offset,
+                point_count: stroke.points.len() as u32,
+                radius: stroke.radius,
+                hardness: stroke.hardness,
+                flow: stroke.flow,
+                erase: u32::from(stroke.erase),
+                bbox_min,
+                bbox_max,
+            });
+        }
+
+        let params = BrushMaskParams {
+            stroke_count: gpu_strokes.len() as u32,
+            min_dimension,
+            _padding: [0; 2],
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("brush mask parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let empty_stroke = BrushStrokeData::zeroed();
+        let empty_point = [0.0f32, 0.0];
+        let stroke_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("brush mask strokes"),
+                contents: if gpu_strokes.is_empty() {
+                    bytemuck::bytes_of(&empty_stroke)
+                } else {
+                    bytemuck::cast_slice(&gpu_strokes)
+                },
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let point_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("brush mask points"),
+                contents: if gpu_points.is_empty() {
+                    bytemuck::bytes_of(&empty_point)
+                } else {
+                    bytemuck::cast_slice(&gpu_points)
+                },
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("brush mask bind group"),
+            layout: &self.brush_mask.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: param_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: stroke_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: point_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(&self.brush_mask, &bind_group, width, height, "brush mask");
+        destination
+    }
+
     fn apply_mask_combine(
         &self,
         left: &GpuMask,
@@ -1572,7 +1684,8 @@ fn count_node_references(
         Node::LuminanceRangeMask { input, .. }
         | Node::LinearGradientMask { input, .. }
         | Node::RadialMask { input, .. }
-        | Node::ColorRangeMask { input, .. } => {
+        | Node::ColorRangeMask { input, .. }
+        | Node::BrushMask { input, .. } => {
             count_node_references(graph, *input, counts)?;
         }
         Node::MaskInvert { input } => {
@@ -1807,6 +1920,25 @@ impl Kernel {
         )
     }
 
+    fn brush_mask(device: &wgpu::Device) -> Self {
+        let label = "brush mask";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                storage_texture_entry(0, wgpu::TextureFormat::R32Float),
+                uniform_entry(1),
+                storage_buffer_entry(2),
+                storage_buffer_entry(3),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            include_str!("shaders/brush_mask.wgsl"),
+            bind_group_layout,
+        )
+    }
+
     fn mask_combine(device: &wgpu::Device) -> Self {
         let label = "mask combine";
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1934,6 +2066,19 @@ fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+fn storage_buffer_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ExposureParams {
@@ -2026,6 +2171,27 @@ struct ColorRangeMaskParams {
     chroma_max: f32,
     chroma_feather: f32,
     _padding: [f32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct BrushMaskParams {
+    stroke_count: u32,
+    min_dimension: f32,
+    _padding: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct BrushStrokeData {
+    point_offset: u32,
+    point_count: u32,
+    radius: f32,
+    hardness: f32,
+    flow: f32,
+    erase: u32,
+    bbox_min: [f32; 2],
+    bbox_max: [f32; 2],
 }
 
 #[repr(C)]
@@ -2204,9 +2370,10 @@ fn extent(width: u32, height: u32) -> wgpu::Extent3d {
 mod tests {
     use super::{Engine, Frame, encode_icc_profile, srgb_decode, target_dimensions};
     use crate::{
-        BlackWhitePointSettings, ColorRangeMaskSettings, ColorSpace, ColorWheelSettings, Graph,
-        LinearGradientMaskSettings, LuminanceRangeMaskSettings, MaskCombineOp, RadialMaskSettings,
-        SelectiveColorSettings, ThreeWayGradeSettings,
+        BlackWhitePointSettings, BrushMaskSettings, BrushStroke, ColorRangeMaskSettings,
+        ColorSpace, ColorWheelSettings, Graph, LinearGradientMaskSettings,
+        LuminanceRangeMaskSettings, MaskCombineOp, RadialMaskSettings, SelectiveColorSettings,
+        ThreeWayGradeSettings,
     };
 
     #[test]
@@ -2634,6 +2801,114 @@ mod tests {
     }
 
     #[test]
+    fn brush_mask_rejects_invalid_points_and_parameters() {
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(32, 24).unwrap();
+        let valid = BrushStroke {
+            points: vec![[0.5, 0.5]],
+            radius: 0.1,
+            hardness: 0.5,
+            flow: 1.0,
+            erase: false,
+        };
+
+        assert!(
+            graph
+                .brush_mask(
+                    source,
+                    BrushMaskSettings {
+                        strokes: vec![BrushStroke {
+                            points: Vec::new(),
+                            ..valid.clone()
+                        }],
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            graph
+                .brush_mask(
+                    source,
+                    BrushMaskSettings {
+                        strokes: vec![BrushStroke {
+                            points: vec![[f32::NAN, 0.5]],
+                            ..valid.clone()
+                        }],
+                    },
+                )
+                .is_err()
+        );
+        for radius in [0.0, 4.1] {
+            assert!(
+                graph
+                    .brush_mask(
+                        source,
+                        BrushMaskSettings {
+                            strokes: vec![BrushStroke {
+                                radius,
+                                ..valid.clone()
+                            }],
+                        },
+                    )
+                    .is_err()
+            );
+        }
+        for hardness in [-0.1, 1.1] {
+            assert!(
+                graph
+                    .brush_mask(
+                        source,
+                        BrushMaskSettings {
+                            strokes: vec![BrushStroke {
+                                hardness,
+                                ..valid.clone()
+                            }],
+                        },
+                    )
+                    .is_err()
+            );
+        }
+        for flow in [-0.1, 1.1] {
+            assert!(
+                graph
+                    .brush_mask(
+                        source,
+                        BrushMaskSettings {
+                            strokes: vec![BrushStroke {
+                                flow,
+                                ..valid.clone()
+                            }],
+                        },
+                    )
+                    .is_err()
+            );
+        }
+        assert!(
+            graph
+                .brush_mask(
+                    source,
+                    BrushMaskSettings {
+                        strokes: vec![valid.clone(); 257],
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            graph
+                .brush_mask(
+                    source,
+                    BrushMaskSettings {
+                        strokes: vec![BrushStroke {
+                            points: vec![[0.5, 0.5]; 4097],
+                            ..valid
+                        }],
+                    },
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
     fn geometric_masks_follow_image_geometry_and_feather() {
         let engine = Engine::new().unwrap();
         let mut graph = Graph::new();
@@ -2716,6 +2991,238 @@ mod tests {
         assert_eq!(pixel(&radial, 300, 310), pixel(&neutral, 300, 310));
         assert_ne!(pixel(&feathered, 400, 200), pixel(&neutral, 400, 200));
         assert_ne!(pixel(&feathered, 400, 200), pixel(&adjusted, 400, 200));
+    }
+
+    #[test]
+    fn brush_mask_respects_geometry_hardness_and_erase_order() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(600, 400).unwrap();
+        let adjusted = graph.exposure(source, 1.0).unwrap();
+        let hard = graph
+            .brush_mask(
+                source,
+                BrushMaskSettings {
+                    strokes: vec![BrushStroke {
+                        points: vec![[0.5, 0.5]],
+                        radius: 0.25,
+                        hardness: 1.0,
+                        flow: 1.0,
+                        erase: false,
+                    }],
+                },
+            )
+            .unwrap();
+        let feathered = graph
+            .brush_mask(
+                source,
+                BrushMaskSettings {
+                    strokes: vec![BrushStroke {
+                        points: vec![[0.5, 0.5]],
+                        radius: 0.25,
+                        hardness: 0.8,
+                        flow: 1.0,
+                        erase: false,
+                    }],
+                },
+            )
+            .unwrap();
+        let polyline = graph
+            .brush_mask(
+                source,
+                BrushMaskSettings {
+                    strokes: vec![BrushStroke {
+                        points: vec![[0.2, 0.5], [0.8, 0.5]],
+                        radius: 0.05,
+                        hardness: 1.0,
+                        flow: 1.0,
+                        erase: false,
+                    }],
+                },
+            )
+            .unwrap();
+        let erased = graph
+            .brush_mask(
+                source,
+                BrushMaskSettings {
+                    strokes: vec![
+                        BrushStroke {
+                            points: vec![[0.5, 0.5]],
+                            radius: 4.0,
+                            hardness: 1.0,
+                            flow: 1.0,
+                            erase: false,
+                        },
+                        BrushStroke {
+                            points: vec![[0.5, 0.5]],
+                            radius: 0.2,
+                            hardness: 1.0,
+                            flow: 1.0,
+                            erase: true,
+                        },
+                    ],
+                },
+            )
+            .unwrap();
+
+        let neutral_output = graph.output(source, ColorSpace::Srgb).unwrap();
+        let adjusted_output = graph.output(adjusted, ColorSpace::Srgb).unwrap();
+        let hard_blend = graph.blend(source, adjusted, hard).unwrap();
+        let hard_output = graph.output(hard_blend, ColorSpace::Srgb).unwrap();
+        let feathered_blend = graph.blend(source, adjusted, feathered).unwrap();
+        let feathered_output = graph.output(feathered_blend, ColorSpace::Srgb).unwrap();
+        let polyline_blend = graph.blend(source, adjusted, polyline).unwrap();
+        let polyline_output = graph.output(polyline_blend, ColorSpace::Srgb).unwrap();
+        let erased_blend = graph.blend(source, adjusted, erased).unwrap();
+        let erased_output = graph.output(erased_blend, ColorSpace::Srgb).unwrap();
+
+        let neutral = engine.render(&graph, neutral_output, None).unwrap();
+        let adjusted = engine.render(&graph, adjusted_output, None).unwrap();
+        let hard = engine.render(&graph, hard_output, None).unwrap();
+        let feathered = engine.render(&graph, feathered_output, None).unwrap();
+        let polyline = engine.render(&graph, polyline_output, None).unwrap();
+        let erased = engine.render(&graph, erased_output, None).unwrap();
+
+        assert_eq!(pixel(&hard, 300, 200), pixel(&adjusted, 300, 200));
+        assert_eq!(pixel(&hard, 500, 200), pixel(&neutral, 500, 200));
+        assert_ne!(pixel(&feathered, 390, 200), pixel(&neutral, 390, 200));
+        assert_ne!(pixel(&feathered, 390, 200), pixel(&adjusted, 390, 200));
+        assert_eq!(pixel(&polyline, 300, 200), pixel(&adjusted, 300, 200));
+        assert_eq!(pixel(&polyline, 300, 230), pixel(&neutral, 300, 230));
+        assert_eq!(pixel(&erased, 300, 200), pixel(&neutral, 300, 200));
+        assert_eq!(pixel(&erased, 20, 20), pixel(&adjusted, 20, 20));
+    }
+
+    #[test]
+    fn brush_mask_flow_overlaps_and_empty_masks_compose() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(600, 400).unwrap();
+        let adjusted = graph.exposure(source, 1.0).unwrap();
+        let half_stroke = BrushStroke {
+            points: vec![[0.25, 0.1]],
+            radius: 0.2,
+            hardness: 1.0,
+            flow: 0.5,
+            erase: false,
+        };
+        let single = graph
+            .brush_mask(
+                source,
+                BrushMaskSettings {
+                    strokes: vec![half_stroke.clone()],
+                },
+            )
+            .unwrap();
+        let overlapping = graph
+            .brush_mask(
+                source,
+                BrushMaskSettings {
+                    strokes: vec![half_stroke.clone(), half_stroke],
+                },
+            )
+            .unwrap();
+        let full = graph
+            .brush_mask(
+                source,
+                BrushMaskSettings {
+                    strokes: vec![BrushStroke {
+                        points: vec![[0.25, 0.1]],
+                        radius: 0.2,
+                        hardness: 1.0,
+                        flow: 1.0,
+                        erase: false,
+                    }],
+                },
+            )
+            .unwrap();
+        let zero_flow = graph
+            .brush_mask(
+                source,
+                BrushMaskSettings {
+                    strokes: vec![BrushStroke {
+                        points: vec![[0.25, 0.1]],
+                        radius: 0.2,
+                        hardness: 1.0,
+                        flow: 0.0,
+                        erase: false,
+                    }],
+                },
+            )
+            .unwrap();
+        let empty = graph
+            .brush_mask(source, BrushMaskSettings::default())
+            .unwrap();
+
+        let neutral_output = graph.output(source, ColorSpace::Srgb).unwrap();
+        let single_blend = graph.blend(source, adjusted, single).unwrap();
+        let single_output = graph.output(single_blend, ColorSpace::Srgb).unwrap();
+        let overlapping_blend = graph.blend(source, adjusted, overlapping).unwrap();
+        let overlapping_output = graph.output(overlapping_blend, ColorSpace::Srgb).unwrap();
+        let full_blend = graph.blend(source, adjusted, full).unwrap();
+        let full_output = graph.output(full_blend, ColorSpace::Srgb).unwrap();
+        let zero_flow_blend = graph.blend(source, adjusted, zero_flow).unwrap();
+        let zero_flow_output = graph.output(zero_flow_blend, ColorSpace::Srgb).unwrap();
+        let empty_blend = graph.blend(source, adjusted, empty).unwrap();
+        let empty_output = graph.output(empty_blend, ColorSpace::Srgb).unwrap();
+
+        let neutral = engine.render(&graph, neutral_output, None).unwrap();
+        let single = engine.render(&graph, single_output, None).unwrap();
+        let overlapping = engine.render(&graph, overlapping_output, None).unwrap();
+        let full = engine.render(&graph, full_output, None).unwrap();
+        let zero_flow = engine.render(&graph, zero_flow_output, None).unwrap();
+        let empty = engine.render(&graph, empty_output, None).unwrap();
+
+        let single_value = channel_sum(pixel(&single, 150, 40));
+        let overlapping_value = channel_sum(pixel(&overlapping, 150, 40));
+        let full_value = channel_sum(pixel(&full, 150, 40));
+        assert!(single_value < overlapping_value);
+        assert!(overlapping_value < full_value);
+        assert_eq!(zero_flow.pixels, neutral.pixels);
+        assert_eq!(empty.pixels, neutral.pixels);
+    }
+
+    #[test]
+    fn single_point_hard_brush_matches_equivalent_radial_mask() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(600, 400).unwrap();
+        let adjusted = graph.exposure(source, 1.0).unwrap();
+        let brush = graph
+            .brush_mask(
+                source,
+                BrushMaskSettings {
+                    strokes: vec![BrushStroke {
+                        points: vec![[0.43, 0.57]],
+                        radius: 0.23,
+                        hardness: 1.0,
+                        flow: 1.0,
+                        erase: false,
+                    }],
+                },
+            )
+            .unwrap();
+        let radial = graph
+            .radial_mask(
+                source,
+                RadialMaskSettings {
+                    center_x: 0.43,
+                    center_y: 0.57,
+                    radius_x: 0.23,
+                    radius_y: 0.23,
+                    feather: 0.0,
+                },
+            )
+            .unwrap();
+
+        let brush_blend = graph.blend(source, adjusted, brush).unwrap();
+        let brush_output = graph.output(brush_blend, ColorSpace::Srgb).unwrap();
+        let radial_blend = graph.blend(source, adjusted, radial).unwrap();
+        let radial_output = graph.output(radial_blend, ColorSpace::Srgb).unwrap();
+
+        let brush = engine.render(&graph, brush_output, None).unwrap();
+        let radial = engine.render(&graph, radial_output, None).unwrap();
+        assert_eq!(brush.pixels, radial.pixels);
     }
 
     #[test]

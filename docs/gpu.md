@@ -122,6 +122,8 @@ Typed mask resources are single-channel `R32Float` textures. Mask inversion is
 folded into its consumer rather than materialized as a separate texture, and an
 exposure blended over its own input can lower to one masked-exposure pass.
 These lowerings preserve the graph's clamp, inversion, alpha, and mix semantics.
+Brush-mask stroke metadata and points are uploaded as compact read-only storage
+buffers; WGSL evaluates their ordered coverage without a CPU mask texture.
 
 Resource aliasing and buffer/texture reuse are allowed only when lifetimes are
 proven disjoint.

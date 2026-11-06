@@ -228,6 +228,13 @@ being assigned an unstable hue. The `chroma_min..chroma_max` interval uses
 middle gray by `low_ev..high_ev` and `feather_ev`. The three weights multiply, so
 failing any one qualifier excludes the pixel.
 
+`brush_mask` stores an ordered list of polyline strokes. Each stroke uses
+upright-image normalized coordinates, a radius relative to the shorter image
+edge, a hardness transition, a flow multiplier, and an erase flag. Coverage is
+constant along the centerline and falls smoothly to zero at the radius. Strokes
+compose in order with source-over paint and destination-out erase, so overlap and
+erasure are deterministic. An empty stroke list produces zero coverage.
+
 `invert_mask` converts typed coverage `m` to `1 - m`. It remains a typed graph
 node, but its renderer lowering folds inversion into the consuming mask
 combination or blend instead of storing a separate inverted mask texture.

@@ -1,3 +1,12 @@
-from ._native import Engine, Graph, Mask, Node, Photo, RenderResult, Statistics
+from ._native import BrushStroke, Engine, Graph, Mask, Node, Photo, RenderResult, Statistics
 
-__all__ = ["Engine", "Graph", "Mask", "Node", "Photo", "RenderResult", "Statistics"]
+__all__ = [
+    "BrushStroke",
+    "Engine",
+    "Graph",
+    "Mask",
+    "Node",
+    "Photo",
+    "RenderResult",
+    "Statistics",
+]

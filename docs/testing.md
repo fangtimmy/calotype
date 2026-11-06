@@ -39,6 +39,7 @@ Cover:
 - Curve interpolation.
 - Node parameter validation.
 - Mask coordinate mapping.
+- Brush stroke geometry, feathering, overlap, and erase order.
 - Tile halo calculations.
 - Serialization and canonical hashing.
 - Error classification.

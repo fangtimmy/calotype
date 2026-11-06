@@ -5,10 +5,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use calotype_core::{
-    BlackWhitePointSettings, ColorRangeMaskSettings, ColorSpace, ColorWheelSettings,
-    Engine as CoreEngine, Frame, FrameStats, Graph as CoreGraph, LinearGradientMaskSettings,
-    LuminanceRangeMaskSettings, MaskCombineOp, MaskId, NodeId, Photo as CorePhoto,
-    RadialMaskSettings, SelectiveColorSettings, ThreeWayGradeSettings,
+    BlackWhitePointSettings, BrushMaskSettings, BrushStroke as CoreBrushStroke,
+    ColorRangeMaskSettings, ColorSpace, ColorWheelSettings, Engine as CoreEngine, Frame,
+    FrameStats, Graph as CoreGraph, LinearGradientMaskSettings, LuminanceRangeMaskSettings,
+    MaskCombineOp, MaskId, NodeId, Photo as CorePhoto, RadialMaskSettings, SelectiveColorSettings,
+    ThreeWayGradeSettings,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -95,6 +96,65 @@ impl Engine {
             inner: frame,
             stats: OnceLock::new(),
         })
+    }
+}
+
+#[pyclass(module = "calotype._native")]
+#[derive(Clone)]
+struct BrushStroke {
+    inner: CoreBrushStroke,
+}
+
+#[pymethods]
+impl BrushStroke {
+    #[new]
+    #[pyo3(signature = (points, *, radius=0.1, hardness=0.5, flow=1.0, erase=false))]
+    fn new(points: Vec<(f32, f32)>, radius: f32, hardness: f32, flow: f32, erase: bool) -> Self {
+        Self {
+            inner: CoreBrushStroke {
+                points: points.into_iter().map(|(x, y)| [x, y]).collect(),
+                radius,
+                hardness,
+                flow,
+                erase,
+            },
+        }
+    }
+
+    #[getter]
+    fn points(&self) -> Vec<(f32, f32)> {
+        self.inner.points.iter().map(|[x, y]| (*x, *y)).collect()
+    }
+
+    #[getter]
+    fn radius(&self) -> f32 {
+        self.inner.radius
+    }
+
+    #[getter]
+    fn hardness(&self) -> f32 {
+        self.inner.hardness
+    }
+
+    #[getter]
+    fn flow(&self) -> f32 {
+        self.inner.flow
+    }
+
+    #[getter]
+    fn erase(&self) -> bool {
+        self.inner.erase
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "<calotype.BrushStroke points={} radius={} hardness={} flow={} erase={}>",
+            self.inner.points.len(),
+            self.inner.radius,
+            self.inner.hardness,
+            self.inner.flow,
+            self.inner.erase
+        )
     }
 }
 
@@ -405,6 +465,29 @@ impl Graph {
                     chroma_feather,
                 },
             )
+            .map_err(to_value_error)?;
+        Ok(self.mask(id))
+    }
+
+    #[pyo3(signature = (image, *, strokes))]
+    fn brush_mask(
+        &self,
+        py: Python<'_>,
+        image: &Node,
+        strokes: Vec<Py<BrushStroke>>,
+    ) -> PyResult<Mask> {
+        self.ensure_same_graph(image)?;
+        let settings = BrushMaskSettings {
+            strokes: strokes
+                .iter()
+                .map(|stroke| stroke.borrow(py).inner.clone())
+                .collect(),
+        };
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .brush_mask(image.id, settings)
             .map_err(to_value_error)?;
         Ok(self.mask(id))
     }
@@ -768,6 +851,7 @@ impl Statistics {
 
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<BrushStroke>()?;
     module.add_class::<Engine>()?;
     module.add_class::<Graph>()?;
     module.add_class::<Mask>()?;

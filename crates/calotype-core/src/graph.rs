@@ -7,6 +7,8 @@ use crate::{Error, Result};
 
 pub type NodeId = u32;
 pub const MAX_TONE_CURVE_POINTS: usize = 16;
+pub const MAX_BRUSH_STROKES: usize = 256;
+pub const MAX_BRUSH_POINTS: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MaskId(NodeId);
@@ -81,6 +83,20 @@ pub struct ColorRangeMaskSettings {
     pub chroma_min: f32,
     pub chroma_max: f32,
     pub chroma_feather: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct BrushStroke {
+    pub points: Vec<[f32; 2]>,
+    pub radius: f32,
+    pub hardness: f32,
+    pub flow: f32,
+    pub erase: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BrushMaskSettings {
+    pub strokes: Vec<BrushStroke>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -193,6 +209,10 @@ pub(crate) enum Node {
     ColorRangeMask {
         input: NodeId,
         settings: ColorRangeMaskSettings,
+    },
+    BrushMask {
+        input: NodeId,
+        settings: BrushMaskSettings,
     },
     MaskInvert {
         input: MaskId,
@@ -371,6 +391,12 @@ impl Graph {
         Ok(MaskId(self.push(Node::ColorRangeMask { input, settings })))
     }
 
+    pub fn brush_mask(&mut self, input: NodeId, settings: BrushMaskSettings) -> Result<MaskId> {
+        self.require_image(input)?;
+        validate_brush_mask(&settings)?;
+        Ok(MaskId(self.push(Node::BrushMask { input, settings })))
+    }
+
     pub fn invert_mask(&mut self, input: MaskId) -> Result<MaskId> {
         self.mask_dimensions(input)?;
         Ok(MaskId(self.push(Node::MaskInvert { input })))
@@ -459,6 +485,7 @@ impl Graph {
             | Node::LinearGradientMask { .. }
             | Node::RadialMask { .. }
             | Node::ColorRangeMask { .. }
+            | Node::BrushMask { .. }
             | Node::MaskInvert { .. }
             | Node::MaskCombine { .. } => Err(Error::graph(format!(
                 "mask node {id} cannot be used as an image input"
@@ -474,7 +501,8 @@ impl Graph {
             Node::LuminanceRangeMask { input, .. }
             | Node::LinearGradientMask { input, .. }
             | Node::RadialMask { input, .. }
-            | Node::ColorRangeMask { input, .. } => self.image_dimensions(*input),
+            | Node::ColorRangeMask { input, .. }
+            | Node::BrushMask { input, .. } => self.image_dimensions(*input),
             Node::MaskInvert { input } => self.mask_dimensions(*input),
             Node::MaskCombine { left, .. } => self.mask_dimensions(*left),
             _ => Err(Error::graph(format!(
@@ -607,6 +635,57 @@ fn validate_color_range_mask(settings: ColorRangeMaskSettings) -> Result<()> {
         return Err(Error::graph(
             "color range mask chroma_feather must be finite and nonnegative",
         ));
+    }
+    Ok(())
+}
+
+fn validate_brush_mask(settings: &BrushMaskSettings) -> Result<()> {
+    if settings.strokes.len() > MAX_BRUSH_STROKES {
+        return Err(Error::graph(format!(
+            "brush mask supports at most {MAX_BRUSH_STROKES} strokes"
+        )));
+    }
+    let total_points: usize = settings
+        .strokes
+        .iter()
+        .map(|stroke| stroke.points.len())
+        .sum();
+    if total_points > MAX_BRUSH_POINTS {
+        return Err(Error::graph(format!(
+            "brush mask supports at most {MAX_BRUSH_POINTS} points"
+        )));
+    }
+    for (index, stroke) in settings.strokes.iter().enumerate() {
+        if stroke.points.is_empty() {
+            return Err(Error::graph(format!(
+                "brush stroke {index} must contain at least one point"
+            )));
+        }
+        if stroke
+            .points
+            .iter()
+            .flatten()
+            .any(|coordinate| !coordinate.is_finite())
+        {
+            return Err(Error::graph(format!(
+                "brush stroke {index} coordinates must be finite"
+            )));
+        }
+        if !stroke.radius.is_finite() || stroke.radius <= 0.0 || stroke.radius > 4.0 {
+            return Err(Error::graph(format!(
+                "brush stroke {index} radius must be greater than 0 and at most 4 short-edge units"
+            )));
+        }
+        if !stroke.hardness.is_finite() || !(0.0..=1.0).contains(&stroke.hardness) {
+            return Err(Error::graph(format!(
+                "brush stroke {index} hardness must be between 0 and 1"
+            )));
+        }
+        if !stroke.flow.is_finite() || !(0.0..=1.0).contains(&stroke.flow) {
+            return Err(Error::graph(format!(
+                "brush stroke {index} flow must be between 0 and 1"
+            )));
+        }
     }
     Ok(())
 }
