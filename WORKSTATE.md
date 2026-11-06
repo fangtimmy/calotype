@@ -2,7 +2,7 @@
 
 Updated: 2026-11-06
 Branch: `rewrite/rust-core`
-Latest feature commit: `feat: add GPU inspection and scopes (B04).`
+Latest feature commit: `feat: add cross-render GPU caches (B05).`
 
 ## Objective
 
@@ -17,6 +17,23 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 
 ## Current State
 
+- B05 adds a process-local, content-addressed GPU LRU cache for decoded sources,
+  Image nodes, Mask nodes, and encoded Output textures. The default budget is
+  1 GiB and is configurable through `Engine(memory_budget_mb=...)`.
+- B05 keys Image, Mask, and Output resources by recursive node hash, typed
+  resource kind, execution dimensions, mask tile schedule, cache schema, and
+  shader manifest. Decoded-source entries use source content/decoder/format/
+  profile identity independently of preview scale. Full-resolution source
+  textures are not double-counted as native-size Image entries.
+- B05 uses logical texture-payload accounting, transactional LRU eviction of
+  unpinned entries, and pins every resource used by the active render until its
+  context is dropped. Oversized entries are not retained. `Engine.render(...,
+  cache=False)` bypasses lookup and insertion through the same f32 rendering
+  path. Identity-operations such as a zero-sigma mask blur reuse the upstream
+  allocation rather than charging the same texture under two keys.
+- `RenderResult.diagnostics` now exposes cache hits, misses, evictions, current
+  usage, budget, and bypass state. `Engine.cache_used_bytes` reports live
+  accounting.
 - B04 adds `Engine.analyze(target, ...)` for any Image node, Output node, or
   typed Mask. Image nodes report unclamped scene-linear Rec.2020; Output nodes
   report quantized encoded sRGB or Display P3; masks report coverage. Results
@@ -70,15 +87,14 @@ Iterate toward a general, cross-platform professional RAW grading engine:
   Loading requires explicit `Photo` bindings and rejects missing, ambiguous, or
   decoder/profile-incompatible sources.
 - Rust exposes canonical graph bytes, canonical graph hashes, and recursive
-  node hashes for B05. No cross-render cache or invalidation behavior was added
-  in B03.
+  node hashes. B05 consumes those hashes for cross-render cache keys.
 - Implemented: RAW ingestion, white balance, exposure, saturation,
   scene-linear black/white point, log-luminance contrast, log-luminance tone
   curve, OKLCh selective color, three-way color grading, typed luminance,
   geometric, OKLCh color-range and freehand brush masks, typed mask blur,
   inversion and combination, masked blending, sRGB/Display P3 export, bounded
-  node and mask inspection, a bounded diagnostic RGB view, and a one-image
-  decoded-source cache.
+  node and mask inspection, a bounded diagnostic RGB view, and bounded
+  process-local GPU caches.
 - B01 separates graph definition dimensions from render execution dimensions.
   A preview uploads the cached decoded source once, applies an exact GPU
   area-average box filter in scene-linear RGBA, and executes every reachable
@@ -177,7 +193,7 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 ## Next Batch
 
 The authoritative execution queue is [PLAN.md](PLAN.md). The next batch is
-`B05: Cross-render caches and memory budget`. B05 has not been started.
+`B06: Large-image tiled execution`.
 
 ## Verification
 
@@ -195,6 +211,32 @@ uv run pytest -q
 
 Latest batch verification:
 
+- B05 passes `cargo fmt --all -- --check`, Clippy with `-D warnings`, 89 Rust
+  tests, Ruff check/format, release `maturin develop`, an import smoke test, and
+  37 Python tests on Apple M4 Pro. The current macOS 27 host uses Rust 1.95;
+  that rustc's release strip step emits a Mach-O string table that dyld rejects
+  as `mis-aligned LINKEDIT string pool`. The release profile now disables
+  rustc stripping so a clean source build remains loadable.
+- Linux current-tree acceptance passes in the Debian/lavapipe container: 89 Rust
+  tests, 37 Python tests, wheel build and install, GPU smoke, and Linux-vs-wheel
+  conformance. The verified adapter is `llvmpipe (LLVM 15.0.6, 128 bits)` through
+  Vulkan.
+- B05 synthetic tests prove sibling and upstream reuse, changed-leaf-only
+  recomputation, zero graph allocations on repeated encoded-output hits,
+  render-scale separation, decoded-source reuse across scales, pinned LRU
+  recency, identity-allocation reuse, bounded accounting, and byte-identical
+  output after eviction.
+- B05 real-RAW check used a generic 3072x4608 ARW through rawler 0.8.0 on Apple
+  M4 Pro/Metal at a 533x800 Display P3 preview. Cold render took `60.061 ms`;
+  the unchanged encoded-output hit took `0.612 ms` median over seven runs.
+  Reusing the cached upstream chain after changing exposure from `+0.25` to
+  `+0.70 EV` took `3.180 ms` median over seven fresh-engine runs with one hit
+  and four misses, versus `53.256 ms` bypassed. Cached, repeated, and bypassed
+  RGB bytes were identical.
+- B05 budget-pressure check used a 16 MiB budget with the same RAW at a 533x800
+  preview. Cache usage stayed at `15,350,400` bytes, below budget; alternating
+  rival outputs reported two LRU evictions on each subsequent render, and
+  cached, repeated, and bypassed RGB bytes remained identical.
 - B04 passes `cargo fmt --all -- --check`, Clippy with `-D warnings`, 73 Rust
   tests, Ruff check/format, release `maturin develop`, and 34 Python tests.
 - The macOS and Linux conformance fixture now includes a selected upstream

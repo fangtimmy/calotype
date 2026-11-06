@@ -48,13 +48,22 @@ struct Engine {
     inner: Option<CoreEngine>,
     adapter_info: BTreeMap<String, String>,
     capabilities: GpuCapabilities,
+    memory_budget_bytes: u64,
 }
 
 #[pymethods]
 impl Engine {
     #[new]
-    fn new() -> PyResult<Self> {
-        let engine = CoreEngine::new().map_err(to_runtime_error)?;
+    #[pyo3(signature = (*, memory_budget_mb=1024))]
+    fn new(memory_budget_mb: u64) -> PyResult<Self> {
+        let memory_budget_bytes = memory_budget_mb
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| PyValueError::new_err("memory_budget_mb is too large"))?;
+        if memory_budget_bytes == 0 {
+            return Err(PyValueError::new_err("memory_budget_mb must be positive"));
+        }
+        let engine =
+            CoreEngine::with_memory_budget(memory_budget_bytes).map_err(to_runtime_error)?;
         let info = engine.adapter_info();
         let capabilities = *engine.capabilities();
         let adapter_info = BTreeMap::from([
@@ -67,6 +76,7 @@ impl Engine {
             inner: Some(engine),
             adapter_info,
             capabilities,
+            memory_budget_bytes,
         })
     }
 
@@ -100,6 +110,20 @@ impl Engine {
         }
     }
 
+    #[getter]
+    fn memory_budget_bytes(&self) -> u64 {
+        self.memory_budget_bytes
+    }
+
+    #[getter]
+    fn cache_used_bytes(&self) -> PyResult<u64> {
+        Ok(self
+            .inner
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("engine is closed"))?
+            .cache_used_bytes())
+    }
+
     fn open(&self, py: Python<'_>, path: PathBuf) -> PyResult<Photo> {
         self.inner
             .as_ref()
@@ -110,12 +134,13 @@ impl Engine {
         Ok(Photo { inner: photo })
     }
 
-    #[pyo3(signature = (output, *, long_edge=None))]
+    #[pyo3(signature = (output, *, long_edge=None, cache=true))]
     fn render(
         &self,
         py: Python<'_>,
         output: &Node,
         long_edge: Option<u32>,
+        cache: bool,
     ) -> PyResult<RenderResult> {
         let engine = self
             .inner
@@ -128,7 +153,7 @@ impl Engine {
             .clone();
         let output_id = output.id;
         let frame = py
-            .detach(|| engine.render(&graph, output_id, long_edge))
+            .detach(|| engine.render_with_cache(&graph, output_id, long_edge, cache))
             .map_err(to_runtime_error)?;
         Ok(RenderResult {
             inner: frame,
@@ -1050,14 +1075,47 @@ impl RenderDiagnostics {
         self.inner.resampling_policy.name()
     }
 
+    #[getter]
+    fn cache_hits(&self) -> u32 {
+        self.inner.cache_hits
+    }
+
+    #[getter]
+    fn cache_misses(&self) -> u32 {
+        self.inner.cache_misses
+    }
+
+    #[getter]
+    fn cache_evictions(&self) -> u64 {
+        self.inner.cache_evictions
+    }
+
+    #[getter]
+    fn cache_used_bytes(&self) -> u64 {
+        self.inner.cache_used_bytes
+    }
+
+    #[getter]
+    fn cache_budget_bytes(&self) -> u64 {
+        self.inner.cache_budget_bytes
+    }
+
+    #[getter]
+    fn cache_bypassed(&self) -> bool {
+        self.inner.cache_bypassed
+    }
+
     fn __repr__(&self) -> String {
         format!(
-            "<calotype.RenderDiagnostics definition={}x{} execution={}x{} resampling={}>",
+            "<calotype.RenderDiagnostics definition={}x{} execution={}x{} resampling={} cache_hits={} cache_misses={} cache_used_bytes={}>",
             self.inner.definition_width,
             self.inner.definition_height,
             self.inner.execution_width,
             self.inner.execution_height,
-            self.inner.resampling_policy.name()
+            self.inner.resampling_policy.name(),
+            self.inner.cache_hits,
+            self.inner.cache_misses,
+            self.inner.cache_used_bytes
         )
     }
 }

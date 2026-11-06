@@ -208,15 +208,23 @@ There are three cache levels:
 
 | Level | Key | Typical use |
 | --- | --- | --- |
-| Decode cache | Source identity, decoder version, decode options | Reopening the same image across scripts |
-| Graph-node cache | Node definition, input hashes, color metadata, render scale | Iterative editing and branched graphs |
-| Export cache | Final graph hash, output settings, encoder version | Repeated preview or export requests |
+| Decoded-source cache | Content hash, decoder, format, profile identity | Reusing a full source texture across render scales |
+| Graph-node cache | Recursive node hash, typed resource, execution dimensions, engine versions | Iterative editing and branched graphs |
+| Encoded-output cache | Output node hash, color space, execution dimensions, engine versions | Repeated preview or export requests |
 
 Caches are implementation details and never required for correctness. Disabling
 all caches must produce the same output, only slower.
 
-Cache entries must include engine and operation versions. A cache hit from an
-incompatible implementation is a correctness bug.
+The current cache is process-local and contains GPU textures only. It is bounded
+by an engine memory budget, evicts least-recently-used unpinned resources, and
+pins every resource used by an active render. Image, Mask, and encoded Output
+resources are distinct typed entries. A decoded source is keyed independently of
+render scale; a preview resample is a separate execution-sized Image entry.
+
+Cache entries include engine, shader-manifest, schema, node implementation, and
+source decoder/profile versions where relevant. A cache hit from an incompatible
+implementation is a correctness bug. Bypassing the cache selects exactly the
+same numeric path and must produce identical output.
 
 ## 9. Concurrency
 

@@ -73,6 +73,10 @@ Cover:
 - Multi-output graphs.
 - Cache invalidation after a leaf change.
 - Cache reuse across independent branches.
+- Cache reuse across preview scales through the full decoded source.
+- Cache hit/miss/eviction diagnostics and explicit cache bypass.
+- Pinned-resource survival, LRU eviction, and bounded cache accounting.
+- Byte-identical cached and bypassed output after budget pressure.
 - Preview/full-resolution consistency.
 - Preview source resampling for high-frequency and impulse patterns.
 - Preview execution allocation bounds and render diagnostics.
@@ -130,6 +134,8 @@ Cover:
 - Color transform tolerance.
 - Mask/composite tolerance.
 - Cache reuse and eviction.
+- Full-resolution source and execution-sized Image cache separation without
+  double-counting one texture.
 - Device-loss error handling.
 - Out-of-memory behavior.
 - GPU scope, waveform, vectorscope, patch, and mask reduction correctness.

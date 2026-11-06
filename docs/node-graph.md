@@ -236,6 +236,14 @@ adapter identity unless behavior genuinely differs.
 Changing a leaf node invalidates only its downstream dependents. Editing a graph
 branch must not invalidate an unrelated output branch.
 
+The current GPU cache is process-local and memory-budgeted. It keys decoded
+sources without execution dimensions, and keys Image, Mask, and encoded Output
+resources with the typed kind, execution dimensions, mask tile schedule, shader
+manifest, and recursive node hash. Sources, common upstream branches, and
+sibling branches therefore survive parameter changes outside their dependency
+path. Cache bypass executes the same rendering path and only removes lookup and
+insertion.
+
 ## 11. Serialization
 
 A serialized graph is a data document, not executable Python.

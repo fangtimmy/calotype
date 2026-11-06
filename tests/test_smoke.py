@@ -46,6 +46,67 @@ def test_render_diagnostics_identify_no_resampling_for_full_resolution() -> None
         assert diagnostics.resampling_policy == "none"
 
 
+def test_render_cache_diagnostics_reuse_and_bypass() -> None:
+    with ct.Engine(memory_budget_mb=16) as engine:
+        assert engine.memory_budget_bytes == 16 * 1024 * 1024
+
+        graph = ct.Graph()
+        source = graph.synthetic_pattern(width=96, height=64)
+        base = graph.saturation(source, amount=0.8)
+        first_branch = graph.exposure(base, ev=0.25)
+        second_branch = graph.exposure(base, ev=0.9)
+        first_output = graph.output(first_branch)
+        second_output = graph.output(second_branch)
+
+        cold = engine.render(first_output)
+        assert cold.diagnostics.cache_hits == 0
+        assert cold.diagnostics.cache_misses == 4
+        assert not cold.diagnostics.cache_bypassed
+
+        warm = engine.render(first_output)
+        assert warm.diagnostics.cache_hits == 1
+        assert warm.diagnostics.cache_misses == 0
+        assert np.array_equal(warm.to_numpy(), cold.to_numpy())
+
+        sibling = engine.render(second_output)
+        assert sibling.diagnostics.cache_hits == 1
+        assert sibling.diagnostics.cache_misses == 2
+        assert not np.array_equal(sibling.to_numpy(), cold.to_numpy())
+
+        bypassed = engine.render(second_output, cache=False)
+        assert bypassed.diagnostics.cache_bypassed
+        assert bypassed.diagnostics.cache_hits == 0
+        assert bypassed.diagnostics.cache_misses == 0
+        assert np.array_equal(bypassed.to_numpy(), sibling.to_numpy())
+        assert 0 < engine.cache_used_bytes <= engine.memory_budget_bytes
+        assert sibling.diagnostics.cache_used_bytes <= sibling.diagnostics.cache_budget_bytes
+
+
+def test_engine_rejects_a_zero_memory_budget() -> None:
+    with pytest.raises(ValueError, match="memory_budget_mb must be positive"):
+        ct.Engine(memory_budget_mb=0)
+
+
+def test_cache_eviction_is_reported_and_does_not_change_output() -> None:
+    with ct.Engine(memory_budget_mb=1) as engine:
+        graph = ct.Graph()
+        source = graph.synthetic_pattern(width=512, height=512)
+        srgb = graph.output(source, color_space="srgb")
+        p3 = graph.output(source, color_space="display-p3")
+
+        first = engine.render(srgb)
+        assert first.diagnostics.cache_evictions == 0
+        assert first.diagnostics.cache_used_bytes == 512 * 512 * 4
+
+        second = engine.render(p3)
+        assert second.diagnostics.cache_evictions == 1
+        assert second.diagnostics.cache_used_bytes <= engine.memory_budget_bytes
+
+        bypassed = engine.render(p3, cache=False)
+        assert np.array_equal(second.to_numpy(), bypassed.to_numpy())
+        assert engine.cache_used_bytes <= engine.memory_budget_bytes
+
+
 def test_image_beyond_adapter_texture_limit_is_a_typed_error() -> None:
     with ct.Engine() as engine:
         limit = engine.capabilities.max_texture_dimension_2d

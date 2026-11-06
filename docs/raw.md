@@ -221,6 +221,12 @@ Decoded inputs are cacheable by:
 The cache stores normalized data, not assumptions about the public graph. A
 decoder update invalidates affected entries.
 
+The current implementation has no persistent decode cache. Within one
+`Engine`, the decoded full-resolution `RGBA32Float` source texture is cached by
+source identity independently of preview scale. If it fits the configured GPU
+memory budget, changing preview size reuses that upload; preview-sized source
+resamples are cached separately.
+
 Reproducing an exported image requires the source content, decoder version,
 profile versions, graph, render settings, and output transform.
 

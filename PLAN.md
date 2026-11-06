@@ -34,8 +34,8 @@ document may maintain a competing "next steps" list.
 | B02 | Linux conformance and wheel build | B01 | Complete |
 | B03 | Graph schema and persistence | B02 | Complete |
 | B04 | Inspection and scopes | B03 | Complete |
-| B05 | Cross-render caches and memory budget | B03 | Next |
-| B06 | Large-image tiled execution | B01, B05 | Pending |
+| B05 | Cross-render caches and memory budget | B03 | Complete |
+| B06 | Large-image tiled execution | B01, B05 | Next |
 | B07 | Encoded input and ICC handling | B02, B06 | Pending |
 | B08 | LUTs, color transforms, and compositing | B03, B04 | Pending |
 | B09 | Tone and color grading breadth | B08 | Pending |

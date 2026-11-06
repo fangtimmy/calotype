@@ -90,11 +90,13 @@ The default engine:
 Optional configuration should stay small and capability-oriented:
 
 ```python
-engine = ct.Engine(
-    profile_paths=[...],
-    memory_budget_mb=4096,
-)
+engine = ct.Engine(memory_budget_mb=4096)
 ```
+
+`memory_budget_mb` bounds the process-local GPU texture cache and defaults to
+1024. It must be positive. The budget covers logical texture payloads, not total
+process GPU memory. `engine.memory_budget_bytes` reports the configured budget
+and `engine.cache_used_bytes` reports current cache accounting.
 
 Do not expose backend-specific tuning knobs in the first public API. Backend
 selection diagnostics may be available through an inspection object.
@@ -344,6 +346,28 @@ print(diagnostics.resampling_policy)
 downsampled decoded source, `procedural` for a synthetic source generated at
 preview size, or `mixed` when both source kinds are reachable.
 
+GPU resources are reused across render calls. The cache stores decoded sources,
+intermediate Image and Mask textures, and encoded Output textures under
+content-addressed keys. Repeated unchanged renders reuse the encoded output;
+changing one branch reuses unaffected upstream nodes. Cache accounting and
+eviction stay inside the configured engine memory budget.
+
+`engine.render(output, cache=False)` executes the same rendering path without
+reading or populating the cross-render cache. It is a diagnostic and test
+option, not a precision mode:
+
+```python
+result = engine.render(output, long_edge=1200)
+print(result.diagnostics.cache_hits)
+print(result.diagnostics.cache_misses)
+print(result.diagnostics.cache_evictions)
+print(result.diagnostics.cache_used_bytes)
+print(result.diagnostics.cache_budget_bytes)
+
+uncached = engine.render(output, long_edge=1200, cache=False)
+assert uncached.diagnostics.cache_bypassed
+```
+
 ## 8. Render results
 
 A result contains:
@@ -352,7 +376,8 @@ A result contains:
 - Output dimensions and color space.
 - Definition and execution dimensions plus the chosen resampling policy.
 - Statistics such as clipping, luminance percentiles, and channel ranges.
-- Diagnostics such as cache hit ratio and render duration.
+- Diagnostics such as cache hits, misses, evictions, usage, budget, and render
+  duration.
 
 Saving is explicit:
 

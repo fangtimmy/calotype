@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
 use image::ImageEncoder;
+use sha2::{Digest, Sha256};
 use wgpu::util::DeviceExt;
 
 use crate::color::{
@@ -24,6 +25,9 @@ const COPY_ROW_ALIGNMENT: u32 = 256;
 const DEFAULT_MASK_TILE_SIZE: u32 = 1024;
 const WORKGROUP_X: u32 = 8;
 const WORKGROUP_Y: u32 = 8;
+const CACHE_SCHEMA_VERSION: u32 = 1;
+const SHADER_MANIFEST: &str = "calotype-shaders-v1";
+pub const DEFAULT_MEMORY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_ANALYSIS_BINS: u32 = 256;
 pub const DEFAULT_WAVEFORM_WIDTH: u32 = 256;
 pub const DEFAULT_WAVEFORM_LEVELS: u32 = 256;
@@ -84,6 +88,12 @@ pub struct RenderDiagnostics {
     pub execution_width: u32,
     pub execution_height: u32,
     pub resampling_policy: ResamplingPolicy,
+    pub cache_hits: u32,
+    pub cache_misses: u32,
+    pub cache_evictions: u64,
+    pub cache_used_bytes: u64,
+    pub cache_budget_bytes: u64,
+    pub cache_bypassed: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -111,6 +121,12 @@ impl RenderPlan {
                 execution_width: execution.0,
                 execution_height: execution.1,
                 resampling_policy,
+                cache_hits: 0,
+                cache_misses: 0,
+                cache_evictions: 0,
+                cache_used_bytes: 0,
+                cache_budget_bytes: 0,
+                cache_bypassed: false,
             },
         })
     }
@@ -395,8 +411,15 @@ pub struct Engine {
 
 impl Engine {
     pub fn new() -> Result<Self> {
+        Self::with_memory_budget(DEFAULT_MEMORY_BUDGET_BYTES)
+    }
+
+    pub fn with_memory_budget(memory_budget_bytes: u64) -> Result<Self> {
+        if memory_budget_bytes == 0 {
+            return Err(Error::render("memory budget must be positive"));
+        }
         Ok(Self {
-            renderer: GpuRenderer::new()?,
+            renderer: GpuRenderer::new(memory_budget_bytes)?,
         })
     }
 
@@ -408,8 +431,33 @@ impl Engine {
         &self.renderer.capabilities
     }
 
+    pub fn memory_budget_bytes(&self) -> u64 {
+        self.renderer
+            .cache
+            .lock()
+            .map_or(0, |cache| cache.budget_bytes)
+    }
+
+    pub fn cache_used_bytes(&self) -> u64 {
+        self.renderer
+            .cache
+            .lock()
+            .map_or(0, |cache| cache.used_bytes)
+    }
+
     pub fn render(&self, graph: &Graph, output: NodeId, long_edge: Option<u32>) -> Result<Frame> {
-        self.renderer.render(graph, output, long_edge)
+        self.render_with_cache(graph, output, long_edge, true)
+    }
+
+    pub fn render_with_cache(
+        &self,
+        graph: &Graph,
+        output: NodeId,
+        long_edge: Option<u32>,
+        cache_enabled: bool,
+    ) -> Result<Frame> {
+        self.renderer
+            .render(graph, output, long_edge, cache_enabled)
     }
 
     pub fn analyze_image(
@@ -726,7 +774,7 @@ struct GpuRenderer {
     scope: Kernel,
     patch_stats: Kernel,
     mask_analysis: Kernel,
-    source_cache: Mutex<Option<(u64, GpuImage)>>,
+    cache: Mutex<RenderCache>,
     #[cfg(test)]
     allocations: Mutex<Vec<TextureAllocation>>,
     #[cfg(test)]
@@ -880,7 +928,7 @@ fn require_format_usages(
 }
 
 impl GpuRenderer {
-    fn new() -> Result<Self> {
+    fn new(memory_budget_bytes: u64) -> Result<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -968,7 +1016,7 @@ impl GpuRenderer {
             scope,
             patch_stats,
             mask_analysis,
-            source_cache: Mutex::new(None),
+            cache: Mutex::new(RenderCache::new(memory_budget_bytes)),
             #[cfg(test)]
             allocations: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -976,10 +1024,23 @@ impl GpuRenderer {
         })
     }
 
-    fn render(&self, graph: &Graph, output: NodeId, long_edge: Option<u32>) -> Result<Frame> {
-        self.render_with_mask_tile_size(graph, output, long_edge, Some(DEFAULT_MASK_TILE_SIZE))
+    fn render(
+        &self,
+        graph: &Graph,
+        output: NodeId,
+        long_edge: Option<u32>,
+        cache_enabled: bool,
+    ) -> Result<Frame> {
+        self.render_with_mask_tile_size_and_cache(
+            graph,
+            output,
+            long_edge,
+            Some(DEFAULT_MASK_TILE_SIZE),
+            cache_enabled,
+        )
     }
 
+    #[cfg(test)]
     fn render_with_mask_tile_size(
         &self,
         graph: &Graph,
@@ -987,20 +1048,55 @@ impl GpuRenderer {
         long_edge: Option<u32>,
         mask_tile_size: Option<u32>,
     ) -> Result<Frame> {
+        self.render_with_mask_tile_size_and_cache(graph, output, long_edge, mask_tile_size, true)
+    }
+
+    fn render_with_mask_tile_size_and_cache(
+        &self,
+        graph: &Graph,
+        output: NodeId,
+        long_edge: Option<u32>,
+        mask_tile_size: Option<u32>,
+        cache_enabled: bool,
+    ) -> Result<Frame> {
         let started = Instant::now();
         let (input, color_space) = graph.output_node(output)?;
         let plan = RenderPlan::new(graph, input, long_edge, &self.capabilities)?;
         let (width, height) = plan.execution;
 
-        let mut context = RenderContext::new(graph, input, plan.execution, mask_tile_size)?;
-        let input_image = self.evaluate_image(&mut context, input)?;
-        if (input_image.width, input_image.height) != plan.execution {
-            return Err(Error::render(format!(
-                "graph produced {}x{}; expected planned execution size {}x{}",
-                input_image.width, input_image.height, width, height
-            )));
-        }
-        let output_image = self.encode_output(&input_image, color_space, "encoded output")?;
+        let mut context = RenderContext::new(
+            graph,
+            input,
+            plan.execution,
+            &self.cache,
+            cache_enabled,
+            mask_tile_size,
+        )?;
+        let output_image = match context.lookup(output, CacheKind::Encoded)? {
+            Some(CachedResource::Encoded(image)) => image,
+            Some(_) => {
+                return Err(Error::render(
+                    "encoded output cache returned a non-encoded resource",
+                ));
+            }
+            None => {
+                let input_image = self.evaluate_image(&mut context, input)?;
+                if (input_image.width, input_image.height) != plan.execution {
+                    return Err(Error::render(format!(
+                        "graph produced {}x{}; expected planned execution size {}x{}",
+                        input_image.width, input_image.height, width, height
+                    )));
+                }
+                let image = self.encode_output(&input_image, color_space, "encoded output")?;
+                let key = context.cache_key(output, CacheKind::Encoded)?;
+                context.store(
+                    &key,
+                    CachedResource::Encoded(image.clone()),
+                    texture_bytes(width, height, 4)?,
+                )?;
+                image
+            }
+        };
 
         let padded_bytes_per_row = width
             .checked_mul(4)
@@ -1078,7 +1174,7 @@ impl GpuRenderer {
             color_space,
             pixels,
             render_time_ms: started.elapsed().as_secs_f64() * 1000.0,
-            diagnostics: plan.diagnostics,
+            diagnostics: plan.diagnostics.with_cache(context.cache_diagnostics()),
         })
     }
 
@@ -1100,6 +1196,8 @@ impl GpuRenderer {
             graph,
             plan.root,
             plan.execution,
+            &self.cache,
+            true,
             Some(DEFAULT_MASK_TILE_SIZE),
         )?;
         let image = self.evaluate_image(&mut context, plan.root)?;
@@ -1285,6 +1383,8 @@ impl GpuRenderer {
             graph,
             plan.root,
             plan.execution,
+            &self.cache,
+            true,
             Some(DEFAULT_MASK_TILE_SIZE),
         )?;
         let (mask_image, invert) = self.evaluate_mask_operand(&mut context, plan.mask)?;
@@ -1613,6 +1713,22 @@ impl GpuRenderer {
         }
 
         let graph = context.graph;
+        let source_at_execution = match graph.node(node)? {
+            Node::Decoded { image, .. } => (image.width(), image.height()) == context.execution,
+            _ => false,
+        };
+        if !source_at_execution {
+            match context.lookup(node, CacheKind::Image)? {
+                Some(CachedResource::Image(image)) => return Ok(image),
+                Some(_) => {
+                    return Err(Error::render(
+                        "image node cache returned an incompatible resource",
+                    ));
+                }
+                None => {}
+            }
+        }
+
         let image = match graph.node(node)? {
             Node::Synthetic { .. } => {
                 let (width, height) = context.execution;
@@ -1620,7 +1736,7 @@ impl GpuRenderer {
                 self.upload_source(width, height, &pixels)
             }
             Node::Decoded { image, .. } => {
-                let source = self.decoded_source(image)?;
+                let source = self.evaluate_decoded_source(context, node, image)?;
                 if (source.width, source.height) == context.execution {
                     Ok(source)
                 } else {
@@ -1702,13 +1818,70 @@ impl GpuRenderer {
         if context.shared.contains(&node) {
             context.image_cache.insert(node, image.clone());
         }
+        // At native size the source entry already owns this texture. Avoid
+        // counting the same GPU allocation twice under different cache keys.
+        if !source_at_execution {
+            let key = context.cache_key(node, CacheKind::Image)?;
+            context.store(
+                &key,
+                CachedResource::Image(image.clone()),
+                texture_bytes(image.width, image.height, 16)?,
+            )?;
+        }
         Ok(image)
+    }
+
+    fn evaluate_decoded_source(
+        &self,
+        context: &mut RenderContext<'_>,
+        node: NodeId,
+        image: &std::sync::Arc<crate::source::Image>,
+    ) -> Result<GpuImage> {
+        if let Some(cached) = context.source_cache.get(&node) {
+            return Ok(cached.clone());
+        }
+        match context.lookup(node, CacheKind::Source)? {
+            Some(CachedResource::Source(source)) => {
+                context.source_cache.insert(node, source.clone());
+                return Ok(source);
+            }
+            Some(_) => {
+                return Err(Error::render(
+                    "decoded source cache returned an incompatible resource",
+                ));
+            }
+            None => {}
+        }
+
+        let source = self.upload_float(
+            image.width(),
+            image.height(),
+            image.pixels(),
+            "decoded source",
+        )?;
+        context.source_cache.insert(node, source.clone());
+        let key = context.cache_key_for(node, CacheKind::Source, None)?;
+        context.store(
+            &key,
+            CachedResource::Source(source.clone()),
+            texture_bytes(source.width, source.height, 16)?,
+        )?;
+        Ok(source)
     }
 
     fn evaluate_mask(&self, context: &mut RenderContext<'_>, mask: MaskId) -> Result<GpuMask> {
         let node = mask.node_id();
         if let Some(cached) = context.mask_cache.get(&node) {
             return Ok(cached.clone());
+        }
+        match context.lookup(node, CacheKind::Mask)? {
+            Some(CachedResource::Mask(mask)) => return Ok(mask),
+            Some(_) => {
+                return Err(Error::render(
+                    "mask node cache returned an incompatible resource",
+                ));
+            }
+            None => {}
         }
         let image = match context.graph.node(node)? {
             Node::LuminanceRangeMask { input, settings } => {
@@ -1733,7 +1906,13 @@ impl GpuRenderer {
             }
             Node::MaskBlur { input, settings } => {
                 let (input, invert_input) = self.evaluate_mask_operand(context, *input)?;
-                self.apply_mask_blur(&input, *settings, invert_input, context.mask_tile_size)
+                let output =
+                    self.apply_mask_blur(&input, *settings, invert_input, context.mask_tile_size);
+                if settings.sigma == 0.0 && !invert_input {
+                    // The upstream cache entry owns this texture.
+                    return Ok(output);
+                }
+                output
             }
             Node::MaskInvert { .. } => {
                 return Err(Error::render(
@@ -1754,6 +1933,12 @@ impl GpuRenderer {
         if context.shared.contains(&node) {
             context.mask_cache.insert(node, image.clone());
         }
+        let key = context.cache_key(node, CacheKind::Mask)?;
+        context.store(
+            &key,
+            CachedResource::Mask(image.clone()),
+            texture_bytes(image.width, image.height, 4)?,
+        )?;
         Ok(image)
     }
 
@@ -1777,26 +1962,6 @@ impl GpuRenderer {
             .map(|value| *value as f32 / u16::MAX as f32)
             .collect();
         self.upload_float(width, height, &pixels, "synthetic source")
-    }
-
-    fn decoded_source(&self, image: &crate::source::Image) -> Result<GpuImage> {
-        let mut cache = self
-            .source_cache
-            .lock()
-            .map_err(|_| Error::render("source cache lock is poisoned"))?;
-        if let Some((id, cached)) = cache.as_ref()
-            && *id == image.id()
-        {
-            return Ok(cached.clone());
-        }
-        let uploaded = self.upload_float(
-            image.width(),
-            image.height(),
-            image.pixels(),
-            "decoded source",
-        )?;
-        *cache = Some((image.id(), uploaded.clone()));
-        Ok(uploaded)
     }
 
     fn upload_float(
@@ -3097,12 +3262,170 @@ struct GpuMask {
     height: u32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CacheKind {
+    Source,
+    Image,
+    Mask,
+    Encoded,
+}
+
+impl CacheKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::Image => "image",
+            Self::Mask => "mask",
+            Self::Encoded => "encoded",
+        }
+    }
+}
+
+#[derive(Clone)]
+enum CachedResource {
+    Source(GpuImage),
+    Image(GpuImage),
+    Mask(GpuMask),
+    Encoded(GpuImage),
+}
+
+impl CachedResource {
+    fn kind(&self) -> CacheKind {
+        match self {
+            Self::Source(_) => CacheKind::Source,
+            Self::Image(_) => CacheKind::Image,
+            Self::Mask(_) => CacheKind::Mask,
+            Self::Encoded(_) => CacheKind::Encoded,
+        }
+    }
+}
+
+struct CacheEntry {
+    resource: CachedResource,
+    bytes: u64,
+    last_used: u64,
+    pins: u32,
+}
+
+struct RenderCache {
+    budget_bytes: u64,
+    used_bytes: u64,
+    clock: u64,
+    entries: HashMap<String, CacheEntry>,
+}
+
+impl RenderCache {
+    fn new(budget_bytes: u64) -> Self {
+        Self {
+            budget_bytes,
+            used_bytes: 0,
+            clock: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn lookup(&mut self, key: &str, kind: CacheKind) -> Result<Option<CachedResource>> {
+        self.clock = self.clock.saturating_add(1);
+        let Some(entry) = self.entries.get_mut(key) else {
+            return Ok(None);
+        };
+        if entry.resource.kind() != kind {
+            return Err(Error::render(format!(
+                "render cache key has kind {}; expected {}",
+                entry.resource.kind().name(),
+                kind.name()
+            )));
+        }
+        entry.pins = entry
+            .pins
+            .checked_add(1)
+            .ok_or_else(|| Error::render("render cache pin count overflow"))?;
+        entry.last_used = self.clock;
+        Ok(Some(entry.resource.clone()))
+    }
+
+    fn insert(&mut self, key: String, resource: CachedResource, bytes: u64) -> (u64, bool) {
+        if bytes > self.budget_bytes {
+            return (0, false);
+        }
+
+        if self.entries.get(&key).is_some_and(|entry| entry.pins > 0) {
+            return (0, false);
+        }
+
+        let previous_bytes = self.entries.get(&key).map_or(0, |entry| entry.bytes);
+        let bytes_over_budget = self
+            .used_bytes
+            .saturating_sub(previous_bytes)
+            .saturating_add(bytes)
+            .saturating_sub(self.budget_bytes);
+
+        let mut victims: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(candidate, entry)| candidate.as_str() != key.as_str() && entry.pins == 0)
+            .map(|(candidate, entry)| (entry.last_used, candidate.clone(), entry.bytes))
+            .collect();
+        victims.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        let mut freed_bytes = 0_u64;
+        let mut evicted_keys = Vec::new();
+        for (_, victim, victim_bytes) in victims {
+            if freed_bytes >= bytes_over_budget {
+                break;
+            }
+            freed_bytes = freed_bytes.saturating_add(victim_bytes);
+            evicted_keys.push(victim);
+        }
+        if freed_bytes < bytes_over_budget {
+            return (0, false);
+        }
+
+        if self.entries.remove(&key).is_some() {
+            self.used_bytes = self.used_bytes.saturating_sub(previous_bytes);
+        }
+        for victim in &evicted_keys {
+            if let Some(entry) = self.entries.remove(victim) {
+                self.used_bytes = self.used_bytes.saturating_sub(entry.bytes);
+            }
+        }
+
+        self.clock = self.clock.saturating_add(1);
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+        self.entries.insert(
+            key,
+            CacheEntry {
+                resource,
+                bytes,
+                last_used: self.clock,
+                pins: 1,
+            },
+        );
+        (evicted_keys.len() as u64, true)
+    }
+
+    fn unpin(&mut self, key: &str) {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return;
+        };
+        entry.pins = entry.pins.saturating_sub(1);
+    }
+}
+
 struct RenderContext<'a> {
     graph: &'a Graph,
     execution: (u32, u32),
     shared: HashSet<NodeId>,
+    source_cache: HashMap<NodeId, GpuImage>,
     image_cache: HashMap<NodeId, GpuImage>,
     mask_cache: HashMap<NodeId, GpuMask>,
+    node_keys: HashMap<NodeId, String>,
+    render_cache: &'a Mutex<RenderCache>,
+    shader_manifest: &'static str,
+    cache_enabled: bool,
+    pinned_keys: Vec<String>,
+    cache_hits: u32,
+    cache_misses: u32,
+    cache_evictions: u64,
     mask_tile_size: Option<u32>,
 }
 
@@ -3111,6 +3434,8 @@ impl<'a> RenderContext<'a> {
         graph: &'a Graph,
         root: NodeId,
         execution: (u32, u32),
+        render_cache: &'a Mutex<RenderCache>,
+        cache_enabled: bool,
         mask_tile_size: Option<u32>,
     ) -> Result<Self> {
         let mut counts = HashMap::new();
@@ -3123,11 +3448,169 @@ impl<'a> RenderContext<'a> {
             graph,
             execution,
             shared,
+            source_cache: HashMap::new(),
             image_cache: HashMap::new(),
             mask_cache: HashMap::new(),
+            node_keys: HashMap::new(),
+            render_cache,
+            shader_manifest: shader_manifest_hash(),
+            cache_enabled,
+            pinned_keys: Vec::new(),
+            cache_hits: 0,
+            cache_misses: 0,
+            cache_evictions: 0,
             mask_tile_size,
         })
     }
+
+    fn cache_key(&mut self, node: NodeId, kind: CacheKind) -> Result<String> {
+        self.cache_key_for(node, kind, Some(self.execution))
+    }
+
+    fn cache_key_for(
+        &mut self,
+        node: NodeId,
+        kind: CacheKind,
+        execution: Option<(u32, u32)>,
+    ) -> Result<String> {
+        let node_hash = if let Some(hash) = self.node_keys.get(&node) {
+            hash.clone()
+        } else {
+            let hash = self.graph.node_hash(node)?;
+            self.node_keys.insert(node, hash.clone());
+            hash
+        };
+        Ok(cache_key(
+            kind,
+            &node_hash,
+            execution,
+            self.shader_manifest,
+            self.mask_tile_size,
+        ))
+    }
+
+    fn lookup(&mut self, node: NodeId, kind: CacheKind) -> Result<Option<CachedResource>> {
+        if !self.cache_enabled {
+            return Ok(None);
+        }
+        let execution = (kind != CacheKind::Source).then_some(self.execution);
+        let key = self.cache_key_for(node, kind, execution)?;
+        let mut cache = self
+            .render_cache
+            .lock()
+            .map_err(|_| Error::render("render cache lock is poisoned"))?;
+        let resource = cache.lookup(&key, kind)?;
+        drop(cache);
+        if resource.is_some() {
+            self.cache_hits = self.cache_hits.saturating_add(1);
+            self.pinned_keys.push(key);
+        } else {
+            self.cache_misses = self.cache_misses.saturating_add(1);
+        }
+        Ok(resource)
+    }
+
+    fn store(&mut self, key: &str, resource: CachedResource, bytes: u64) -> Result<()> {
+        if !self.cache_enabled {
+            return Ok(());
+        }
+        let mut cache = self
+            .render_cache
+            .lock()
+            .map_err(|_| Error::render("render cache lock is poisoned"))?;
+        let (evictions, inserted) = cache.insert(key.to_string(), resource, bytes);
+        drop(cache);
+        self.cache_evictions = self.cache_evictions.saturating_add(evictions);
+        if inserted {
+            self.pinned_keys.push(key.to_string());
+        }
+        Ok(())
+    }
+
+    fn cache_diagnostics(&self) -> CacheDiagnostics {
+        let (used_bytes, budget_bytes) = self
+            .render_cache
+            .lock()
+            .map_or((0, 0), |cache| (cache.used_bytes, cache.budget_bytes));
+        CacheDiagnostics {
+            cache_hits: self.cache_hits,
+            cache_misses: self.cache_misses,
+            cache_evictions: self.cache_evictions,
+            cache_used_bytes: used_bytes,
+            cache_budget_bytes: budget_bytes,
+            cache_bypassed: !self.cache_enabled,
+        }
+    }
+}
+
+impl Drop for RenderContext<'_> {
+    fn drop(&mut self) {
+        let Ok(mut cache) = self.render_cache.lock() else {
+            return;
+        };
+        for key in &self.pinned_keys {
+            cache.unpin(key);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CacheDiagnostics {
+    cache_hits: u32,
+    cache_misses: u32,
+    cache_evictions: u64,
+    cache_used_bytes: u64,
+    cache_budget_bytes: u64,
+    cache_bypassed: bool,
+}
+
+impl RenderDiagnostics {
+    fn with_cache(mut self, diagnostics: CacheDiagnostics) -> Self {
+        self.cache_hits = diagnostics.cache_hits;
+        self.cache_misses = diagnostics.cache_misses;
+        self.cache_evictions = diagnostics.cache_evictions;
+        self.cache_used_bytes = diagnostics.cache_used_bytes;
+        self.cache_budget_bytes = diagnostics.cache_budget_bytes;
+        self.cache_bypassed = diagnostics.cache_bypassed;
+        self
+    }
+}
+
+fn shader_manifest_hash() -> &'static str {
+    SHADER_MANIFEST
+}
+
+fn cache_key(
+    kind: CacheKind,
+    node_hash: &str,
+    execution: Option<(u32, u32)>,
+    shader_manifest: &str,
+    mask_tile_size: Option<u32>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"calotype render cache\0");
+    hasher.update(CACHE_SCHEMA_VERSION.to_le_bytes());
+    hasher.update(kind.name().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(node_hash.as_bytes());
+    hasher.update(b"\0");
+    if let Some((width, height)) = execution {
+        hasher.update(b"dimensions\0");
+        hasher.update(width.to_le_bytes());
+        hasher.update(height.to_le_bytes());
+    } else {
+        hasher.update(b"dimensionless\0");
+    }
+    hasher.update(mask_tile_size.unwrap_or(0).to_le_bytes());
+    hasher.update(shader_manifest.as_bytes());
+    format!("sha256:{:x}", hasher.finalize())
+}
+
+fn texture_bytes(width: u32, height: u32, bytes_per_pixel: u64) -> Result<u64> {
+    u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(bytes_per_pixel))
+        .ok_or_else(|| Error::render("render cache texture size overflow"))
 }
 
 #[derive(Default)]
@@ -4128,9 +4611,10 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        AnalysisOptions, AnalysisPatch, Engine, Frame, GpuCapabilities, RenderDiagnostics,
-        ResamplingPolicy, encode_icc_profile, patch_pixel_bounds, require_format_usages,
-        required_rgba8unorm_usages, srgb_decode, target_dimensions, validate_analysis_options,
+        AnalysisOptions, AnalysisPatch, CacheKind, CachedResource, Engine, Frame, GpuCapabilities,
+        GpuImage, RenderCache, RenderDiagnostics, ResamplingPolicy, cache_key, encode_icc_profile,
+        extent, patch_pixel_bounds, require_format_usages, required_rgba8unorm_usages, srgb_decode,
+        target_dimensions, validate_analysis_options,
     };
     use crate::color::rec2020_to;
     use crate::source::Image;
@@ -5306,6 +5790,514 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cache_key_is_sensitive_to_every_render_contract_input() {
+        let node_hash = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let manifest = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let base = cache_key(
+            CacheKind::Image,
+            node_hash,
+            Some((320, 200)),
+            manifest,
+            Some(1024),
+        );
+        assert_ne!(
+            base,
+            cache_key(
+                CacheKind::Mask,
+                node_hash,
+                Some((320, 200)),
+                manifest,
+                Some(1024),
+            )
+        );
+        assert_ne!(
+            base,
+            cache_key(
+                CacheKind::Image,
+                "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                Some((320, 200)),
+                manifest,
+                Some(1024),
+            )
+        );
+        assert_ne!(
+            base,
+            cache_key(
+                CacheKind::Image,
+                node_hash,
+                Some((160, 100)),
+                manifest,
+                Some(1024),
+            )
+        );
+        assert_ne!(
+            base,
+            cache_key(
+                CacheKind::Image,
+                node_hash,
+                Some((320, 200)),
+                "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                Some(1024),
+            )
+        );
+        assert_ne!(
+            base,
+            cache_key(
+                CacheKind::Image,
+                node_hash,
+                Some((320, 200)),
+                manifest,
+                Some(61),
+            )
+        );
+        assert_ne!(
+            cache_key(CacheKind::Source, node_hash, None, manifest, Some(1024)),
+            cache_key(
+                CacheKind::Source,
+                node_hash,
+                Some((320, 200)),
+                manifest,
+                Some(1024),
+            )
+        );
+    }
+
+    #[test]
+    fn cache_reuses_siblings_and_only_recomputes_changed_downstream_nodes() {
+        let engine = Engine::with_memory_budget(16 * 1024 * 1024).unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(64, 48).unwrap();
+        let base = graph.saturation(source, 0.8).unwrap();
+        let first_branch = graph.exposure(base, 0.25).unwrap();
+        let second_branch = graph.exposure(base, 0.9).unwrap();
+        let first_output = graph.output(first_branch, ColorSpace::Srgb).unwrap();
+        let second_output = graph.output(second_branch, ColorSpace::Srgb).unwrap();
+
+        let first = engine.render(&graph, first_output, None).unwrap();
+        assert_eq!(first.diagnostics().cache_misses, 4);
+        assert_eq!(first.diagnostics().cache_hits, 0);
+
+        engine.renderer.take_allocations();
+        let sibling = engine.render(&graph, second_output, None).unwrap();
+        let allocations = engine.renderer.take_allocations();
+        assert_eq!(
+            sibling.diagnostics().cache_hits,
+            1,
+            "{:?} {allocations:?}",
+            sibling.diagnostics()
+        );
+        assert_eq!(sibling.diagnostics().cache_misses, 2);
+        assert!(
+            allocations.iter().all(|allocation| matches!(
+                allocation.label.as_str(),
+                "exposure" | "encoded output"
+            ))
+        );
+
+        let third_branch = graph.exposure(base, 0.55).unwrap();
+        let third_output = graph.output(third_branch, ColorSpace::Srgb).unwrap();
+        let changed = engine.render(&graph, third_output, None).unwrap();
+        assert_eq!(changed.diagnostics().cache_hits, 1);
+        assert_eq!(changed.diagnostics().cache_misses, 2);
+        assert_ne!(first.pixels, changed.pixels);
+    }
+
+    #[test]
+    fn cache_reuses_typed_masks_when_downstream_adjustments_change() {
+        let engine = Engine::with_memory_budget(16 * 1024 * 1024).unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(64, 48).unwrap();
+        let mask = graph
+            .radial_mask(
+                source,
+                RadialMaskSettings {
+                    center_x: 0.5,
+                    center_y: 0.5,
+                    radius_x: 0.3,
+                    radius_y: 0.4,
+                    feather: 0.2,
+                },
+            )
+            .unwrap();
+        let first_adjusted = graph.exposure(source, 0.25).unwrap();
+        let second_adjusted = graph.exposure(source, 0.75).unwrap();
+        let first = graph.blend(source, first_adjusted, mask).unwrap();
+        let second = graph.blend(source, second_adjusted, mask).unwrap();
+        let first_output = graph.output(first, ColorSpace::Srgb).unwrap();
+        let second_output = graph.output(second, ColorSpace::Srgb).unwrap();
+
+        engine.render(&graph, first_output, None).unwrap();
+        engine.renderer.take_allocations();
+        let changed = engine.render(&graph, second_output, None).unwrap();
+        let allocations = engine.renderer.take_allocations();
+
+        assert_eq!(changed.diagnostics().cache_hits, 2);
+        assert_eq!(changed.diagnostics().cache_misses, 2);
+        assert_eq!(
+            allocations
+                .iter()
+                .map(|allocation| allocation.label.as_str())
+                .collect::<Vec<_>>(),
+            ["masked exposure", "encoded output"]
+        );
+    }
+
+    #[test]
+    fn repeated_preview_hits_the_encoded_output_without_graph_allocations() {
+        let engine = Engine::with_memory_budget(16 * 1024 * 1024).unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(320, 200).unwrap();
+        let adjusted = graph.exposure(source, 0.4).unwrap();
+        let output = graph.output(adjusted, ColorSpace::Srgb).unwrap();
+
+        let first = engine.render(&graph, output, Some(80)).unwrap();
+        engine.renderer.take_allocations();
+        let second = engine.render(&graph, output, Some(80)).unwrap();
+
+        assert_eq!(first.pixels, second.pixels);
+        assert_eq!(second.diagnostics().cache_hits, 1);
+        assert_eq!(second.diagnostics().cache_misses, 0);
+        assert!(!second.diagnostics().cache_bypassed);
+        assert!(engine.renderer.take_allocations().is_empty());
+    }
+
+    #[test]
+    fn render_scale_is_part_of_the_cache_contract() {
+        let engine = Engine::with_memory_budget(16 * 1024 * 1024).unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(320, 200).unwrap();
+        let adjusted = graph.exposure(source, 0.4).unwrap();
+        let output = graph.output(adjusted, ColorSpace::Srgb).unwrap();
+
+        engine.render(&graph, output, Some(80)).unwrap();
+        let other_scale = engine.render(&graph, output, Some(40)).unwrap();
+        assert_eq!(other_scale.diagnostics().cache_hits, 0);
+        assert_eq!(other_scale.diagnostics().cache_misses, 3);
+
+        let repeated = engine.render(&graph, output, Some(80)).unwrap();
+        assert_eq!(repeated.diagnostics().cache_hits, 1);
+        assert_eq!(repeated.diagnostics().cache_misses, 0);
+    }
+
+    #[test]
+    fn decoded_source_cache_is_shared_across_render_scales() {
+        let engine = Engine::with_memory_budget(16 * 1024 * 1024).unwrap();
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(solid_image(160, 120, [0.2, 0.3, 0.4]));
+        let output = graph.output(source, ColorSpace::Srgb).unwrap();
+
+        engine.renderer.take_allocations();
+        let preview = engine.render(&graph, output, Some(80)).unwrap();
+        assert_eq!(preview.diagnostics().cache_hits, 0);
+        assert_eq!(preview.diagnostics().cache_misses, 3);
+        let cache = engine.renderer.cache.lock().unwrap();
+        let source_entries = cache
+            .entries
+            .values()
+            .filter(|entry| matches!(&entry.resource, CachedResource::Source(_)))
+            .count();
+        let source_hash = graph.node_hash(source).unwrap();
+        let source_key = cache_key(
+            CacheKind::Source,
+            &source_hash,
+            None,
+            super::SHADER_MANIFEST,
+            Some(super::DEFAULT_MASK_TILE_SIZE),
+        );
+        let expected_source_present = cache.entries.contains_key(&source_key);
+        let first_used = cache.used_bytes;
+        let first_entries = cache.entries.len();
+        drop(cache);
+        assert_eq!(source_entries, 1);
+        assert!(expected_source_present, "{source_key}");
+        assert_eq!(first_used, 403_200, "{first_entries} entries");
+        assert_eq!(first_entries, 3);
+
+        engine.renderer.take_allocations();
+        let smaller = engine.render(&graph, output, Some(40)).unwrap();
+        assert_eq!(
+            smaller.diagnostics().cache_hits,
+            1,
+            "{:?}",
+            smaller.diagnostics()
+        );
+        assert_eq!(smaller.diagnostics().cache_misses, 2);
+        let allocations = engine.renderer.take_allocations();
+        assert!(
+            allocations
+                .iter()
+                .all(|allocation| allocation.label != "decoded source"),
+            "{allocations:?}"
+        );
+
+        engine.renderer.take_allocations();
+        let native = engine.render(&graph, output, None).unwrap();
+        assert_eq!(native.diagnostics().cache_hits, 1);
+        assert_eq!(native.diagnostics().cache_misses, 1);
+        let allocations = engine.renderer.take_allocations();
+        assert!(
+            allocations
+                .iter()
+                .all(|allocation| allocation.label == "encoded output"),
+            "{allocations:?}"
+        );
+
+        let cache = engine.renderer.cache.lock().unwrap();
+        let source_entries = cache
+            .entries
+            .values()
+            .filter(|entry| matches!(&entry.resource, CachedResource::Source(_)))
+            .count();
+        let native_image_entries = cache
+            .entries
+            .values()
+            .filter(|entry| {
+                matches!(
+                    &entry.resource,
+                    CachedResource::Image(image)
+                        if image.width == 160 && image.height == 120
+                )
+            })
+            .count();
+        assert_eq!(source_entries, 1);
+        assert_eq!(native_image_entries, 0);
+    }
+
+    fn cached_test_image(engine: &Engine, width: u32, height: u32) -> CachedResource {
+        let texture = engine
+            .renderer
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("cache test texture"),
+                size: extent(width, height),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+        CachedResource::Image(GpuImage {
+            texture,
+            width,
+            height,
+        })
+    }
+
+    #[test]
+    fn pinned_cache_entries_survive_lru_eviction_until_unpinned() {
+        let engine = Engine::new().unwrap();
+        let mut cache = RenderCache::new(8);
+        let first = cached_test_image(&engine, 1, 1);
+        let second = cached_test_image(&engine, 1, 1);
+
+        assert_eq!(cache.insert("first".to_string(), first, 6), (0, true));
+        assert_eq!(cache.insert("second".to_string(), second, 6), (0, false));
+        assert_eq!(cache.used_bytes, 6);
+        assert!(cache.entries.contains_key("first"));
+        assert!(!cache.entries.contains_key("second"));
+
+        cache.unpin("first");
+        assert_eq!(
+            cache.insert("second".to_string(), cached_test_image(&engine, 1, 1), 6),
+            (1, true)
+        );
+        assert_eq!(cache.used_bytes, 6);
+        assert!(!cache.entries.contains_key("first"));
+        assert!(cache.entries.contains_key("second"));
+    }
+
+    #[test]
+    fn inserting_a_pinned_key_does_not_replace_or_transfer_the_pin() {
+        let engine = Engine::new().unwrap();
+        let mut cache = RenderCache::new(8);
+        assert_eq!(
+            cache.insert("source".to_string(), cached_test_image(&engine, 1, 1), 6),
+            (0, true)
+        );
+        assert_eq!(
+            cache.insert("source".to_string(), cached_test_image(&engine, 1, 1), 6),
+            (0, false)
+        );
+        assert_eq!(cache.entries["source"].pins, 1);
+        assert_eq!(cache.used_bytes, 6);
+    }
+
+    #[test]
+    fn failed_insertion_does_not_evict_entries() {
+        let engine = Engine::new().unwrap();
+        let mut cache = RenderCache::new(10);
+
+        assert_eq!(
+            cache.insert("pinned".to_string(), cached_test_image(&engine, 1, 1), 6),
+            (0, true)
+        );
+        assert_eq!(
+            cache.insert("stale".to_string(), cached_test_image(&engine, 1, 1), 1),
+            (0, true)
+        );
+        cache.unpin("stale");
+
+        assert_eq!(
+            cache.insert("new".to_string(), cached_test_image(&engine, 1, 1), 5),
+            (0, false)
+        );
+        assert_eq!(cache.used_bytes, 7);
+        assert!(cache.entries.contains_key("pinned"));
+        assert!(cache.entries.contains_key("stale"));
+        assert!(!cache.entries.contains_key("new"));
+    }
+
+    #[test]
+    fn render_context_unpins_all_entries_when_the_render_finishes() {
+        let engine = Engine::with_memory_budget(1024 * 1024).unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(512, 512).unwrap();
+        let output = graph.output(source, ColorSpace::Srgb).unwrap();
+        engine.render(&graph, output, None).unwrap();
+
+        let cache = engine.renderer.cache.lock().unwrap();
+        assert!(!cache.entries.is_empty());
+        assert!(cache.entries.values().all(|entry| entry.pins == 0));
+    }
+
+    #[test]
+    fn encoded_output_replacement_reports_an_eviction() {
+        let engine = Engine::with_memory_budget(1024 * 1024).unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(512, 512).unwrap();
+        let srgb = graph.output(source, ColorSpace::Srgb).unwrap();
+        let p3 = graph.output(source, ColorSpace::DisplayP3).unwrap();
+
+        let first = engine.render(&graph, srgb, None).unwrap();
+        let second = engine.render(&graph, p3, None).unwrap();
+        assert_eq!(first.diagnostics().cache_used_bytes, 1024 * 1024);
+        assert!(second.diagnostics().cache_evictions > 0);
+        assert_eq!(second.diagnostics().cache_used_bytes, 1024 * 1024);
+    }
+
+    #[test]
+    fn cache_budget_evicts_lru_entries_without_changing_output() {
+        let budget = 100_000;
+        let engine = Engine::with_memory_budget(budget).unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(64, 48).unwrap();
+        let first_branch = graph.exposure(source, 0.25).unwrap();
+        let second_branch = graph.exposure(source, 0.9).unwrap();
+        let first_output = graph.output(first_branch, ColorSpace::Srgb).unwrap();
+        let second_output = graph.output(second_branch, ColorSpace::Srgb).unwrap();
+
+        let first = engine.render(&graph, first_output, None).unwrap();
+        let second = engine.render(&graph, second_output, None).unwrap();
+        assert!(second.diagnostics().cache_evictions > 0);
+        assert!(second.diagnostics().cache_used_bytes <= budget);
+        assert!(engine.cache_used_bytes() <= budget);
+
+        let first_bypassed = engine
+            .render_with_cache(&graph, first_output, None, false)
+            .unwrap();
+        let second_bypassed = engine
+            .render_with_cache(&graph, second_output, None, false)
+            .unwrap();
+        assert!(first_bypassed.diagnostics().cache_bypassed);
+        assert_eq!(first_bypassed.diagnostics().cache_hits, 0);
+        assert_eq!(first_bypassed.diagnostics().cache_misses, 0);
+        assert_eq!(first.pixels, first_bypassed.pixels);
+        assert_eq!(second.pixels, second_bypassed.pixels);
+    }
+
+    #[test]
+    fn cache_eviction_prefers_the_least_recently_used_entry() {
+        let engine = Engine::new().unwrap();
+        let mut cache = RenderCache::new(12);
+
+        assert_eq!(
+            cache.insert("first".to_string(), cached_test_image(&engine, 1, 1), 6),
+            (0, true)
+        );
+        cache.unpin("first");
+        assert_eq!(
+            cache.insert("second".to_string(), cached_test_image(&engine, 1, 1), 6),
+            (0, true)
+        );
+        cache.unpin("second");
+
+        assert!(cache.lookup("first", CacheKind::Image).unwrap().is_some());
+        cache.unpin("first");
+        assert_eq!(
+            cache.insert("third".to_string(), cached_test_image(&engine, 1, 1), 6),
+            (1, true)
+        );
+
+        assert!(cache.entries.contains_key("first"));
+        assert!(!cache.entries.contains_key("second"));
+        assert!(cache.entries.contains_key("third"));
+    }
+
+    #[test]
+    fn identity_mask_blur_does_not_duplicate_cache_accounting() {
+        let mut direct_graph = Graph::new();
+        let direct_source = direct_graph.synthetic_pattern(64, 48).unwrap();
+        let direct_mask = direct_graph
+            .radial_mask(
+                direct_source,
+                RadialMaskSettings {
+                    center_x: 0.5,
+                    center_y: 0.5,
+                    radius_x: 0.3,
+                    radius_y: 0.3,
+                    feather: 0.1,
+                },
+            )
+            .unwrap();
+        let direct_adjusted = direct_graph.exposure(direct_source, 0.5).unwrap();
+        let direct_blend = direct_graph
+            .blend(direct_source, direct_adjusted, direct_mask)
+            .unwrap();
+        let direct_output = direct_graph.output(direct_blend, ColorSpace::Srgb).unwrap();
+
+        let mut blurred_graph = Graph::new();
+        let blurred_source = blurred_graph.synthetic_pattern(64, 48).unwrap();
+        let blurred_mask = blurred_graph
+            .radial_mask(
+                blurred_source,
+                RadialMaskSettings {
+                    center_x: 0.5,
+                    center_y: 0.5,
+                    radius_x: 0.3,
+                    radius_y: 0.3,
+                    feather: 0.1,
+                },
+            )
+            .unwrap();
+        let identity_blur = blurred_graph
+            .blur_mask(blurred_mask, MaskBlurSettings { sigma: 0.0 })
+            .unwrap();
+        let blurred_adjusted = blurred_graph.exposure(blurred_source, 0.5).unwrap();
+        let blurred_blend = blurred_graph
+            .blend(blurred_source, blurred_adjusted, identity_blur)
+            .unwrap();
+        let blurred_output = blurred_graph
+            .output(blurred_blend, ColorSpace::Srgb)
+            .unwrap();
+
+        let direct_engine = Engine::new().unwrap();
+        let blurred_engine = Engine::new().unwrap();
+        let direct = direct_engine
+            .render(&direct_graph, direct_output, None)
+            .unwrap();
+        let blurred = blurred_engine
+            .render(&blurred_graph, blurred_output, None)
+            .unwrap();
+
+        assert_eq!(direct.pixels, blurred.pixels);
+        assert_eq!(
+            direct_engine.cache_used_bytes(),
+            blurred_engine.cache_used_bytes()
+        );
+    }
+
     fn frame_with_pixels(width: u32, height: u32, pixels: Vec<u8>) -> Frame {
         Frame {
             width,
@@ -5319,6 +6311,12 @@ mod tests {
                 execution_width: width,
                 execution_height: height,
                 resampling_policy: ResamplingPolicy::None,
+                cache_hits: 0,
+                cache_misses: 0,
+                cache_evictions: 0,
+                cache_used_bytes: 0,
+                cache_budget_bytes: 0,
+                cache_bypassed: false,
             },
         }
     }

@@ -158,6 +158,16 @@ impl Photo {
             orientation: None,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_identity(image: Image, source: SourceIdentity) -> Self {
+        Self {
+            image: Arc::new(image),
+            source,
+            lens_model: None,
+            orientation: None,
+        }
+    }
 }
 
 fn content_hash(bytes: &[u8]) -> String {

@@ -1102,11 +1102,17 @@ fn node_hash_inner(
         outputs: document.outputs,
         params: document.params,
     };
-    let bytes = serde_json::to_vec(&hash_document)
+    let hash = hash_node_document(&hash_document)
         .map_err(|error| Error::graph(format!("failed to hash node {id}: {error}")))?;
-    let hash = sha256_identifier(&bytes);
     memo.insert(id, hash.clone());
     Ok(hash)
+}
+
+fn hash_node_document(
+    document: &NodeHashDocument,
+) -> std::result::Result<String, serde_json::Error> {
+    let bytes = serde_json::to_vec(document)?;
+    Ok(sha256_identifier(&bytes))
 }
 
 fn sha256_identifier(bytes: &[u8]) -> String {
@@ -1544,6 +1550,72 @@ mod tests {
         assert_ne!(
             first.node_hash(first_exposure).unwrap(),
             second.node_hash(second_exposure).unwrap()
+        );
+    }
+
+    #[test]
+    fn node_hash_covers_decoder_version_format_and_camera_profile() {
+        fn exposure_hash(photo: &Photo) -> String {
+            let mut graph = Graph::new();
+            let source = graph.source(photo);
+            let exposure = graph.exposure(source, 0.5).unwrap();
+            graph.node_hash(exposure).unwrap()
+        }
+
+        let content_hash =
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let photo = |decoder: &str, decoder_version: &str, format: &str, camera_model: &str| {
+            Photo::for_test_identity(
+                test_image(32, 24),
+                SourceIdentity {
+                    content_hash: content_hash.to_string(),
+                    decoder: decoder.to_string(),
+                    decoder_version: decoder_version.to_string(),
+                    format: format.to_string(),
+                    profile: SourceProfile {
+                        kind: "rawler-camera-matrix".to_string(),
+                        camera_make: "Example".to_string(),
+                        camera_model: camera_model.to_string(),
+                    },
+                },
+            )
+        };
+        let baseline = photo("rawler", "0.8.0", "ARW", "Camera");
+        let decoder = photo("other", "0.8.0", "ARW", "Camera");
+        let decoder_version = photo("rawler", "0.9.0", "ARW", "Camera");
+        let format = photo("rawler", "0.8.0", "DNG", "Camera");
+        let profile = photo("rawler", "0.8.0", "ARW", "Camera II");
+
+        let baseline_hash = exposure_hash(&baseline);
+        assert_ne!(baseline_hash, exposure_hash(&decoder));
+        assert_ne!(baseline_hash, exposure_hash(&decoder_version));
+        assert_ne!(baseline_hash, exposure_hash(&format));
+        assert_ne!(baseline_hash, exposure_hash(&profile));
+    }
+
+    #[test]
+    fn node_hash_covers_implementation_version() {
+        let document = |version| NodeHashDocument {
+            schema: SCHEMA,
+            schema_version: SCHEMA_VERSION,
+            node_type: "tone.exposure".to_string(),
+            version,
+            inputs: vec![NodeHashInput {
+                name: "image".to_string(),
+                kind: PortKind::Image,
+                hash: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    .to_string(),
+            }],
+            outputs: vec![PortDocument {
+                name: "image".to_string(),
+                kind: PortKind::Image,
+            }],
+            params: serde_json::json!({"ev": 0.5}),
+        };
+
+        assert_ne!(
+            hash_node_document(&document(1)).unwrap(),
+            hash_node_document(&document(2)).unwrap()
         );
     }
 }

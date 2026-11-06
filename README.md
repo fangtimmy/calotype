@@ -68,6 +68,7 @@ with ct.Engine() as engine:
     result = engine.render(output, long_edge=1200)
     result.save("preview.jpg")
     print(result.stats.mean_luminance)
+    print(result.diagnostics.cache_hits, result.diagnostics.cache_misses)
 
     before = engine.analyze(balanced, long_edge=1200)
     after = engine.analyze(

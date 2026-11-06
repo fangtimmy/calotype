@@ -1,11 +1,14 @@
 use std::fmt;
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{Error, Result};
 
+#[cfg(test)]
 static NEXT_IMAGE_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) struct Image {
+    #[cfg(test)]
     id: u64,
     width: u32,
     height: u32,
@@ -25,6 +28,7 @@ impl Image {
             )));
         }
         Ok(Self {
+            #[cfg(test)]
             id: NEXT_IMAGE_ID.fetch_add(1, Ordering::Relaxed),
             width,
             height,
@@ -36,6 +40,7 @@ impl Image {
         self.width
     }
 
+    #[cfg(test)]
     pub(crate) fn id(&self) -> u64 {
         self.id
     }

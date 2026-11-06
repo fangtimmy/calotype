@@ -311,25 +311,44 @@ documented. They may not create different graded results.
 
 ## 10. Caching on the GPU
 
-The engine caches textures and small generated resources, not only encoded
-previews.
+The engine has one process-local, content-addressed LRU cache for GPU resources.
+It stores decoded source textures, Image node results, Mask node results, and
+encoded Output textures. The default budget is 1 GiB and is configurable through
+the Python engine constructor.
 
-Eviction policy considers:
+Image and Mask keys combine the recursive B03 node hash with the typed resource
+kind, execution dimensions, mask tile schedule, cache schema, and shader
+manifest version. Decoded-source keys use the same source identity but omit
+execution dimensions, so changing only preview scale can reuse the
+full-resolution source texture. The source identity contains the file content
+hash, decoder name/version, detected format, and camera-profile identity.
+The cache schema and shader manifest constants are part of the engine build; a
+WGSL interface or resource-layout change must bump them so old process-local
+entries cannot be reused under new behavior.
 
-- Memory budget.
-- Recently used nodes.
-- Cost to regenerate.
-- Shared dependencies across active outputs.
-- Pinned resources required by an active render.
+Entries are charged by their logical texture payload bytes. Driver row padding,
+tiling, allocator overhead, staging buffers, and transient uncached textures are
+outside the cache budget. Insertion evicts the least recently used unpinned
+entries until the budget is satisfied. Every entry used by an active render is
+pinned until that render context is dropped, so no active input, intermediate,
+mask, or output can be evicted underneath it. A resource larger than the entire
+budget is rendered normally but not retained. If a successful eviction set
+cannot make room, the insertion leaves the existing cache unchanged.
 
-A cache miss must never trigger a silent precision or color-space downgrade.
+At native source size, the decoded Source entry owns the texture and no duplicate
+Image entry is charged for it. A downsampled preview is a distinct
+execution-sized Image entry. Repeating an unchanged render hits the encoded
+Output entry and avoids graph allocation and execution, although final readback
+and Python result construction still occur.
 
-The initial implementation keeps one GPU texture for the most recently rendered
-decoded source. Preview downsampling is a separate execution-sized texture and
-does not replace or mutate that cached source. This removes the full-resolution
-upload from repeated previews while bounding the cache to one source image.
-Intermediate-node and multi-image LRU caches remain implementation work for a
-later phase.
+A cache miss executes the same f32 Rust/wgpu/WGSL path as a cache hit.
+`Engine.render(..., cache=False)` bypasses lookup and insertion without selecting
+another precision or color path. It exists for diagnosis and equivalence tests.
+
+Render diagnostics report hits, misses, evictions, current used bytes, configured
+budget, and whether caching was bypassed. These counters describe the current
+render request. Changing only a leaf node reuses unaffected upstream and sibling
+branches while recomputing that node and its downstream output.
 
 ## 11. Performance targets
 
