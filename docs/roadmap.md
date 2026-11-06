@@ -1,5 +1,9 @@
 # Roadmap
 
+This document defines product capabilities and phase-level exit criteria. The
+authoritative implementation order and batch acceptance details live in
+[`PLAN.md`](../PLAN.md).
+
 ## Guiding rule
 
 Build one vertical slice through the final architecture. Do not begin with a

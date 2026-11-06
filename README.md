@@ -146,6 +146,7 @@ wgpu
 - [GPU and platform model](docs/gpu.md)
 - [Testing strategy](docs/testing.md)
 - [Roadmap](docs/roadmap.md)
+- [Execution plan](PLAN.md)
 - [Architecture decisions](docs/decisions/)
 
 ## Generality rule

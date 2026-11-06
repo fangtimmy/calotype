@@ -39,7 +39,8 @@ The following rules apply throughout the documentation:
 | [raw.md](raw.md) | Format-independent RAW metadata, decoding, demosaicing, and profiles |
 | [gpu.md](gpu.md) | GPU resource model, portability rules, and performance targets |
 | [testing.md](testing.md) | Correctness, portability, RAW coverage, and benchmark strategy |
-| [roadmap.md](roadmap.md) | Delivery order and acceptance gates |
+| [roadmap.md](roadmap.md) | Product phases and capability-level exit criteria |
+| [../PLAN.md](../PLAN.md) | The only authoritative execution queue and current batch |
 
 ## Decision records
 

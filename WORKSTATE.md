@@ -102,16 +102,8 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 
 ## Next Batch
 
-Move tiled mask execution from scheduling to bounded storage:
-
-1. Allocate each blur tile's intermediate `R32Float` storage locally, including
-   the vertical halo needed by the second separable pass.
-2. Map local tile coordinates back to the global image so edge clamping,
-   inversion, and composition remain identical to full-frame rendering.
-3. Add a mask-work memory budget and deterministic tile-size selection, with
-   equivalence tests across reduced tile sizes and image dimensions.
-4. Validate memory accounting, real RAW output, and paired 2K performance before
-   accepting tile-local resources.
+The authoritative execution queue is [PLAN.md](PLAN.md). The next batch is
+`B01: Preview resolution and capability errors`.
 
 ## Verification
 
