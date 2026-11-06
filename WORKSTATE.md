@@ -2,7 +2,7 @@
 
 Updated: 2026-11-06
 Branch: `rewrite/rust-core`
-Latest feature commit: `2851a3e feat: add geometric masks and typed mask combination`
+Latest feature commit: `fa31e1d feat: add color range masks and mask inversion`
 
 ## Objective
 
@@ -21,10 +21,10 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 - No code batch is in progress.
 - Implemented: RAW ingestion, white balance, exposure, saturation,
   scene-linear black/white point, log-luminance contrast, log-luminance tone
-  curve, OKLCh selective color, three-way color grading, typed luminance and
-  geometric masks, typed mask combination, masked blending, sRGB/Display P3
-  export, render analysis, a bounded diagnostic RGB view, and a one-image
-  decoded-source cache.
+  curve, OKLCh selective color, three-way color grading, typed luminance,
+  geometric and OKLCh color-range masks, typed mask inversion and combination,
+  masked blending, sRGB/Display P3 export, render analysis, a bounded diagnostic
+  RGB view, and a one-image decoded-source cache.
 - Black/white point maps Rec.2020 luminance through an explicit scene-linear
   interval. Values below the black point become zero, the white point maps to
   one, and highlights above it remain above one for later graph nodes. RGB is
@@ -50,6 +50,14 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 - `combine_masks` composes typed masks with clamped add, multiply, or subtract.
   All shape and combine nodes validate matching dimensions at graph construction
   time and remain on the same Rust/wgpu processing path.
+- Color-range masks combine independent OKLCh hue, OKLCh chroma, and
+  scene-linear Rec.2020 luminance qualifications on the GPU. Hue distance wraps
+  across zero degrees, and near-neutral hue is smoothly suppressed to avoid
+  unstable color selection. Hue, chroma, and tone ranges each have independent
+  feathering.
+- `invert_mask` is a typed one-input mask node computing `1 - coverage`. It can
+  feed mask combination or blending and participates in the same shared-branch
+  cache and dimension validation.
 - Masked blending mixes two dimension-matched image branches using the typed
   scalar mask. A zero mask is exactly the base branch, a one mask is exactly the
   adjusted branch, and alpha is mixed independently of color. Shared graph
@@ -68,16 +76,17 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 
 ## Next Batch
 
-Add color-range masking for professional local adjustments:
+Reduce local-mask overhead before adding more qualifier types:
 
-1. Add a typed color-range mask combining OKLCh hue/chroma constraints with
-   scene-linear luminance bounds and independent feathering.
-2. Add explicit mask inversion so range selections can protect instead of
-   select.
-3. Validate hue wraparound, neutral-color handling, feather boundaries, mask
-   composition, and a real RAW sky or foliage selection.
-4. Measure preview cost on a combined geometric/color/luminance mask chain and
-   update the Python stub and mask/API docs.
+1. Profile the current base, mask-generation, combination, inversion, exposure,
+   and blend stages separately to identify submission versus bandwidth cost.
+2. Store typed masks in a single-channel GPU format end-to-end while keeping RGB
+   image branches in `RGBA32Float`; avoid changing mask arithmetic or validation.
+3. Remove avoidable standalone mask passes where a consumer can apply the same
+   scalar operation without changing graph semantics.
+4. Re-render the real RAW reference at full resolution, compare the affected
+   pixels against the current artifacts, and benchmark paired 2K renders before
+   accepting the optimization.
 
 ## Verification
 
@@ -95,23 +104,24 @@ uv run pytest -q
 
 Latest batch verification:
 
-- All Rust, Clippy, Ruff, and pytest gates pass: 25 Rust tests, 14 Python tests.
+- All Rust, Clippy, Ruff, and pytest gates pass: 29 Rust tests, 15 Python tests.
 - Release wheel builds for abi3 Python >= 3.10 and declares `numpy>=2.0`.
-- Real RAW: Sony ILCE-7CM2 `DSC00971.ARW`, 3072x4608. The local adjustment
-  multiplied a reversed linear sky gradient by a `-1.5..6.0 EV` luminance mask
-  and a feathered radial cloud mask, then applied `+0.2 EV` to the sky and
-  `+0.35 EV` to the cloud region.
-- Full-frame mean output luminance changed from `0.1405` to `0.1612`; low
-  clipping stayed at `3.34%`, while high clipping changed from `0.0073%` to
-  `0.0249%`.
+- Real RAW: Sony ILCE-7CM2 `DSC00971.ARW`, 3072x4608. The base used
+  `5600 K / +4` white balance, `+0.7 EV` exposure, black/white point, contrast,
+  and saturation. An OKLCh sky mask (`hue 221`, `28 deg` range, `12 deg` feather,
+  chroma `0.02..0.18`, tone `-2..+2 EV`) was multiplied by a reversed linear
+  gradient for `-0.45 EV` on the sky. Its inverse was multiplied by a lower-frame
+  gradient and `-4..+1 EV` luminance range for `+0.35 EV` on the structures.
+- Full-resolution mean output luminance changed from `0.1870` to `0.1920`; low
+  and high clipping both remained at `0.02%`.
 - Apple M4 Pro / Metal, warm decoded-source cache, 21 paired 2K-long-edge
-  samples: base median `65.10 ms`, combined local-adjustment median `131.29 ms`,
-  and `66.19 ms` measured overhead for the added mask, combine, exposure, and
-  blend passes.
-- The regenerated base output matches the previous full-resolution artifact
-  exactly after JPEG decode (`AE 0`, `PAE 0`, `RMSE 0`), confirming no global
-  rendering regression.
+  samples: base median `64.75 ms`, combined local-adjustment median `153.47 ms`,
+  and `88.72 ms` measured overhead. This regression is the next optimization
+  target rather than an accepted interactive endpoint.
 - Exported Display P3 JPEGs contain an ICC profile identified as `Display P3`.
+- Comparison artifacts (gitignored):
+  `artifacts/color-range-masks/base-display-p3.jpg` and
+  `artifacts/color-range-masks/local-display-p3.jpg`.
 
 Also render a real RAW sample and validate the exported ICC profile for every
 batch.
