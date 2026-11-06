@@ -482,7 +482,7 @@ throughput conclusions.
 | --- | --- | --- | --- |
 | `macos-m4pro-metal` | macOS 27.2, Apple M4 Pro 16-core GPU, 24 GB, Metal 4 | Metal | Correctness and performance |
 | `linux-bookworm-arm64-lavapipe` | Debian 12 arm64 container, Rust 1.89, Mesa 22.3.6 / LLVM 15.0.6, Vulkan loader 1.3.239 | Vulkan software | Correctness only |
-| `github-macos-15-metal` | GitHub-hosted `macos-15` runner | Metal | Correctness and wheel smoke |
+| `github-macos-26-metal` | GitHub-hosted `macos-26` runner | Metal | Correctness and wheel smoke |
 | `github-ubuntu-24.04-lavapipe` | GitHub-hosted `ubuntu-24.04` runner in the same container | Vulkan software | Correctness and wheel smoke |
 
 Each conformance artifact records the actual adapter name, driver, backend,

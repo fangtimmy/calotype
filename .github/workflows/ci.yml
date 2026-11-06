@@ -19,7 +19,7 @@ jobs:
           path: ${{ runner.temp }}/calotype-linux-artifacts
 
   macos:
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.89.0
