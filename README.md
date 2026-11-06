@@ -74,7 +74,15 @@ uv run python examples/raw_preview.py input.ARW
 uv run python examples/synthetic_preview.py
 uv run pytest
 cargo test
+./scripts/verify.sh macos /tmp/calotype-macos-artifacts
+./scripts/test-linux-container.sh
 ```
+
+The Linux script builds a Debian environment with Mesa lavapipe and runs the
+same Gate commands inside Vulkan. CI also builds and smoke-tests abi3 wheels on
+macOS and Linux. The Linux source tree is copied into the image; only the
+artifacts directory is mounted writable, so the host Python extension cannot be
+modified. Lavapipe is a correctness profile only.
 
 ## Design goals
 

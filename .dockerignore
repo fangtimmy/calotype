@@ -1,0 +1,13 @@
+.git
+.venv
+target
+dist
+artifacts
+.pytest_cache
+.ruff_cache
+tests/fixtures/local
+**/*.so
+**/*.dylib
+**/*.dll
+**/__pycache__
+

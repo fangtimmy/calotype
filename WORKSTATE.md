@@ -2,7 +2,7 @@
 
 Updated: 2026-11-06
 Branch: `rewrite/rust-core`
-Latest feature commit: `feat: fix preview execution resolution` (B01)
+Latest feature commit: `feat: add Linux conformance verification` (B02).
 
 ## Objective
 
@@ -17,8 +17,11 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 
 ## Current State
 
-- The implementation worktree is clean after the companion documentation commit.
-- No code batch is in progress.
+- B02 adds a reproducible Debian/Linux container with Mesa lavapipe, a shared
+  macOS/Linux verification script, deterministic cross-backend conformance
+  fixture and comparison, abi3 wheel installation smoke tests, and a GitHub
+  Actions macOS/Linux/compare matrix. The Linux source is copied into the image
+  and the host repository is never mounted into the container.
 - Implemented: RAW ingestion, white balance, exposure, saturation,
   scene-linear black/white point, log-luminance contrast, log-luminance tone
   curve, OKLCh selective color, three-way color grading, typed luminance,
@@ -123,7 +126,7 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 ## Next Batch
 
 The authoritative execution queue is [PLAN.md](PLAN.md). The next batch is
-`B02: Linux conformance and wheel build`.
+`B03: Graph schema and persistence`.
 
 ## Verification
 
@@ -141,32 +144,30 @@ uv run pytest -q
 
 Latest batch verification:
 
-- All gates pass: `cargo fmt`, Clippy with `-D warnings`, 49 Rust tests, Ruff
-  check/format, release `maturin develop`, and 19 Python tests.
-- Synthetic coverage includes high-frequency rejection, unit impulse energy,
-  soft and hard normalized mask-edge alignment between preview and full
-  resolution, multiple aspect ratios, branched graphs, multiple outputs, mixed
-  source diagnostics, capability-gate errors, and a texture-allocation assertion
-  that every non-source preview intermediate is at execution size.
-- Capability rejection was exercised against the live adapter by requesting a
-  `16385 x 2` synthetic image against the queried 16384-pixel limit; it raised
-  `ImageTooLargeError` before allocation.
-- Real RAW: Sony ILCE-7CM2 `DSC00971.ARW`, decoded upright at 3072x4608.
-  Apple M4 Pro / Metal reported `max_texture_dimension_2d=16384`,
-  `max_storage_buffer_binding_size=4294967292`, workgroup size `1024x1024x1024`,
-  1024 invocations per workgroup, 65535 workgroups per dimension,
-  `Rgba32Float`/`R32Float`/`Rgba8Unorm` storage support, and `Rgba32Float`
-  filtering support.
-- Paired 2K preview benchmark, same grading graph, warm decoded-source cache,
-  15 renders per state: before `67.82 ms` median with full 3072x4608 graph
-  execution; after `12.33 ms` median with `area-average` execution at
-  1365x2048. This is a 5.50x speedup and 81.8% lower wall time.
-- Before/after JPEG comparison at 1365x2048: normalized RMSE `0.00698931`
-  (about 1.78 8-bit levels), PAE `0.286275`, PSNR `43.11 dB`; only 0.086% of
-  pixels exceeded a 5% luminance difference. The preview visibly removes
-  high-frequency aliasing rather than adding it.
-- Both compared JPEGs and the example PNGs carry a Display P3 ICC profile.
-  Benchmark artifacts are gitignored under `artifacts/b01-preview/`.
+- `scripts/verify.sh` passes from the same source on macOS Metal and in the
+  Debian 12 arm64 Linux container.
+- Both platforms pass `cargo fmt`, Clippy with `-D warnings`, 49 Rust tests,
+  Ruff check/format, release `maturin develop`, and 19 Python tests.
+- The Linux adapter is `llvmpipe (LLVM 15.0.6, 128 bits)` through Vulkan,
+  Mesa 22.3.6, with all required f32/R32Float/RGBA8 storage capabilities.
+- Built and installed wheels:
+  `calotype-0.1.0-cp310-abi3-macosx_11_0_arm64.whl` and
+  `calotype-0.1.0-cp310-abi3-manylinux_2_35_aarch64.whl`.
+- Both wheels render the synthetic conformance graph from a clean environment
+  and match their source build pixel-for-pixel.
+- macOS Metal and Linux Vulkan/lavapipe produce pixel-identical sRGB and Display
+  P3 conformance outputs. Adapter, color space, dimensions, ICC semantics, and
+  output statistics also match.
+- The Linux image contains its own source copy and never mounts the host
+  repository. A full Linux run left the host
+  `python/calotype/_native.abi3.so` hash unchanged and it remained a Mach-O
+  arm64 binary; the host extension also imported successfully afterward.
+- macOS real-RAW acceptance rendered Sony ILCE-7CM2 `DSC00971.ARW` from
+  3072x4608 to an 800x1200 Display P3 preview with `area-average` resampling.
+  The PNG contains a 600-byte Display P3 ICC profile.
+- CI is configured to run the macOS and Linux jobs plus a separate artifact
+  comparison. GitHub-hosted execution was not observed in this local run and is
+  not claimed as verified.
 
-Also render a real RAW sample and validate the exported ICC profile for every
-batch.
+Performance validation remains assigned to named hardware profiles. Lavapipe is
+not used for any latency or throughput conclusion.

@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Verify Linux in Mesa lavapipe container
+        env:
+          CALOTYPE_LINUX_ARTIFACTS: ${{ runner.temp }}/calotype-linux-artifacts
+        run: ./scripts/test-linux-container.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: calotype-linux
+          path: ${{ runner.temp }}/calotype-linux-artifacts
+
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.13.6"
+      - name: Verify macOS and build wheel
+        env:
+          CALOTYPE_MACOS_ARTIFACTS: ${{ runner.temp }}/calotype-macos-artifacts
+        run: ./scripts/verify.sh macos "$CALOTYPE_MACOS_ARTIFACTS"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: calotype-macos
+          path: ${{ runner.temp }}/calotype-macos-artifacts
+
+  conformance:
+    needs: [linux, macos]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Compare macOS Metal and Linux Vulkan renders
+        run: |
+          python3 tests/conformance/compare.py \
+            --reference artifacts/calotype-macos/conformance \
+            --candidate artifacts/calotype-linux/conformance

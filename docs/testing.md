@@ -131,22 +131,88 @@ Cover:
 
 ## 4. Cross-platform conformance
 
-CI should run on macOS and Linux when practical.
+CI runs the same source checkout on macOS/Metal and Linux/Vulkan. The Linux job
+uses Mesa lavapipe in a Debian container, so it proves shader and API
+correctness but contributes no performance result.
 
-Headless Linux CI may use a software graphics adapter. That validates correctness,
-not performance. GPU performance benchmarks run on named hardware profiles.
+### 4.1 Deterministic fixture
 
-Conformance output compares:
+`tests/conformance/render_fixture.py` builds `grading-mask-chain-v1` entirely
+from the SDK's procedural test pattern. The graph includes white balance,
+exposure, contrast, three-way grading, selective color, brush and radial masks,
+mask combination, mask blur, masked exposure fusion, and sRGB/Display P3 output.
+It renders at a presentation definition of 320x200 and an execution size of
+160x100.
 
-- Output dimensions.
-- Color space and metadata.
-- Image difference metrics.
-- Statistics.
-- Graph serialization.
-- Cache behavior.
+The script writes:
 
-Cross-backend floating-point differences are accepted only inside documented
-tolerances. A difference outside tolerance is a release blocker.
+- PNG outputs and raw RGB8 bytes for each color space.
+- Output dimensions, color space, definition/execution size, and resampling.
+- Adapter, driver, backend, and capability limits.
+- Channel range, luminance, and clipping statistics.
+- ICC profile size and semantic hash.
+
+The ICC creation timestamp at header bytes 24 through 35 is excluded from the
+semantic hash. That field is intentionally generated at profile creation time;
+all other ICC bytes must match.
+
+### 4.2 Acceptance tolerance
+
+Cross-backend comparison is performed by `tests/conformance/compare.py`.
+Dimensions, color space, execution diagnostics, output names, and ICC semantics
+must match exactly. Pixel and statistic differences must satisfy all of:
+
+| Measurement | Maximum difference |
+| --- | --- |
+| Per-channel encoded pixel value | 3 levels out of 255 |
+| Normalized RGB RMSE | 0.003 |
+| PSNR | At least 40 dB |
+| Channel min/max statistic | 1 level |
+| Mean luminance | 1/255 |
+| Low/high clipping percentage | 0.1 percentage point |
+
+A same-platform comparison between a source build and an installed wheel must
+be pixel-identical. Cross-platform differences outside the table above are a
+release blocker.
+
+The B02 acceptance run between `macos-m4pro-metal` and
+`linux-bookworm-arm64-lavapipe` produced identical RGB bytes for both outputs
+(maximum channel delta 0, normalized RMSE 0). The tolerance remains as headroom
+for other conforming floating-point implementations.
+
+### 4.3 Reproducing locally
+
+macOS:
+
+```bash
+./scripts/verify.sh macos /tmp/calotype-macos-artifacts
+```
+
+Linux:
+
+```bash
+CALOTYPE_LINUX_ARTIFACTS=/tmp/calotype-linux-artifacts \
+  ./scripts/test-linux-container.sh
+```
+
+Compare the artifacts:
+
+```bash
+uv run python tests/conformance/compare.py \
+  --reference /tmp/calotype-macos-artifacts/conformance \
+  --candidate /tmp/calotype-linux-artifacts/conformance
+```
+
+Both verification paths run the full Rust, Clippy, Ruff, Python SDK, synthetic
+GPU render, abi3 wheel build, clean-environment wheel installation, and wheel
+render smoke test. The GitHub Actions matrix uploads both conformance artifacts
+and runs the final comparison in a third job.
+
+The Linux container does not mount the host repository. Docker copies the source
+into the image, excludes native libraries and existing build directories from
+the build context, and mounts only the artifacts directory writable. In
+particular, `maturin develop` inside the container cannot overwrite the host
+`python/calotype/_native.abi3.so`.
 
 ## 5. Reference implementation
 

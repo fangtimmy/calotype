@@ -350,3 +350,24 @@ Conformance covers:
 - Resize and output transforms.
 - Statistics.
 - Serialization and cache round trips.
+
+## 15. Validation profiles
+
+Correctness profiles are named separately from performance profiles. A software
+adapter establishes API and shader correctness but never supplies latency or
+throughput conclusions.
+
+| Profile | Environment | Adapter path | Use |
+| --- | --- | --- | --- |
+| `macos-m4pro-metal` | macOS 27.2, Apple M4 Pro 16-core GPU, 24 GB, Metal 4 | Metal | Correctness and performance |
+| `linux-bookworm-arm64-lavapipe` | Debian 12 arm64 container, Rust 1.89, Mesa 22.3.6 / LLVM 15.0.6, Vulkan loader 1.3.239 | Vulkan software | Correctness only |
+| `github-macos-14-metal` | GitHub-hosted `macos-14` runner | Metal | Correctness and wheel smoke |
+| `github-ubuntu-24.04-lavapipe` | GitHub-hosted `ubuntu-24.04` runner in the same container | Vulkan software | Correctness and wheel smoke |
+
+Each conformance artifact records the actual adapter name, driver, backend,
+capabilities, render dimensions, and resampling policy. The declared profile is
+context; the artifact is the evidence.
+
+The renderer remains capability-driven. Mesa loader variables and software-ICD
+selection exist only in the Linux test container. There is no renderer,
+shader, graph, or color-management branch for Vulkan or Mesa.
