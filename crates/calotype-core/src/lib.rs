@@ -3,6 +3,7 @@
 mod color;
 mod error;
 mod graph;
+mod graph_schema;
 mod raw;
 mod render;
 mod source;

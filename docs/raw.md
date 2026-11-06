@@ -55,6 +55,11 @@ Required fields:
 Optional fields are represented as absent. They are never filled with plausible
 but invented values.
 
+`Photo.source_hash` uses lowercase `sha256:<hex>` over the exact bytes passed to
+the decoder. Graph persistence also stores the decoder version, detected format,
+and structured profile identity; all must match an explicitly supplied source
+when loading.
+
 ## 4. Pixel representations
 
 The normalized input may be one of several representations:

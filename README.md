@@ -8,6 +8,8 @@ plus scene-linear black/white point, log-luminance tone curve, and OKLCh
 selective-color plus three-way color-grade nodes currently available. Typed
 luminance, geometric, OKLCh color-range, and freehand brush masks, mask inversion
 and combination, typed mask blur, and masked blending support local adjustments.
+Graphs serialize as deterministic, versioned JSON and rebind RAW sources by
+content hash when loaded.
 
 calotype is a local, deterministic, non-destructive image color-grading engine
 designed to be driven by AI-written Python programs.
@@ -56,6 +58,10 @@ with ct.Engine() as engine:
     )
     localized = graph.blend(graded, graph.exposure(graded, ev=-0.4), highlights)
     output = graph.output(localized, color_space="display-p3")
+
+    graph.save("grade.calotype.json")
+    restored = ct.Graph.load("grade.calotype.json", sources=[photo])
+    output = restored.output_handle("main")
 
     result = engine.render(output, long_edge=1200)
     result.save("preview.jpg")

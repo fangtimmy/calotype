@@ -28,6 +28,12 @@ pyo3::create_exception!(
     CapabilityError,
     "The source image exceeds the current GPU execution limit."
 );
+pyo3::create_exception!(
+    _native,
+    GraphError,
+    PyValueError,
+    "A graph document or source binding is invalid."
+);
 
 #[pyclass(module = "calotype._native")]
 struct Engine {
@@ -265,6 +271,60 @@ impl Graph {
         Self {
             inner: Arc::new(Mutex::new(CoreGraph::new())),
         }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (document, *, sources=None))]
+    fn from_json(
+        py: Python<'_>,
+        document: &str,
+        sources: Option<Vec<Py<Photo>>>,
+    ) -> PyResult<Self> {
+        let bindings = source_bindings(py, sources)?;
+        let document = document.as_bytes().to_vec();
+        let graph = py
+            .detach(move || CoreGraph::from_json(&document, &bindings))
+            .map_err(to_graph_error)?;
+        Ok(Self {
+            inner: Arc::new(Mutex::new(graph)),
+        })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (path, *, sources=None))]
+    fn load(py: Python<'_>, path: PathBuf, sources: Option<Vec<Py<Photo>>>) -> PyResult<Self> {
+        let bindings = source_bindings(py, sources)?;
+        let graph = py
+            .detach(move || CoreGraph::load(path, &bindings))
+            .map_err(to_graph_error)?;
+        Ok(Self {
+            inner: Arc::new(Mutex::new(graph)),
+        })
+    }
+
+    fn to_json(&self, py: Python<'_>) -> PyResult<String> {
+        let graph = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .clone();
+        let bytes = py
+            .detach(move || graph.canonical_bytes())
+            .map_err(to_graph_error)?;
+        String::from_utf8(bytes)
+            .map_err(|error| GraphError::new_err(format!("serialized graph is not UTF-8: {error}")))
+    }
+
+    fn save(&self, py: Python<'_>, path: PathBuf) -> PyResult<()> {
+        let bytes = {
+            self.inner
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+                .canonical_bytes()
+                .map_err(to_graph_error)?
+        };
+        py.detach(move || std::fs::write(path, bytes))
+            .map_err(|error| to_graph_error(error.into()))
     }
 
     #[pyo3(signature = (*, width=1600, height=1000))]
@@ -677,17 +737,39 @@ impl Graph {
         Ok(self.node(id))
     }
 
-    #[pyo3(signature = (image, *, color_space="srgb"))]
-    fn output(&self, image: &Node, color_space: &str) -> PyResult<Node> {
+    #[pyo3(signature = (image, *, color_space="srgb", name=None))]
+    fn output(&self, image: &Node, color_space: &str, name: Option<&str>) -> PyResult<Node> {
         self.ensure_same_graph(image)?;
         let color_space = ColorSpace::parse(color_space).map_err(to_value_error)?;
+        let mut graph = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?;
+        let id = match name {
+            Some(name) => graph.output_named(image.id, color_space, name),
+            None => graph.output(image.id, color_space),
+        }
+        .map_err(to_value_error)?;
+        Ok(self.node(id))
+    }
+
+    fn output_handle(&self, name: &str) -> PyResult<Node> {
         let id = self
             .inner
             .lock()
             .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
-            .output(image.id, color_space)
+            .output_handle(name)
             .map_err(to_value_error)?;
         Ok(self.node(id))
+    }
+
+    #[getter]
+    fn output_names(&self) -> PyResult<Vec<String>> {
+        Ok(self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .output_names())
     }
 }
 
@@ -749,8 +831,13 @@ impl Photo {
     }
 
     #[getter]
-    fn decoder(&self) -> &'static str {
+    fn decoder(&self) -> String {
         self.inner.decoder()
+    }
+
+    #[getter]
+    fn source_hash(&self) -> &str {
+        self.inner.source_hash()
     }
 
     #[getter]
@@ -778,6 +865,10 @@ impl Photo {
         let mut metadata = BTreeMap::from([
             ("decoder".to_string(), self.inner.decoder().to_string()),
             ("format".to_string(), self.inner.format().to_string()),
+            (
+                "source_hash".to_string(),
+                self.inner.source_hash().to_string(),
+            ),
             (
                 "camera_make".to_string(),
                 self.inner.camera_make().to_string(),
@@ -1023,6 +1114,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
         "ImageTooLargeError",
         module.py().get_type::<ImageTooLargeError>(),
     )?;
+    module.add("GraphError", module.py().get_type::<GraphError>())?;
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }
@@ -1037,4 +1129,16 @@ fn to_runtime_error(error: calotype_core::Error) -> PyErr {
 
 fn to_value_error(error: calotype_core::Error) -> PyErr {
     PyValueError::new_err(error.to_string())
+}
+
+fn to_graph_error(error: calotype_core::Error) -> PyErr {
+    GraphError::new_err(error.to_string())
+}
+
+fn source_bindings(py: Python<'_>, sources: Option<Vec<Py<Photo>>>) -> PyResult<Vec<CorePhoto>> {
+    Ok(sources
+        .unwrap_or_default()
+        .iter()
+        .map(|source| source.borrow(py).inner.clone())
+        .collect())
 }

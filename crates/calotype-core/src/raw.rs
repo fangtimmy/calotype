@@ -1,17 +1,21 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::{fmt, fmt::Display};
 
 use rawler::RawImage;
 use rawler::decoders::RawDecodeParams;
 use rawler::imgop::develop::{Intermediate, ProcessingStep, RawDevelop};
 use rawler::imgop::xyz::Illuminant;
 use rawler::rawsource::RawSource;
+use sha2::{Digest, Sha256};
 
 use crate::color::REC2020_TO_XYZ;
 use crate::source::Image;
 use crate::{Error, Result};
 
-const DECODER_NAME: &str = "rawler 0.8.0";
+const DECODER_NAME: &str = "rawler";
+const DECODER_VERSION: &str = "0.8.0";
+const CAMERA_PROFILE_KIND: &str = "rawler-camera-matrix";
 
 const PRIORITY_ILLUMINANTS: [Illuminant; 8] = [
     Illuminant::D65,
@@ -24,12 +28,67 @@ const PRIORITY_ILLUMINANTS: [Illuminant; 8] = [
     Illuminant::Flash,
 ];
 
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) struct SourceProfile {
+    pub kind: String,
+    pub camera_make: String,
+    pub camera_model: String,
+}
+
+impl Display for SourceProfile {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{}:{}:{}",
+            self.kind, self.camera_make, self.camera_model
+        )
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) struct SourceIdentity {
+    pub content_hash: String,
+    pub decoder: String,
+    pub decoder_version: String,
+    pub format: String,
+    pub profile: SourceProfile,
+}
+
+impl SourceIdentity {
+    fn from_metadata(
+        content_hash: String,
+        format: String,
+        camera_make: String,
+        camera_model: String,
+    ) -> Self {
+        Self {
+            content_hash,
+            decoder: DECODER_NAME.to_string(),
+            decoder_version: DECODER_VERSION.to_string(),
+            format,
+            profile: SourceProfile {
+                kind: CAMERA_PROFILE_KIND.to_string(),
+                camera_make,
+                camera_model,
+            },
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(image_id: u64) -> Self {
+        Self::from_metadata(
+            format!("sha256:{image_id:064x}"),
+            "TEST".to_string(),
+            "calotype".to_string(),
+            "synthetic fixture".to_string(),
+        )
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Photo {
     image: Arc<Image>,
-    format: String,
-    camera_make: String,
-    camera_model: String,
+    source: SourceIdentity,
     lens_model: Option<String>,
     orientation: Option<u16>,
 }
@@ -50,19 +109,23 @@ impl Photo {
     }
 
     pub fn format(&self) -> &str {
-        &self.format
+        &self.source.format
     }
 
-    pub fn decoder(&self) -> &'static str {
-        DECODER_NAME
+    pub fn decoder(&self) -> String {
+        format!("{DECODER_NAME} {DECODER_VERSION}")
+    }
+
+    pub fn source_hash(&self) -> &str {
+        &self.source.content_hash
     }
 
     pub fn camera_make(&self) -> &str {
-        &self.camera_make
+        &self.source.profile.camera_make
     }
 
     pub fn camera_model(&self) -> &str {
-        &self.camera_model
+        &self.source.profile.camera_model
     }
 
     pub fn lens_model(&self) -> Option<&str> {
@@ -76,6 +139,29 @@ impl Photo {
     pub(crate) fn image(&self) -> Arc<Image> {
         Arc::clone(&self.image)
     }
+
+    pub(crate) fn source_identity(&self) -> &SourceIdentity {
+        &self.source
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(image: Image, content_hash: &str) -> Self {
+        Self {
+            image: Arc::new(image),
+            source: SourceIdentity::from_metadata(
+                content_hash.to_string(),
+                "TEST".to_string(),
+                "calotype".to_string(),
+                "synthetic fixture".to_string(),
+            ),
+            lens_model: None,
+            orientation: None,
+        }
+    }
+}
+
+fn content_hash(bytes: &[u8]) -> String {
+    format!("sha256:{:x}", Sha256::digest(bytes))
 }
 
 fn decode(path: &Path) -> Result<Photo> {
@@ -85,6 +171,7 @@ fn decode(path: &Path) -> Result<Photo> {
             path.display()
         ))
     })?;
+    let digest = content_hash(source.buf());
     let decoder = rawler::get_decoder(&source).map_err(rawler_error)?;
     let params = RawDecodeParams::default();
     let raw = decoder
@@ -109,9 +196,7 @@ fn decode(path: &Path) -> Result<Photo> {
 
     Ok(Photo {
         image: Arc::new(image),
-        format,
-        camera_make: metadata.make,
-        camera_model: metadata.model,
+        source: SourceIdentity::from_metadata(digest, format, metadata.make, metadata.model),
         lens_model: metadata.lens.map(|lens| lens.lens_name),
         orientation,
     })

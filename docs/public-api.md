@@ -137,6 +137,10 @@ photo.metadata
 Metadata is read-only. Fields vary by input format; unsupported values are
 explicitly `None`, not fabricated defaults.
 
+`photo.source_hash` is `sha256:<hex>` over the exact file bytes supplied to the
+decoder. It is the persistent source identity used by graph documents, not a
+temporary path or process-local Image ID.
+
 ## 5. Graph construction
 
 The graph API creates nodes and returns typed handles. It does not execute work
@@ -172,10 +176,25 @@ Implemented numerical nodes currently include:
 | `graph.invert_mask(mask)` | One mask | Scalar coverage inversion |
 | `graph.combine_masks(left, right, operation=...)` | Matching masks; `add`, `multiply`, or `subtract` | Clamped coverage composition |
 | `graph.blend(base, adjusted, mask)` | Two matching image branches and one matching mask | Normal blend from base to adjusted |
-| `graph.output(image, color_space=...)` | `srgb`, `display-p3` | Display encoding and ICC metadata |
+| `graph.output(image, color_space=..., name=...)` | `srgb`, `display-p3`, optional unique name | Display encoding, ICC metadata, and a named graph endpoint |
 
 The SDK should offer concise helpers for common sequences, but helpers must be
 ordinary graph builders. There must be no hidden undeletable nodes.
+
+Named outputs are handles into the same graph:
+
+```python
+graph.output(graded, color_space="srgb", name="main")
+graph.output(graded, color_space="display-p3", name="proof-p3")
+
+main = graph.output_handle("main")
+print(graph.output_names)
+```
+
+If `name` is omitted, the first available name is chosen from `main`,
+`output-2`, `output-3`, and so on. Existing unnamed `graph.output(...)` calls
+therefore continue to work. Names are unique within a graph and are preserved
+by serialization.
 
 ## 6. Masks and branching
 
@@ -382,12 +401,36 @@ Graphs serialize independently of Python objects:
 
 ```python
 graph.save("grade.calotype.json")
-restored = ct.Graph.load("grade.calotype.json")
+payload = graph.to_json()
+
+restored = ct.Graph.load(
+    "grade.calotype.json",
+    sources=[photo],
+)
+main = restored.output_handle("main")
+result = engine.render(main, long_edge=2048)
 ```
 
-Serialized graphs use stable node identifiers, typed ports, explicit parameter
-values, and a schema version. They may reference source files by content hash and
-path, but they never serialize Python object pointers or closures.
+`ct.Graph.from_json(payload, sources=[photo])` performs the same operation from
+memory. Loading returns a normal mutable graph; new nodes and outputs may be
+appended without changing previously saved bytes.
+
+Serialized graphs use stable node IDs, node type/version identifiers, explicit
+Image/Mask/Output port kinds, named outputs, and explicit parameter values. The
+JSON is canonical and byte-stable. It never contains Python object pointers,
+callbacks, module paths, temporary GPU identities, or source file paths.
+
+RAW source nodes contain the SHA-256 content hash, decoder name/version, detected
+format, and structured camera-profile identity. `sources` is an explicit
+`Photo` binding list. Loading fails when a required content hash is missing, more
+than one supplied Photo has the same complete identity, or decoder/profile
+metadata is incompatible. The loader never selects a source by path or by an
+in-memory Image ID.
+
+Unknown schemas, versions, node types, fields, parameter fields, ports, and
+invalid source bindings raise `GraphError`. It subclasses `ValueError`.
+See [node-graph.md](node-graph.md#11-serialization) for the current
+`calotype.graph` schema.
 
 ## 10. Errors
 
@@ -420,6 +463,10 @@ such as a storage texture format or minimum compute workgroup capability.
 the current device limit. Until tiled execution is available, preview requests do
 not bypass the full-size source texture requirement. Error messages include the
 requested dimensions and the queried adapter limit where applicable.
+
+Graph document parsing, schema validation, parameter reconstruction, and source
+binding failures raise `GraphError`. Invalid arguments to graph construction
+methods continue to raise `ValueError` directly.
 
 ## 11. No implicit fallback
 

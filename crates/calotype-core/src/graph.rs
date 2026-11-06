@@ -1,7 +1,8 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::Photo;
-use crate::color;
+use crate::raw::SourceIdentity;
 use crate::source::Image;
 use crate::{Error, Result};
 
@@ -17,6 +18,10 @@ pub struct MaskId(NodeId);
 impl MaskId {
     pub(crate) fn node_id(self) -> NodeId {
         self.0
+    }
+
+    pub(crate) fn from_node_id(id: NodeId) -> Self {
+        Self(id)
     }
 }
 
@@ -166,14 +171,20 @@ pub(crate) enum Node {
     },
     Decoded {
         image: Arc<Image>,
+        source: SourceIdentity,
     },
     Exposure {
         input: NodeId,
         ev: f32,
     },
-    ColorMatrix {
+    WhiteBalance {
         input: NodeId,
-        matrix: [[f32; 3]; 3],
+        temperature: f32,
+        tint: f32,
+    },
+    Saturation {
+        input: NodeId,
+        amount: f32,
     },
     Contrast {
         input: NodeId,
@@ -245,7 +256,8 @@ impl Node {
             Self::Synthetic { .. }
                 | Self::Decoded { .. }
                 | Self::Exposure { .. }
-                | Self::ColorMatrix { .. }
+                | Self::WhiteBalance { .. }
+                | Self::Saturation { .. }
                 | Self::Contrast { .. }
                 | Self::LogToneCurve { .. }
                 | Self::BlackWhitePoint { .. }
@@ -258,7 +270,8 @@ impl Node {
 
 #[derive(Clone, Debug, Default)]
 pub struct Graph {
-    nodes: Vec<Node>,
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) outputs: BTreeMap<String, NodeId>,
 }
 
 impl Graph {
@@ -276,12 +289,14 @@ impl Graph {
     pub fn source(&mut self, photo: &Photo) -> NodeId {
         self.push(Node::Decoded {
             image: photo.image(),
+            source: photo.source_identity().clone(),
         })
     }
 
     #[cfg(test)]
     pub(crate) fn decoded_for_test(&mut self, image: Arc<Image>) -> NodeId {
-        self.push(Node::Decoded { image })
+        let source = SourceIdentity::for_test(image.id());
+        self.push(Node::Decoded { image, source })
     }
 
     pub fn exposure(&mut self, input: NodeId, ev: f32) -> Result<NodeId> {
@@ -304,9 +319,10 @@ impl Graph {
                 "white-balance tint must be between -100 and 100",
             ));
         }
-        Ok(self.push(Node::ColorMatrix {
+        Ok(self.push(Node::WhiteBalance {
             input,
-            matrix: color::white_balance_matrix(temperature, tint),
+            temperature,
+            tint,
         }))
     }
 
@@ -315,10 +331,7 @@ impl Graph {
         if !amount.is_finite() || !(0.0..=4.0).contains(&amount) {
             return Err(Error::graph("saturation amount must be between 0 and 4"));
         }
-        Ok(self.push(Node::ColorMatrix {
-            input,
-            matrix: color::saturation_matrix(amount),
-        }))
+        Ok(self.push(Node::Saturation { input, amount }))
     }
 
     pub fn contrast(&mut self, input: NodeId, amount: f32) -> Result<NodeId> {
@@ -470,8 +483,61 @@ impl Graph {
     }
 
     pub fn output(&mut self, input: NodeId, color_space: ColorSpace) -> Result<NodeId> {
+        let name = self.next_output_name();
+        self.output_named(input, color_space, &name)
+    }
+
+    pub fn output_named(
+        &mut self,
+        input: NodeId,
+        color_space: ColorSpace,
+        name: &str,
+    ) -> Result<NodeId> {
         self.require_image(input)?;
-        Ok(self.push(Node::Output { input, color_space }))
+        validate_output_name(name)?;
+        if self.outputs.contains_key(name) {
+            return Err(Error::graph(format!("output name {name:?} already exists")));
+        }
+        let id = self.push(Node::Output { input, color_space });
+        self.outputs.insert(name.to_string(), id);
+        Ok(id)
+    }
+
+    pub fn output_handle(&self, name: &str) -> Result<NodeId> {
+        self.outputs
+            .get(name)
+            .copied()
+            .ok_or_else(|| Error::graph(format!("output {name:?} does not exist")))
+    }
+
+    pub fn output_names(&self) -> Vec<String> {
+        self.outputs.keys().cloned().collect()
+    }
+
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>> {
+        crate::graph_schema::to_bytes(self)
+    }
+
+    pub fn canonical_hash(&self) -> Result<String> {
+        crate::graph_schema::graph_hash(self)
+    }
+
+    pub fn node_hash(&self, id: NodeId) -> Result<String> {
+        crate::graph_schema::node_hash(self, id)
+    }
+
+    pub fn from_json(json: &[u8], sources: &[Photo]) -> Result<Self> {
+        crate::graph_schema::from_bytes(json, sources)
+    }
+
+    pub fn load(path: impl AsRef<std::path::Path>, sources: &[Photo]) -> Result<Self> {
+        let json = std::fs::read(path)?;
+        Self::from_json(&json, sources)
+    }
+
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
+        std::fs::write(path, self.canonical_bytes()?)?;
+        Ok(())
     }
 
     pub(crate) fn node(&self, id: NodeId) -> Result<&Node> {
@@ -490,9 +556,10 @@ impl Graph {
     pub(crate) fn image_dimensions(&self, id: NodeId) -> Result<(u32, u32)> {
         match self.node(id)? {
             Node::Synthetic { width, height } => Ok((*width, *height)),
-            Node::Decoded { image } => Ok((image.width(), image.height())),
+            Node::Decoded { image, .. } => Ok((image.width(), image.height())),
             Node::Exposure { input, .. }
-            | Node::ColorMatrix { input, .. }
+            | Node::WhiteBalance { input, .. }
+            | Node::Saturation { input, .. }
             | Node::Contrast { input, .. }
             | Node::LogToneCurve { input, .. }
             | Node::BlackWhitePoint { input, .. }
@@ -544,6 +611,20 @@ impl Graph {
         let id = self.nodes.len() as NodeId;
         self.nodes.push(node);
         id
+    }
+
+    fn next_output_name(&self) -> String {
+        if !self.outputs.contains_key("main") {
+            return "main".to_string();
+        }
+        let mut index = 2;
+        loop {
+            let candidate = format!("output-{index}");
+            if !self.outputs.contains_key(&candidate) {
+                return candidate;
+            }
+            index += 1;
+        }
     }
 }
 
@@ -804,6 +885,21 @@ fn validate_selective_color(settings: SelectiveColorSettings) -> Result<()> {
     {
         return Err(Error::graph(
             "selective-color lightness_shift must be between -100 and 100",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_output_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(Error::graph("output name must not be empty"));
+    }
+    if name.len() > 128 {
+        return Err(Error::graph("output name must be at most 128 bytes"));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(Error::graph(
+            "output name must not contain control characters",
         ));
     }
     Ok(())

@@ -722,7 +722,7 @@ impl GpuRenderer {
                 let pixels = synthetic_pattern(width, height);
                 self.upload_source(width, height, &pixels)
             }
-            Node::Decoded { image } => {
+            Node::Decoded { image, .. } => {
                 let source = self.decoded_source(image)?;
                 if (source.width, source.height) == context.execution {
                     Ok(source)
@@ -734,9 +734,20 @@ impl GpuRenderer {
                 let source = self.evaluate_image(context, *input)?;
                 self.apply_exposure(&source, *ev)
             }
-            Node::ColorMatrix { input, matrix } => {
+            Node::WhiteBalance {
+                input,
+                temperature,
+                tint,
+            } => {
                 let source = self.evaluate_image(context, *input)?;
-                self.apply_color_matrix(&source, *matrix)
+                self.apply_color_matrix(
+                    &source,
+                    crate::color::white_balance_matrix(*temperature, *tint),
+                )
+            }
+            Node::Saturation { input, amount } => {
+                let source = self.evaluate_image(context, *input)?;
+                self.apply_color_matrix(&source, crate::color::saturation_matrix(*amount))
             }
             Node::Contrast { input, amount } => {
                 let source = self.evaluate_image(context, *input)?;
@@ -2171,7 +2182,8 @@ fn collect_source_kinds(graph: &Graph, node: NodeId, sources: &mut SourceKinds) 
         Node::Synthetic { .. } => sources.synthetic = true,
         Node::Decoded { .. } => sources.decoded = true,
         Node::Exposure { input, .. }
-        | Node::ColorMatrix { input, .. }
+        | Node::WhiteBalance { input, .. }
+        | Node::Saturation { input, .. }
         | Node::Contrast { input, .. }
         | Node::LogToneCurve { input, .. }
         | Node::BlackWhitePoint { input, .. }
@@ -2213,7 +2225,8 @@ fn count_node_references(
     match graph.node(node)? {
         Node::Synthetic { .. } | Node::Decoded { .. } => {}
         Node::Exposure { input, .. }
-        | Node::ColorMatrix { input, .. }
+        | Node::WhiteBalance { input, .. }
+        | Node::Saturation { input, .. }
         | Node::Contrast { input, .. }
         | Node::LogToneCurve { input, .. }
         | Node::BlackWhitePoint { input, .. }

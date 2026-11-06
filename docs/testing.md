@@ -76,6 +76,10 @@ Cover:
 - Preview/full-resolution consistency.
 - Preview source resampling for high-frequency and impulse patterns.
 - Preview execution allocation bounds and render diagnostics.
+- Deterministic graph and node document hashes.
+- Source binding by content, decoder/version, format, and profile identity.
+- Unknown schema, version, field, node type, parameter field, and port kind
+  rejection.
 
 ### 3.4 Color tests
 
@@ -213,6 +217,39 @@ into the image, excludes native libraries and existing build directories from
 the build context, and mounts only the artifacts directory writable. In
 particular, `maturin develop` inside the container cannot overwrite the host
 `python/calotype/_native.abi3.so`.
+
+### 4.4 Graph persistence acceptance
+
+B03 uses two complementary validation layers:
+
+- Rust tests construct a graph containing every implemented node type, multiple
+  sources, masks, branches, and two named outputs. They assert repeated
+  serialization is byte-identical, `save -> load -> save` is byte-identical,
+  every parameter field is preserved, and canonical node hashes are independent
+  of append-only node IDs but sensitive to parameters and upstream source
+  content.
+- Node registry tests verify that encoded versions come from each node type's
+  registry entry and that an unknown version is rejected for that exact type.
+- A loaded graph is extended with a new branch and named output, saved, and
+  loaded again; the appended output renders identically after reload.
+- Python SDK tests exercise `to_json`, `save`, `from_json`, `load`,
+  `output_handle`, and `output_names`, then render the original and restored
+  graph and compare RGB bytes for both sRGB and Display P3.
+
+Negative tests cover malformed JSON, unknown schema/version, unknown node
+type/version, unknown document and parameter fields, unknown port kinds,
+forward references, missing source bindings, duplicate bindings with the same
+identity, and incompatible decoder, format, or profile metadata.
+
+`Graph.from_json` and `Graph.load` snapshot explicit `Photo` bindings while
+holding the GIL, then parse and bind sources with the GIL released. `Graph.save`
+serializes under the graph lock, releases the lock, and writes the canonical
+bytes with the GIL released.
+
+Private corpus acceptance saves a real Sony RAW graph, reloads it with the same
+opened `Photo`, and compares both output color spaces pixel-for-pixel. The
+normalized ICC-profile hashes must match. Test files and camera names are
+evidence only; no source path or camera identity enters public defaults.
 
 ## 5. Reference implementation
 

@@ -240,45 +240,135 @@ branch must not invalidate an unrelated output branch.
 
 A serialized graph is a data document, not executable Python.
 
-Illustrative shape:
+The current schema identifier is `calotype.graph`, with
+`schema_version: 1`. Documents use compact, deterministic JSON. Saving the same
+graph repeatedly produces identical bytes, and `save -> load -> save` preserves
+those bytes.
+
+Shape:
 
 ```json
 {
-  "schema": 1,
+  "schema": "calotype.graph",
+  "schema_version": 1,
   "nodes": [
     {
       "id": "n0",
-      "type": "source.image",
+      "type": "source.synthetic",
       "version": 1,
-      "params": {"source_hash": "sha256:..."}
+      "inputs": [],
+      "outputs": [{"name": "image", "kind": "image"}],
+      "params": {"height": 1000, "width": 1600}
     },
     {
       "id": "n1",
       "type": "tone.exposure",
       "version": 1,
-      "params": {"ev": 0.3}
-    }
-  ],
-  "edges": [
+      "inputs": [
+        {"name": "image", "kind": "image", "node": "n0", "port": "image"}
+      ],
+      "outputs": [{"name": "image", "kind": "image"}],
+      "params": {"ev": 0.25}
+    },
     {
-      "from": ["n0", "image"],
-      "to": ["n1", "image"]
+      "id": "n2",
+      "type": "output.display",
+      "version": 1,
+      "inputs": [
+        {"name": "image", "kind": "image", "node": "n1", "port": "image"}
+      ],
+      "outputs": [{"name": "output", "kind": "output"}],
+      "params": {"color_space": "srgb"}
     }
   ],
-  "outputs": {
-    "main": {"node": "n1", "port": "image", "color_space": "srgb"}
+  "outputs": [{"name": "main", "node": "n2", "port": "output"}]
+}
+```
+
+Node and port rules:
+
+- Node IDs are positional and canonical: `n0`, `n1`, ... in dependency order.
+  An input must reference an earlier node. Reordering the node array, renaming
+  IDs, or inserting a node without assigning canonical positional IDs is
+  rejected; the loader does not topologically reorder arbitrary JSON.
+- Every node has one stable type identifier and a per-type implementation
+  version. Changing one operation to version 2 does not force unrelated node
+  types to change versions. A loader accepts only the registered version for
+  that exact type and reports an explicit error for any other combination.
+- Every input and output carries an explicit `kind`. The implemented kinds are
+  `image`, `mask`, and `output`. A future schema may add `lut` and `scalar`
+  without reinterpreting existing documents.
+- Inputs name the destination role (`image`, `base`, `adjusted`, `mask`,
+  `left`, or `right`) and the source node port.
+- Top-level outputs are named and reference an `output` port. When
+  `graph.output(...)` has no explicit name, the engine chooses the first unused
+  name from `main`, `output-2`, `output-3`, and so on.
+- The node array, input arrays, output arrays, and parameter object keys are
+  deterministic. Parameter keys are serialized in lexical order.
+
+The implemented node registry is:
+
+| Type | Inputs | Output |
+| --- | --- | --- |
+| `source.synthetic` | none | Image |
+| `source.photo` | none | Image |
+| `tone.exposure` | Image | Image |
+| `color.white_balance` | Image | Image |
+| `color.saturation` | Image | Image |
+| `tone.contrast` | Image | Image |
+| `tone.log_curve` | Image | Image |
+| `tone.black_white_point` | Image | Image |
+| `color.three_way_grade` | Image | Image |
+| `color.selective` | Image | Image |
+| `mask.luminance_range` | Image | Mask |
+| `mask.linear_gradient` | Image | Mask |
+| `mask.radial` | Image | Mask |
+| `mask.color_range` | Image | Mask |
+| `mask.brush` | Image | Mask |
+| `mask.blur` | Mask | Mask |
+| `mask.invert` | Mask | Mask |
+| `mask.combine` | Mask, Mask | Mask |
+| `composite.blend` | Image, Image, Mask | Image |
+| `output.display` | Image | Output |
+
+All current registry entries are version 1. Their versions are independent:
+upgrading one row to version 2 does not change or invalidate any other row.
+
+Source nodes persist a content and decoder identity, never a path or process
+identity:
+
+```json
+{
+  "content_hash": "sha256:ab97c503...",
+  "decoder": "rawler",
+  "decoder_version": "0.8.0",
+  "format": "ARW",
+  "profile": {
+    "kind": "rawler-camera-matrix",
+    "camera_make": "Sony",
+    "camera_model": "ILCE-7CM2"
   }
 }
 ```
 
-Requirements:
+The content hash is SHA-256 over the exact bytes supplied to the decoder.
+Loading requires an explicitly supplied `Photo` whose complete source identity
+matches. A missing hash, duplicate matching identity, or incompatible
+decoder/profile identity is an error. The loader never guesses based on paths,
+file names, or Image IDs.
 
-- Stable type identifiers and implementation versions.
-- Explicit graph schema version.
-- No Python pointers, callbacks, or module paths.
-- Deterministic field ordering for hashing and diffs.
-- Source references include a content hash.
-- Unknown node types fail with a useful error rather than being ignored.
+Unknown schemas, schema versions, node types, node versions, fields, parameter
+fields, or port kinds fail explicitly. The Python binding raises `GraphError`,
+which subclasses `ValueError`.
+
+Node type and implementation version are a pair. A future implementation may
+register `tone.contrast` version 2 while `tone.exposure` remains version 1; an
+unknown pair is never interpreted using another type's parameters.
+
+The Rust API also exposes canonical graph bytes, a `sha256:` graph hash, and a
+recursive `sha256:` node hash. Node hashes include node type/version,
+parameters, typed ports, and upstream hashes, but exclude append-only node IDs
+and output names. B05 uses these interfaces as cache-key inputs.
 
 ## 12. Extensibility
 

@@ -2,7 +2,7 @@
 
 Updated: 2026-11-06
 Branch: `rewrite/rust-core`
-Latest feature commit: `feat: add Linux conformance verification` (B02).
+Latest feature commit: `feat: persist graph definitions` (B03).
 
 ## Objective
 
@@ -22,6 +22,35 @@ Iterate toward a general, cross-platform professional RAW grading engine:
   fixture and comparison, abi3 wheel installation smoke tests, and a GitHub
   Actions macOS/Linux/compare matrix. The Linux source is copied into the image
   and the host repository is never mounted into the container.
+- B03 adds the stable `calotype.graph` schema version 1. Every implemented node
+  serializes a stable ID, type, implementation version, typed inputs/outputs,
+  and explicit parameters. The schema discriminates Image, Mask, and Output
+  ports so future Lut/Scalar kinds do not reinterpret existing documents.
+- Node implementation versions are registered per node type. All current types
+  are version 1, but a future version 2 for one operation can evolve without
+  changing the accepted version of unrelated node types.
+- Graph JSON is compact and byte-stable. Repeated serialization and
+  `save -> load -> save` produce identical bytes. Unknown schema/version, node
+  type/version, document or parameter fields, port kinds, and forward references
+  fail explicitly.
+- Python `Graph.from_json` and `Graph.load` gather explicit `Photo` bindings
+  while holding the GIL, then parse and bind with the GIL released. `Graph.save`
+  canonicalizes under the graph lock, releases the lock, then performs file I/O
+  with the GIL released.
+- White balance and saturation are now semantic runtime nodes carrying
+  temperature/tint or amount. Their matrices are calculated during rendering
+  rather than being persisted as irreversible lowering results.
+- Named outputs are part of graph state. Existing unnamed `graph.output(...)`
+  calls allocate the first unused name from `main`, `output-2`, `output-3`, and
+  so on. Loaded graphs expose `output_handle(name)` and `output_names`.
+- `Photo.source_hash` is lowercase SHA-256 over the exact bytes supplied to
+  rawler. Source nodes persist that hash plus decoder name/version, detected
+  format, and structured camera-profile identity, never a path or Image ID.
+  Loading requires explicit `Photo` bindings and rejects missing, ambiguous, or
+  decoder/profile-incompatible sources.
+- Rust exposes canonical graph bytes, canonical graph hashes, and recursive
+  node hashes for B05. No cross-render cache or invalidation behavior was added
+  in B03.
 - Implemented: RAW ingestion, white balance, exposure, saturation,
   scene-linear black/white point, log-luminance contrast, log-luminance tone
   curve, OKLCh selective color, three-way color grading, typed luminance,
@@ -126,7 +155,7 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 ## Next Batch
 
 The authoritative execution queue is [PLAN.md](PLAN.md). The next batch is
-`B03: Graph schema and persistence`.
+`B04: Inspection and scopes`.
 
 ## Verification
 
@@ -146,8 +175,8 @@ Latest batch verification:
 
 - `scripts/verify.sh` passes from the same source on macOS Metal and in the
   Debian 12 arm64 Linux container.
-- Both platforms pass `cargo fmt`, Clippy with `-D warnings`, 49 Rust tests,
-  Ruff check/format, release `maturin develop`, and 19 Python tests.
+- B03 passes `cargo fmt`, Clippy with `-D warnings`, 54 Rust tests, Ruff
+  check/format, release `maturin develop`, and 22 Python tests.
 - The Linux adapter is `llvmpipe (LLVM 15.0.6, 128 bits)` through Vulkan,
   Mesa 22.3.6, with all required f32/R32Float/RGBA8 storage capabilities.
 - Built and installed wheels:
@@ -165,6 +194,17 @@ Latest batch verification:
 - macOS real-RAW acceptance rendered Sony ILCE-7CM2 `DSC00971.ARW` from
   3072x4608 to an 800x1200 Display P3 preview with `area-average` resampling.
   The PNG contains a 600-byte Display P3 ICC profile.
+- B03 real-RAW persistence acceptance saved and reloaded a grading graph for
+  Sony ILCE-7CM2 `DSC00971.ARW` (3072x4608, source hash
+  `sha256:ab97c50324e6fa61bec7e9ad203183aee500baf3eb3cb032031e0d390c14cf2f`)
+  using white balance, saturation, exposure, contrast, and two named outputs;
+  the document was 1720 bytes. Loaded and original 533x800 sRGB and Display P3
+  pixels were identical. Normalized ICC hashes matched (sRGB
+  `8997bb5350e850cea9430b1afea00d5aedd13362868132546103471397d23bf8`,
+  Display P3
+  `5a3c7943d2cde0e24acef75bf0c99d1649c51e0dec92370899a9b69323725a91`).
+  Missing bindings and decoder-version, format, and profile-incompatible
+  bindings all raised `GraphError` with explicit messages.
 - CI is configured to run the macOS and Linux jobs plus a separate artifact
   comparison. GitHub-hosted execution was not observed in this local run and is
   not claimed as verified.

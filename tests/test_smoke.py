@@ -1,3 +1,5 @@
+import copy
+import json
 from pathlib import Path
 
 import calotype as ct
@@ -645,3 +647,206 @@ def test_open_missing_file_reports_decode_error(tmp_path: Path) -> None:
         pytest.raises(RuntimeError, match="failed to open RAW file"),
     ):
         engine.open(tmp_path / "missing.arw")
+
+
+def build_persistable_graph() -> tuple[ct.Graph, ct.Node, ct.Node]:
+    graph = ct.Graph()
+    source = graph.synthetic_pattern(width=96, height=64)
+
+    image = graph.white_balance(source, temperature=5100.0, tint=8.0)
+    image = graph.saturation(image, amount=1.1)
+    image = graph.exposure(image, ev=0.3)
+    image = graph.contrast(image, amount=0.15)
+    image = graph.log_tone_curve(
+        image,
+        points=[(-8.0, -8.0), (-2.0, -2.2), (0.0, 0.0), (8.0, 7.0)],
+    )
+    image = graph.black_white_point(image, black_point=0.005, white_point=0.96)
+    image = graph.three_way_grade(
+        image,
+        shadows_hue=220.0,
+        shadows_strength=0.12,
+        highlights_hue=45.0,
+        highlights_strength=0.1,
+    )
+    image = graph.selective_color(
+        image,
+        hue=25.0,
+        hue_range=40.0,
+        feather=10.0,
+        saturation_shift=8.0,
+    )
+
+    adjusted = graph.exposure(image, ev=-0.5)
+    luminance = graph.luminance_range_mask(image, low_ev=-1.0, high_ev=3.0, feather_ev=0.4)
+    gradient = graph.linear_gradient_mask(source, start_x=0.1, start_y=0.2, end_x=0.9, end_y=0.8)
+    radial = graph.radial_mask(source, center_x=0.5, center_y=0.5, radius_x=0.3, radius_y=0.2)
+    color = graph.color_range_mask(
+        image,
+        hue=25.0,
+        hue_range=40.0,
+        hue_feather=10.0,
+        low_ev=-4.0,
+        high_ev=2.0,
+        feather_ev=0.5,
+        chroma_min=0.01,
+        chroma_max=0.4,
+        chroma_feather=0.02,
+    )
+    brush = graph.brush_mask(
+        image,
+        strokes=[
+            ct.BrushStroke(
+                points=[(0.2, 0.3), (0.7, 0.6)],
+                radius=0.08,
+                hardness=0.5,
+                flow=0.8,
+            )
+        ],
+    )
+    combined = graph.combine_masks(luminance, gradient, operation="multiply")
+    combined = graph.combine_masks(combined, radial, operation="add")
+    combined = graph.combine_masks(combined, color, operation="subtract")
+    combined = graph.combine_masks(combined, brush, operation="multiply")
+    combined = graph.invert_mask(combined)
+    combined = graph.blur_mask(combined, sigma=0.01)
+    localized = graph.blend(image, adjusted, combined)
+
+    return (
+        graph,
+        graph.output(localized, color_space="srgb"),
+        graph.output(localized, color_space="display-p3", name="proof-p3"),
+    )
+
+
+def test_graph_json_round_trip_is_stable_and_renders_identically(tmp_path: Path) -> None:
+    graph, srgb_output, p3_output = build_persistable_graph()
+    assert graph.output_names == ["main", "proof-p3"]
+    assert repr(graph.output_handle("main")).startswith("<calotype.Node")
+
+    first = graph.to_json()
+    assert first == graph.to_json()
+    saved_before = tmp_path / "before.json"
+    graph.save(saved_before)
+    assert saved_before.read_text() == first
+
+    loaded = ct.Graph.from_json(first)
+    assert loaded.to_json() == first
+    round_trip_path = tmp_path / "round-trip.json"
+    loaded.save(round_trip_path)
+    assert round_trip_path.read_bytes() == saved_before.read_bytes()
+
+    with ct.Engine() as engine:
+        for name, expected_pixels in [
+            ("main", engine.render(srgb_output, long_edge=48).to_numpy()),
+            ("proof-p3", engine.render(p3_output, long_edge=48).to_numpy()),
+        ]:
+            loaded_result = engine.render(loaded.output_handle(name), long_edge=48)
+            assert loaded_result.color_space == ("display-p3" if name == "proof-p3" else "srgb")
+            assert np.array_equal(loaded_result.to_numpy(), expected_pixels)
+
+    unchanged = saved_before.read_bytes()
+    appended_source = loaded.synthetic_pattern(width=16, height=12)
+    appended = loaded.exposure(appended_source, ev=0.2)
+    loaded.output(appended, name="later")
+    assert saved_before.read_bytes() == unchanged
+    assert loaded.to_json() != first
+
+    appended_path = tmp_path / "appended.json"
+    loaded.save(appended_path)
+    reloaded = ct.Graph.load(appended_path)
+    assert reloaded.output_names == ["later", "main", "proof-p3"]
+    with ct.Engine() as engine:
+        expected = engine.render(loaded.output_handle("later"), long_edge=24).to_numpy()
+        actual = engine.render(reloaded.output_handle("later"), long_edge=24).to_numpy()
+    assert np.array_equal(actual, expected)
+
+
+def test_default_output_names_are_predictable_and_unique() -> None:
+    graph = ct.Graph()
+    source = graph.synthetic_pattern(width=16, height=12)
+    graph.output(source)
+    graph.output(source)
+    graph.output(source, name="proof")
+
+    assert graph.output_names == ["main", "output-2", "proof"]
+    with pytest.raises(ValueError, match="already exists"):
+        graph.output(source, name="main")
+    with pytest.raises(ValueError, match="does not exist"):
+        graph.output_handle("missing")
+
+
+def test_graph_document_validation_rejects_unknown_data() -> None:
+    graph = ct.Graph()
+    source = graph.synthetic_pattern(width=16, height=12)
+    graph.output(source)
+    document = json.loads(graph.to_json())
+
+    def load_with(edit: object) -> ct.Graph:
+        candidate = copy.deepcopy(document)
+        assert callable(edit)
+        edit(candidate)
+        return ct.Graph.from_json(json.dumps(candidate, separators=(",", ":")))
+
+    cases = [
+        (lambda value: value.__setitem__("schema", "other"), "unsupported graph schema"),
+        (lambda value: value.__setitem__("schema_version", 2), "schema version"),
+        (lambda value: value.__setitem__("extra", True), "unknown field"),
+        (
+            lambda value: value["nodes"][0].__setitem__("type", "tone.unknown"),
+            "unsupported graph node type",
+        ),
+        (
+            lambda value: value["nodes"][0].__setitem__("version", 2),
+            "unsupported version",
+        ),
+        (
+            lambda value: value["nodes"][1]["inputs"][0].__setitem__("kind", "lut"),
+            "unknown variant",
+        ),
+        (
+            lambda value: value["nodes"][1]["inputs"][0].__setitem__("node", "n1"),
+            "earlier node",
+        ),
+        (
+            lambda value: value["nodes"][0]["params"].__setitem__("extra", 1),
+            "unknown field",
+        ),
+    ]
+    for edit, message in cases:
+        with pytest.raises(ct.GraphError, match=message):
+            load_with(edit)
+
+    with pytest.raises(ct.GraphError, match="invalid graph JSON"):
+        ct.Graph.from_json("{")
+    with pytest.raises(ct.GraphError, match="missing source binding"):
+        ct.Graph.from_json(
+            json.dumps(
+                {
+                    "schema": "calotype.graph",
+                    "schema_version": 1,
+                    "nodes": [
+                        {
+                            "id": "n0",
+                            "type": "source.photo",
+                            "version": 1,
+                            "inputs": [],
+                            "outputs": [{"name": "image", "kind": "image"}],
+                            "params": {
+                                "content_hash": "sha256:" + "0" * 64,
+                                "decoder": "rawler",
+                                "decoder_version": "0.8.0",
+                                "format": "ARW",
+                                "profile": {
+                                    "kind": "rawler-camera-matrix",
+                                    "camera_make": "TEST",
+                                    "camera_model": "TEST",
+                                },
+                            },
+                        }
+                    ],
+                    "outputs": [],
+                },
+                separators=(",", ":"),
+            )
+        )
