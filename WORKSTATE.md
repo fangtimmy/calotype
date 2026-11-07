@@ -2,8 +2,9 @@
 
 Updated: 2026-11-07
 Branch: `rewrite/rust-core`
-Latest code commit: `9c6ae96 feat: add geometry and coordinate transforms`.
-Milestone acceptance: GitHub Actions run `42320039467` (success).
+Latest code commit: `7f0e6e0 feat: add CPU references and performance scenarios`.
+Milestone acceptance: B11 wave 1 portable gate passed locally; B11 remains
+open until its final wave.
 
 ## Objective
 
@@ -308,9 +309,9 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 
 ## Current Wave
 
-- B11 Wave 1 (`B11.1` + `B11.2`) is implemented and pending the single
-  portable gate. B11 remains `Next`; only the final B11 wave closes the
-  milestone.
+- B11 Wave 1 (`B11.1` + `B11.2`) is complete in commit `7f0e6e0` and passed
+  the single portable gate. B11 remains `Next`; only the final B11 wave closes
+  the milestone.
 - `crates/calotype-core/src/references.rs` adds independent per-node CPU
   reference evaluators for exposure, white balance, saturation, contrast,
   log-luminance tone curve, black/white point, tone zones, RGB curve,
@@ -350,10 +351,13 @@ uv run pytest -q
 
 Latest batch verification:
 
-- B11 Wave 1 focused Rust tests: `references` (3), `pointwise_nodes_match_cpu_references` (1),
-  and `performance_scenarios_v1_benchmark` (1, ignored) pass. The benchmark
-  reports, on Intel UHD 630/Vulkan debug: 2K preview `29.070 ms`, repeated
-  preview `5.241 ms`, parameter change `5.376 ms`, and tiled export
+- B11 Wave 1 local portable gate: 161 Rust tests passed with three ignored
+  benchmarks, Clippy with `-D warnings`, Ruff check/format, release extension
+  rebuild, and 49 Python tests passed.
+- `references` (3), `pointwise_nodes_match_cpu_references` (1), and the
+  ignored `performance_scenarios_v1_benchmark` pass. On the local Intel UHD
+  630/Vulkan debug profile the benchmark reports 2K preview `29.070 ms`,
+  repeated preview `5.241 ms`, parameter change `5.376 ms`, and tiled export
   `761.260 ms` in `tiled` mode; these are debug-profile diagnostics, not CI
   budgets.
 - `tests/conformance/render_fixture.py` generates the new geometry output and
