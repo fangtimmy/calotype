@@ -528,6 +528,20 @@ when the public API explicitly supports it. A requested extent that cannot fit
 even a 1x1 tile plus its required halo under the configured budget raises the
 typed image-too-large error.
 
+The boundary tests in `crates/calotype-core/src/fuzz.rs` and the render tests
+cover this classification deterministically:
+
+- A one-byte memory budget classifies the resulting 1x1-tile failure as
+  `ImageTooLargeError`.
+- Missing adapter capabilities and storage-buffer limits map to
+  `CapabilityError`.
+- Device loss remains a `Render` error until the public API adds a recovery
+  path; it is validated through error-kind classification rather than by
+  forcing a real backend fault.
+- Untrusted file probing, graph JSON, ICC, LUT, and raster-mask parsers are
+  exercised with deterministic malformed inputs and must return typed errors
+  instead of panicking.
+
 ## 13. Platform support policy
 
 Primary supported platforms:

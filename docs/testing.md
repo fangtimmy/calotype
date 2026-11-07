@@ -85,6 +85,12 @@ Cover:
   conformance output that runs alongside `grading-mask-chain-v3`.
 - The versioned `performance-scenarios-v1` benchmark for 2K preview, repeated
   preview, single-parameter change, and bounded-memory tiled export.
+- Deterministic malformed-input fuzz harnesses for file probing, graph JSON,
+  ICC/encoded probing, LUT tables, and raster masks, asserting typed errors
+  instead of panics.
+- Device-loss and out-of-memory classification through one-byte-budget
+  `ImageTooLarge` tests, capability and storage-limit tests, and explicit
+  error-kind checks for device loss, decode limits, and adapter failures.
 - Error classification.
 
 ### 3.2 SDK contract tests

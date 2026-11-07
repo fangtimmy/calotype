@@ -5680,7 +5680,7 @@ fn choose_schedule(
         expanded_extent,
         capabilities,
     )?;
-    Err(Error::render(format!(
+    Err(Error::image_too_large(format!(
         "the {memory_budget_bytes}-byte memory budget or adapter limits cannot hold a 1x1 tile with its {expanded_extent:?} expanded working set estimated at {estimate} bytes"
     )))
 }
@@ -7965,6 +7965,40 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(error, Error::Capability(message) if message.contains("storage buffer")));
+    }
+
+    #[test]
+    fn tiny_memory_budget_classifies_as_image_too_large() {
+        let engine = Engine::with_memory_budget(1).unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(16, 16).unwrap();
+        let output = graph.output(source, ColorSpace::Srgb).unwrap();
+
+        let error = match engine.render(&graph, output, None) {
+            Ok(_) => panic!("a one-byte budget must not fit a 16x16 graph"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, Error::ImageTooLarge(_)));
+    }
+
+    #[test]
+    fn error_kinds_cover_device_and_oom_boundaries() {
+        // The public contract classifies host/adapter size failures and budget
+        // failures as ImageTooLarge. Device loss remains a render error until a
+        // recovery API exists, matching docs/gpu.md.
+        assert!(matches!(
+            Error::image_too_large("too large"),
+            Error::ImageTooLarge(_)
+        ));
+        assert!(matches!(
+            Error::capability("missing feature"),
+            Error::Capability(_)
+        ));
+        assert!(matches!(Error::render("GPU device lost"), Error::Render(_)));
+        assert!(matches!(
+            Error::decode_limit("allocation limit"),
+            Error::DecodeLimit(_)
+        ));
     }
 
     #[test]

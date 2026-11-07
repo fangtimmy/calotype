@@ -309,31 +309,27 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 
 ## Current Wave
 
-- B11 Wave 1 (`B11.1` + `B11.2`) is complete in commit `7f0e6e0` and passed
-  the single portable gate. B11 remains `Next`; only the final B11 wave closes
-  the milestone.
-- `crates/calotype-core/src/references.rs` adds independent per-node CPU
-  reference evaluators for exposure, white balance, saturation, contrast,
-  log-luminance tone curve, black/white point, tone zones, RGB curve,
-  OKLCh adjustment, hue bands, black/white mix, and separable Gaussian blur.
-  The module is test-only and does not build a second CPU DAG renderer.
-- Fixed composition oracles cover exposure-after-contrast and
-  white-balance-after-saturation. A new GPU-vs-CPU test compares all pointwise
-  nodes within `2e-5` on synthetic single-pixel fixtures.
-- The grading-mask-chain-v3 conformance fixture gains a cross-platform
-  geometry output (crop, rotate, scale, explicit mask transform, and blend),
-  compared with the existing bounded cross-backend tolerances.
-- A versioned `performance-scenarios-v1` benchmark reports seven-run medians
-  for 2K preview, repeated preview, single-parameter change, and bounded-memory
-  tiled export, with adapter/backend/driver identity and a documented
-  decode/readback/encode boundary note.
+- B11 Wave 2 (`B11.3` + `B11.4`) is implemented and pending the single
+  portable gate. This is the final B11 wave; the milestone remains `Next`
+  until the main agent runs Linux, real-RAW, performance, and CI acceptance.
+- `crates/calotype-core/src/fuzz.rs` adds deterministic bounded fuzz harnesses
+  for graph JSON, LUT tables, raster masks, encoded PNG probing, and
+  file-probe/rawler entry points. Every malformed input must return a typed
+  error rather than panic.
+- Device-loss and out-of-memory boundaries are tested through a one-byte
+  memory budget that classifies the 1x1-tile failure as `ImageTooLarge`,
+  capability/storage-limit checks, and explicit error-kind classification.
+  Device loss itself remains a `Render` error until a recovery API exists.
+- `choose_schedule` now returns `ImageTooLarge` for the final 1x1-tile
+  budget/adapter fallback, matching the public contract in `docs/gpu.md`.
 
 ## Next Batch
 
-The authoritative execution queue is [PLAN.md](PLAN.md). The next wave is
-`B11.3` + `B11.4`: fuzz targets for file probing, metadata, graph JSON, ICC,
-and LUT parsing, then device-loss and out-of-memory behavior tests where the
-backend permits deterministic simulation.
+The authoritative execution queue is [PLAN.md](PLAN.md). The next batch is the
+`B11` final acceptance: the single portable gate, one Linux container run, one
+real RAW render with orientation/color/ICC verification, the milestone's named
+performance scenarios, and the cross-platform conformance comparison. Only
+then is B11 marked `Complete` and B12 promoted.
 
 ## Verification
 
@@ -351,6 +347,9 @@ uv run pytest -q
 
 Latest batch verification:
 
+- B11 Wave 2 focused Rust tests: five deterministic fuzz harnesses pass, and
+  the one-byte-budget `ImageTooLarge` test plus explicit error-kind checks
+  pass. Clippy with `-D warnings` and `cargo fmt` pass for the changed core.
 - B11 Wave 1 local portable gate: 161 Rust tests passed with three ignored
   benchmarks, Clippy with `-D warnings`, Ruff check/format, release extension
   rebuild, and 49 Python tests passed.

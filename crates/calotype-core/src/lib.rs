@@ -8,6 +8,8 @@
 mod color;
 mod encoded;
 mod error;
+#[cfg(test)]
+mod fuzz;
 mod geometry;
 mod graph;
 mod graph_schema;

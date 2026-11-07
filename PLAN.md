@@ -60,7 +60,7 @@ Statuses are `Next`, `Pending`, `Complete`, or `Blocked`. Exactly one incomplete
 milestone may be `Next`; later milestones are promoted only after the current
 milestone is accepted.
 
-Active execution slice: `B11.3` (Wave 2).
+Active execution slice: `B11 final acceptance` (Linux, real RAW, performance, CI).
 
 ## Milestone A: general execution core
 
@@ -438,10 +438,10 @@ Implementation waves:
 - `B11.2` (Wave 1, Complete): Add golden cross-platform conformance cases and documented
   tolerances, then add versioned benchmark scenarios covering decode, 2K
   preview, cache hit, parameter change, tiled export, readback, and encode.
-- `B11.3` (Wave 2): Add fuzz targets for file probing, metadata, graph JSON,
+- `B11.3` (Wave 2, Complete): Add fuzz targets for file probing, metadata, graph JSON,
   ICC, and LUT parsing. Untrusted input must not panic across the native
   boundary.
-- `B11.4` (Wave 2): Add device-loss and out-of-memory behavior tests where the
+- `B11.4` (Wave 2, Complete): Add device-loss and out-of-memory behavior tests where the
   backend permits deterministic simulation.
 
 Scope:
