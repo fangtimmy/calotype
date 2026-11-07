@@ -2,9 +2,8 @@
 
 Updated: 2026-11-07
 Branch: `rewrite/rust-core`
-Latest code commit: `7f0e6e0 feat: add CPU references and performance scenarios`.
-Milestone acceptance: B11 wave 1 portable gate passed locally; B11 remains
-open until its final wave.
+Latest code commit: `df26aa5 feat: add fuzz and error-boundary coverage`.
+Milestone acceptance: GitHub Actions run `42326239795` (success).
 
 ## Objective
 
@@ -309,9 +308,9 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 
 ## Current Wave
 
-- B11 Wave 2 (`B11.3` + `B11.4`) is implemented and pending the single
-  portable gate. This is the final B11 wave; the milestone remains `Next`
-  until the main agent runs Linux, real-RAW, performance, and CI acceptance.
+- B11 is complete. Its final wave (`B11.3` + `B11.4`) landed in commit
+  `df26aa5` and passed the single portable gate, one Linux container run, real
+  RAW acceptance, named performance scenarios, and cross-platform conformance.
 - `crates/calotype-core/src/fuzz.rs` adds deterministic bounded fuzz harnesses
   for graph JSON, LUT tables, raster masks, encoded PNG probing, and
   file-probe/rawler entry points. Every malformed input must return a typed
@@ -325,11 +324,10 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 
 ## Next Batch
 
-The authoritative execution queue is [PLAN.md](PLAN.md). The next batch is the
-`B11` final acceptance: the single portable gate, one Linux container run, one
-real RAW render with orientation/color/ICC verification, the milestone's named
-performance scenarios, and the cross-platform conformance comparison. Only
-then is B11 marked `Complete` and B12 promoted.
+The authoritative execution queue is [PLAN.md](PLAN.md). B12 is now `Next`.
+The next wave is `B12.1`: the macOS/Linux wheel matrix, project license and
+third-party notices, and the rawler LGPL-2.1 distribution/relinking compliance
+review.
 
 ## Verification
 
@@ -347,6 +345,27 @@ uv run pytest -q
 
 Latest batch verification:
 
+- B11 Wave 2 local portable gate: 168 Rust tests passed with three ignored
+  benchmarks, Clippy with `-D warnings`, Ruff check/format, release extension
+  rebuild, and 49 Python tests passed.
+- B11 final Linux container acceptance passed on `llvmpipe (LLVM 15.0.6,
+  256 bits)` via Vulkan; source-vs-wheel and conformance outputs all report
+  `max_delta=0` for sRGB, Display P3, geometry, monochrome-alpha, and
+  quantization-boundary.
+- Real-RAW acceptance opened three Sony ILCE-7CM2 ARW files with orientations
+  `1`, `6`, and `8`, `linear-rec2020` profile, and `rawler-camera-matrix`
+  camera profile; scene-linear Rec.2020 analysis and Display P3 previews
+  rendered successfully through the shared path.
+- Local release performance on Intel UHD 630/Vulkan: common-grading cache-miss
+  `86.735 ms`, single-leaf `14.969 ms`, output-cache-hit `3.556 ms`;
+  brush-mask-1024 `31.693 ms`; performance-scenarios-v1 preview `23.220 ms`,
+  repeated preview `4.018 ms`, parameter change `5.212 ms`, tiled export
+  `291.607 ms`.
+- GitHub Actions run
+  [`42326239795`](https://github.com/fangtimmy/calotype/actions/runs/42326239795)
+  passes on commit `5534767`: macOS 26/Metal, Linux/Vulkan, and cross-backend
+  conformance. macOS common-grading cache-miss `56.259 ms`, single-leaf
+  `12.672 ms`, output-cache-hit `3.167 ms`; brush-mask-1024 `14.391 ms`.
 - B11 Wave 2 focused Rust tests: five deterministic fuzz harnesses pass, and
   the one-byte-budget `ImageTooLarge` test plus explicit error-kind checks
   pass. Clippy with `-D warnings` and `cargo fmt` pass for the changed core.
@@ -430,7 +449,7 @@ Latest batch verification:
   verified scene-linear Rec.2020 and camera profile metadata, exercised
   orientations `1`, `6`, and `8`, and rendered 800-pixel sRGB and Display P3
   outputs through the B09 grading nodes with embedded ICC profiles.
-- B10 is complete. B11 is `Next`, with `B11.1` + `B11.2` as the active wave.
+- B11 is complete. B12 is `Next`, with `B12.1` as the active wave.
 - B09 Wave 2 passes the portable gate with 132 Rust tests passed and one
   ignored benchmark, Clippy with `-D warnings`, Ruff check/format, release
   `maturin develop`, and 45 Python tests on the current Linux/Vulkan host.
