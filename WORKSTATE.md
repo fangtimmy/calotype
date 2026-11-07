@@ -2,8 +2,8 @@
 
 Updated: 2026-11-07
 Branch: `rewrite/rust-core`
-Latest code commit: `df26aa5 feat: add fuzz and error-boundary coverage`.
-Milestone acceptance: GitHub Actions run `42326239795` (success).
+Latest code commit: `d91d6f8 feat: freeze SDK 0.1.0 and document release readiness`.
+Milestone acceptance: GitHub Actions run `42330648818` (success).
 
 ## Objective
 
@@ -336,6 +336,12 @@ uv run pytest -q
 
 Latest batch verification:
 
+- B12 Wave 2 CI run
+  [`42330648818`](https://github.com/fangtimmy/calotype/actions/runs/42330648818)
+  passes on commit `d91d6f8`. macOS 26/Metal reports common-grading cache-miss
+  `78.302 ms`, single-leaf `19.310 ms`, output-cache-hit `4.249 ms`, and
+  brush-mask-1024 `20.991 ms`; Linux/Vulkan and cross-backend conformance all
+  pass with `max_delta=0`.
 - B12 Wave 2 local portable gate: 168 Rust tests passed with three ignored
   benchmarks, Clippy with `-D warnings`, `cargo fmt`, Ruff check/format,
   release extension rebuild, and 49 Python tests passed.
