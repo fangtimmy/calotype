@@ -379,6 +379,12 @@ centers pass through, and these filters do not modify alpha. Their halos are
 declared in shorter-edge-relative sigma units and evaluated by the shared
 render planner.
 
+Geometry sampling also stays in the input image space. Crop, rotate, scale, and
+explicit mask transforms use scene-linear bilinear interpolation for images;
+mask transforms interpolate scalar coverage. Geometry does not apply a color
+profile, clamp negative RGB, clip highlights, or change the image's declared
+color space. Straight alpha is interpolated directly.
+
 `invert_mask` converts typed coverage `m` to `1 - m`. It remains a typed graph
 node, but its renderer lowering folds inversion into the consuming mask
 combination or blend instead of storing a separate inverted mask texture.

@@ -8,15 +8,15 @@ use calotype_core::{
     AnalysisDiagnostics as CoreAnalysisDiagnostics, AnalysisOptions, AnalysisPatch,
     BlackWhiteMixSettings, BlackWhitePointSettings, BlendMode, BrushMaskSettings,
     BrushStroke as CoreBrushStroke, CUBE_FORMAT_VERSION, ColorRangeMaskSettings, ColorSpace,
-    ColorWheelSettings, DEFAULT_BLACK_WHITE_MIX_WEIGHTS, DitherMode, EdgeAwareDenoiseSettings,
-    Engine as CoreEngine, Frame, FrameStats, GamutMapping, GaussianBlurSettings, GpuCapabilities,
-    Graph as CoreGraph, HUE_BAND_COUNT, HueBandSettings, ImageAnalysis as CoreImageAnalysis,
-    LinearGradientMaskSettings, LocalContrastSettings, LuminanceRangeMaskSettings, Lut as CoreLut,
-    MaskAnalysis as CoreMaskAnalysis, MaskBlurSettings, MaskCombineOp, MaskId, MaskInterpretation,
-    NodeId, OklchAdjustSettings, OutputSettings, PatchStatistics as CorePatchStatistics,
-    Photo as CorePhoto, RadialMaskSettings, RasterMask as CoreRasterMask,
-    RenderDiagnostics as CoreRenderDiagnostics, RgbCurveSettings, SelectiveColorSettings,
-    ThreeWayGradeSettings, ToneZone,
+    ColorWheelSettings, CropSettings, DEFAULT_BLACK_WHITE_MIX_WEIGHTS, DitherMode,
+    EdgeAwareDenoiseSettings, Engine as CoreEngine, Frame, FrameStats, GamutMapping,
+    GaussianBlurSettings, GpuCapabilities, Graph as CoreGraph, HUE_BAND_COUNT, HueBandSettings,
+    ImageAnalysis as CoreImageAnalysis, LinearGradientMaskSettings, LocalContrastSettings,
+    LuminanceRangeMaskSettings, Lut as CoreLut, MaskAnalysis as CoreMaskAnalysis, MaskBlurSettings,
+    MaskCombineOp, MaskId, MaskInterpretation, NodeId, OklchAdjustSettings, OutputSettings,
+    PatchStatistics as CorePatchStatistics, Photo as CorePhoto, RadialMaskSettings,
+    RasterMask as CoreRasterMask, RenderDiagnostics as CoreRenderDiagnostics, RgbCurveSettings,
+    RotateSettings, ScaleSettings, SelectiveColorSettings, ThreeWayGradeSettings, ToneZone,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -868,6 +868,50 @@ impl Graph {
         Ok(self.node(id))
     }
 
+    #[pyo3(signature = (image, *, x, y, width, height))]
+    fn crop(&self, image: &Node, x: f32, y: f32, width: f32, height: f32) -> PyResult<Node> {
+        self.ensure_same_graph(image)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .crop(
+                image.id,
+                CropSettings {
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+            )
+            .map_err(to_value_error)?;
+        Ok(self.node(id))
+    }
+
+    #[pyo3(signature = (image, *, degrees=0.0))]
+    fn rotate(&self, image: &Node, degrees: f32) -> PyResult<Node> {
+        self.ensure_same_graph(image)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .rotate(image.id, RotateSettings { degrees })
+            .map_err(to_value_error)?;
+        Ok(self.node(id))
+    }
+
+    #[pyo3(signature = (image, *, width, height))]
+    fn scale(&self, image: &Node, width: u32, height: u32) -> PyResult<Node> {
+        self.ensure_same_graph(image)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .scale(image.id, ScaleSettings { width, height })
+            .map_err(to_value_error)?;
+        Ok(self.node(id))
+    }
+
     #[pyo3(signature = (image, *, points))]
     fn log_tone_curve(&self, image: &Node, points: Vec<(f32, f32)>) -> PyResult<Node> {
         self.ensure_same_graph(image)?;
@@ -1126,6 +1170,18 @@ impl Graph {
             .lock()
             .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
             .import_mask(image.id, &mask.inner)
+            .map_err(to_value_error)?;
+        Ok(self.mask(id))
+    }
+
+    fn transform_mask(&self, mask: &Mask, target_image: &Node) -> PyResult<Mask> {
+        self.ensure_same_mask(mask)?;
+        self.ensure_same_graph(target_image)?;
+        let id = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("graph lock is poisoned"))?
+            .transform_mask(mask.id, target_image.id)
             .map_err(to_value_error)?;
         Ok(self.mask(id))
     }

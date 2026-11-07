@@ -8,6 +8,7 @@
 mod color;
 mod encoded;
 mod error;
+mod geometry;
 mod graph;
 mod graph_schema;
 mod lut;
@@ -17,6 +18,7 @@ mod render;
 mod source;
 
 pub use error::{Error, Result};
+pub use geometry::{CropSettings, RotateSettings, ScaleSettings};
 pub use graph::{
     BUILTIN_COLOR_PROFILE, BUILTIN_COLOR_PROFILE_VERSION, BlackWhiteMixSettings,
     BlackWhitePointSettings, BlendMode, BrushMaskSettings, BrushStroke, ColorRangeMaskSettings,

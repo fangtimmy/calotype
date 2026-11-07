@@ -60,7 +60,7 @@ Statuses are `Next`, `Pending`, `Complete`, or `Blocked`. Exactly one incomplete
 milestone may be `Next`; later milestones are promoted only after the current
 milestone is accepted.
 
-Active execution slice: `B10.3` (Wave 2, double-sized).
+Active execution slice: `B11.1` (Wave 1; starts once the B10 acceptance run passes).
 
 ## Milestone A: general execution core
 
@@ -399,7 +399,7 @@ Implementation waves:
   interpretation, and orientation normalization. Benchmark the current
   1024-point brush before choosing bounded segment indexing or cached
   rasterization; optimize only if the agreed interactive budget is missed.
-- `B10.3` (Wave 2, double-sized): Write the geometry contract first, including
+- `B10.3` (Wave 2, double-sized, Complete): Write the geometry contract first, including
   output dimensions, origin, crop coordinates, rotation bounds, resampling,
   border behavior, and preview/export scaling. Then implement crop, rotate, and
   scale on definition geometry while preserving the separate execution geometry

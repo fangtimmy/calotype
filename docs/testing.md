@@ -54,6 +54,13 @@ Cover:
 - Imported raster-mask grayscale/alpha interpretation, EXIF orientation,
   content hashes, explicit load bindings, dimension mismatch, and preview
   resampling.
+- Crop pixel-bound snapping and identity, expanded rotation bounds and
+  transparent corners, exact scale dimensions, unclamped RGB, straight alpha,
+  contiguous geometry composition, preview/export scaling, and geometry cache
+  invalidation.
+- Explicit mask transforms through nested crop/rotate/scale paths, rejection of
+  reverse/unrelated/implicit frame changes, and frame-aware blend/mask
+  validation.
 - Non-overlapping mask tile coverage and source-region halo expansion.
 - Full-frame versus tiled execution for per-pixel chains, decoded previews,
   branched masks, multiple outputs, mask blur constant fields, impulses, image

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::geometry::{CropSettings, RotateSettings, ScaleSettings};
 use crate::graph::{
     BUILTIN_COLOR_PROFILE, BUILTIN_COLOR_PROFILE_VERSION, BlackWhiteMixSettings,
     BlackWhitePointSettings, BlendMode, BrushMaskSettings, BrushStroke, ColorRangeMaskSettings,
@@ -140,6 +141,16 @@ const MASK_COMBINE_INPUTS: &[InputSpec] = &[
         kind: PortKind::Mask,
     },
 ];
+const MASK_TRANSFORM_INPUTS: &[InputSpec] = &[
+    InputSpec {
+        name: "mask",
+        kind: PortKind::Mask,
+    },
+    InputSpec {
+        name: "target",
+        kind: PortKind::Image,
+    },
+];
 const BLEND_INPUTS: &[InputSpec] = &[
     InputSpec {
         name: "base",
@@ -193,7 +204,7 @@ fn node_spec(node_type: &str) -> Result<NodeSpec> {
     let (inputs, output, version) = match node_type {
         "source.synthetic" | "source.photo" => (NO_INPUTS, PortKind::Image, 1),
         "resource.lut" => (NO_INPUTS, PortKind::Lut, 1),
-        "resource.mask" => (NO_INPUTS, PortKind::Mask, 1),
+        "resource.mask" => (IMAGE_INPUT, PortKind::Mask, 2),
         "value.scalar" => (NO_INPUTS, PortKind::Scalar, 1),
         "tone.exposure"
         | "color.white_balance"
@@ -214,6 +225,7 @@ fn node_spec(node_type: &str) -> Result<NodeSpec> {
         "spatial.gaussian_blur" | "spatial.local_contrast" | "spatial.edge_aware_denoise" => {
             (IMAGE_INPUT, PortKind::Image, 1)
         }
+        "geometry.crop" | "geometry.rotate" | "geometry.scale" => (IMAGE_INPUT, PortKind::Image, 1),
         "color.convert" => (IMAGE_INPUT, PortKind::Image, 1),
         "color.lut_1d" | "color.lut_3d" => (LUT_IMAGE_INPUTS, PortKind::Image, 1),
         "composite.opacity" => (IMAGE_SCALAR_INPUTS, PortKind::Image, 1),
@@ -225,6 +237,7 @@ fn node_spec(node_type: &str) -> Result<NodeSpec> {
         | "mask.brush" => (IMAGE_INPUT, PortKind::Mask, 1),
         "mask.blur" | "mask.invert" => (MASK_INPUT, PortKind::Mask, 1),
         "mask.combine" => (MASK_COMBINE_INPUTS, PortKind::Mask, 1),
+        "mask.transform" => (MASK_TRANSFORM_INPUTS, PortKind::Mask, 1),
         "composite.blend" => (BLEND_INPUTS, PortKind::Image, 1),
         "output.display" => (IMAGE_INPUT, PortKind::Output, 2),
         _ => {
@@ -643,6 +656,28 @@ struct EdgeAwareDenoiseParams {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct CropParams {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RotateParams {
+    degrees: f32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScaleParams {
+    width: u32,
+    height: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MaskCombineParams {
     operation: String,
 }
@@ -747,9 +782,9 @@ fn encode_node(graph: &Graph, node: &Node, id: NodeId) -> Result<NodeDocument> {
             PortKind::Lut,
             to_params(LutResourceParams::from(lut.as_ref()))?,
         ),
-        Node::RasterMask { mask } => (
+        Node::RasterMask { frame, mask } => (
             "resource.mask",
-            Vec::new(),
+            vec![input_document("image", PortKind::Image, *frame)],
             PortKind::Mask,
             to_params(RasterMaskParams::from(mask.as_ref()))?,
         ),
@@ -889,6 +924,34 @@ fn encode_node(graph: &Graph, node: &Node, id: NodeId) -> Result<NodeDocument> {
             to_params(EdgeAwareDenoiseParams {
                 amount: settings.amount,
                 sigma: settings.sigma,
+            })?,
+        ),
+        Node::Crop { input, settings } => (
+            "geometry.crop",
+            vec![input_document("image", PortKind::Image, *input)],
+            PortKind::Image,
+            to_params(CropParams {
+                x: settings.x,
+                y: settings.y,
+                width: settings.width,
+                height: settings.height,
+            })?,
+        ),
+        Node::Rotate { input, settings } => (
+            "geometry.rotate",
+            vec![input_document("image", PortKind::Image, *input)],
+            PortKind::Image,
+            to_params(RotateParams {
+                degrees: settings.degrees,
+            })?,
+        ),
+        Node::Scale { input, settings } => (
+            "geometry.scale",
+            vec![input_document("image", PortKind::Image, *input)],
+            PortKind::Image,
+            to_params(ScaleParams {
+                width: settings.width,
+                height: settings.height,
             })?,
         ),
         Node::ThreeWayGrade { input, settings } => (
@@ -1092,6 +1155,15 @@ fn encode_node(graph: &Graph, node: &Node, id: NodeId) -> Result<NodeDocument> {
                 operation: mask_combine_name(*operation).to_string(),
             })?,
         ),
+        Node::MaskTransform { input, target } => (
+            "mask.transform",
+            vec![
+                input_document("mask", PortKind::Mask, input.node_id()),
+                input_document("target", PortKind::Image, *target),
+            ],
+            PortKind::Mask,
+            to_params(EmptyParams {})?,
+        ),
         Node::Output { input, settings } => (
             "output.display",
             vec![input_document("image", PortKind::Image, *input)],
@@ -1250,8 +1322,16 @@ pub(crate) fn from_bytes(
                     )));
                 }
                 let mask = bind_raster_mask(&params, masks)?;
+                let frame = input_id(node, "image")?;
+                if graph.image_dimensions(frame)? != (mask.width(), mask.height()) {
+                    return Err(Error::graph(format!(
+                        "node {} raster mask frame dimensions do not match the mask",
+                        node.id
+                    )));
+                }
                 let id = graph.nodes.len() as NodeId;
                 graph.nodes.push(Node::RasterMask {
+                    frame,
                     mask: Arc::new(mask.clone()),
                 });
                 graph.raster_mask_nodes.insert(mask.id().to_string(), id);
@@ -1388,6 +1468,37 @@ pub(crate) fn from_bytes(
                     EdgeAwareDenoiseSettings {
                         amount: params.amount,
                         sigma: params.sigma,
+                    },
+                )?;
+            }
+            "geometry.crop" => {
+                let params: CropParams = parse_params(&node.params, &node.id)?;
+                graph.crop(
+                    input_id(node, "image")?,
+                    CropSettings {
+                        x: params.x,
+                        y: params.y,
+                        width: params.width,
+                        height: params.height,
+                    },
+                )?;
+            }
+            "geometry.rotate" => {
+                let params: RotateParams = parse_params(&node.params, &node.id)?;
+                graph.rotate(
+                    input_id(node, "image")?,
+                    RotateSettings {
+                        degrees: params.degrees,
+                    },
+                )?;
+            }
+            "geometry.scale" => {
+                let params: ScaleParams = parse_params(&node.params, &node.id)?;
+                graph.scale(
+                    input_id(node, "image")?,
+                    ScaleSettings {
+                        width: params.width,
+                        height: params.height,
                     },
                 )?;
             }
@@ -1588,6 +1699,10 @@ pub(crate) fn from_bytes(
                     mask_id(node, "right")?,
                     MaskCombineOp::parse(&params.operation)?,
                 )?;
+            }
+            "mask.transform" => {
+                let _: EmptyParams = parse_params(&node.params, &node.id)?;
+                graph.transform_mask(mask_id(node, "mask")?, input_id(node, "target")?)?;
             }
             "output.display" => {
                 let params: OutputParams = parse_params(&node.params, &node.id)?;
@@ -2041,6 +2156,46 @@ mod tests {
             )
             .unwrap();
 
+        let cropped = graph
+            .crop(
+                image,
+                CropSettings {
+                    x: 0.1,
+                    y: 0.1,
+                    width: 0.8,
+                    height: 0.8,
+                },
+            )
+            .unwrap();
+        let rotated = graph
+            .rotate(cropped, RotateSettings { degrees: 17.0 })
+            .unwrap();
+        let scaled = graph
+            .scale(
+                rotated,
+                ScaleSettings {
+                    width: 18,
+                    height: 14,
+                },
+            )
+            .unwrap();
+        let cropped_mask = graph
+            .linear_gradient_mask(
+                cropped,
+                LinearGradientMaskSettings {
+                    start_x: 0.1,
+                    start_y: 0.2,
+                    end_x: 0.9,
+                    end_y: 0.8,
+                },
+            )
+            .unwrap();
+        let transformed_mask = graph.transform_mask(cropped_mask, scaled).unwrap();
+        let geometry_adjusted = graph.exposure(scaled, -0.2).unwrap();
+        let geometry_mix = graph
+            .blend(scaled, geometry_adjusted, transformed_mask)
+            .unwrap();
+
         let adjusted = graph.exposure(image, -0.4).unwrap();
         let luminance = graph
             .luminance_range_mask(
@@ -2140,6 +2295,9 @@ mod tests {
             .output_named(image, ColorSpace::Srgb, "linear-proof")
             .unwrap();
         graph
+            .output_named(geometry_mix, ColorSpace::Srgb, "geometry")
+            .unwrap();
+        graph
     }
 
     fn b08_graph(one_d: &Lut, three_d: &Lut) -> (Graph, NodeId, NodeId) {
@@ -2178,7 +2336,10 @@ mod tests {
 
         let loaded = Graph::from_json(&first, std::slice::from_ref(&photo), &[]).unwrap();
         assert_eq!(loaded.canonical_bytes().unwrap(), first);
-        assert_eq!(loaded.output_names(), vec!["linear-proof", "main"]);
+        assert_eq!(
+            loaded.output_names(),
+            vec!["geometry", "linear-proof", "main"]
+        );
         assert!(loaded.output_handle("main").is_ok());
         assert!(loaded.output_handle("missing").is_err());
 
@@ -2209,7 +2370,7 @@ mod tests {
             .iter()
             .map(|node| node["type"].as_str().unwrap())
             .collect();
-        assert_eq!(types.len(), 31);
+        assert_eq!(types.len(), 35);
         assert!(types.contains("source.photo"));
         assert!(types.contains("color.white_balance"));
         assert!(types.contains("color.saturation"));
@@ -2224,6 +2385,10 @@ mod tests {
         assert!(types.contains("spatial.gaussian_blur"));
         assert!(types.contains("spatial.local_contrast"));
         assert!(types.contains("spatial.edge_aware_denoise"));
+        assert!(types.contains("geometry.crop"));
+        assert!(types.contains("geometry.rotate"));
+        assert!(types.contains("geometry.scale"));
+        assert!(types.contains("mask.transform"));
     }
 
     #[test]

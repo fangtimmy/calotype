@@ -11,6 +11,7 @@ the other way around.
 4. [Color management](color.md)
 5. [Inspection and scopes](inspection.md)
 6. [RAW and decoded image ingestion](raw.md)
+7. [Geometry and coordinate frames](geometry.md)
 
 ## Why these boundaries exist
 
@@ -39,6 +40,7 @@ The following rules apply throughout the documentation:
 | [color.md](color.md) | Color spaces, transforms, precision, and output policy |
 | [inspection.md](inspection.md) | GPU scope and patch semantics, analysis spaces, and limits |
 | [raw.md](raw.md) | Format-independent RAW metadata, decoding, demosaicing, and profiles |
+| [geometry.md](geometry.md) | Crop, rotate, scale, node-local execution, and explicit mask frames |
 | [gpu.md](gpu.md) | GPU resource model, portability rules, and performance targets |
 | [testing.md](testing.md) | Correctness, portability, RAW coverage, and benchmark strategy |
 | [roadmap.md](roadmap.md) | Product phases and capability-level exit criteria |

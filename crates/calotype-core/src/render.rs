@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::mem::size_of;
 use std::path::Path;
 use std::sync::{Mutex, mpsc};
@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use wgpu::util::DeviceExt;
 
 use crate::color::{linear_to_linear, rec2020_luminance_weights, rec2020_to};
+use crate::geometry::{Affine2, transformed_extent};
 use crate::graph::{
     BlackWhiteMixSettings, BlendMode, BrushMaskSettings, ColorSpace, DitherMode,
     EdgeAwareDenoiseSettings, GamutMapping, GaussianBlurSettings, Graph, HUE_BAND_COUNT,
@@ -28,7 +29,7 @@ const WORKGROUP_X: u32 = 8;
 const WORKGROUP_Y: u32 = 8;
 const CACHE_SCHEMA_VERSION: u32 = 3;
 pub(crate) const COLOR_MATH_VERSION: &str = "calotype-color-math-v2";
-const SHADER_MANIFEST: &str = "calotype-shaders-v8+calotype-color-math-v2";
+const SHADER_MANIFEST: &str = "calotype-shaders-v9+calotype-color-math-v2";
 pub const DEFAULT_MEMORY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_ANALYSIS_BINS: u32 = 256;
 pub const DEFAULT_WAVEFORM_WIDTH: u32 = 256;
@@ -1019,6 +1020,7 @@ struct GpuRenderer {
     gaussian_blur: Kernel,
     local_contrast: Kernel,
     edge_aware_denoise: Kernel,
+    image_geometry: Kernel,
     three_way_grade: Kernel,
     selective_color: Kernel,
     luminance_range_mask: Kernel,
@@ -1028,6 +1030,7 @@ struct GpuRenderer {
     brush_mask: Kernel,
     mask_blur: Kernel,
     mask_resample: Kernel,
+    mask_geometry: Kernel,
     mask_combine: Kernel,
     blend: Kernel,
     lut: Kernel,
@@ -1238,6 +1241,7 @@ impl GpuRenderer {
         let gaussian_blur = Kernel::gaussian_blur(&device);
         let local_contrast = Kernel::local_contrast(&device);
         let edge_aware_denoise = Kernel::edge_aware_denoise(&device);
+        let image_geometry = Kernel::image_geometry(&device);
         let three_way_grade = Kernel::three_way_grade(&device);
         let selective_color = Kernel::selective_color(&device);
         let luminance_range_mask = Kernel::luminance_range_mask(&device);
@@ -1247,6 +1251,7 @@ impl GpuRenderer {
         let brush_mask = Kernel::brush_mask(&device);
         let mask_blur = Kernel::mask_blur(&device);
         let mask_resample = Kernel::mask_resample(&device);
+        let mask_geometry = Kernel::mask_geometry(&device);
         let mask_combine = Kernel::mask_combine(&device);
         let blend = Kernel::blend(&device);
         let lut = Kernel::lut(&device);
@@ -1279,6 +1284,7 @@ impl GpuRenderer {
             gaussian_blur,
             local_contrast,
             edge_aware_denoise,
+            image_geometry,
             three_way_grade,
             selective_color,
             luminance_range_mask,
@@ -1288,6 +1294,7 @@ impl GpuRenderer {
             brush_mask,
             mask_blur,
             mask_resample,
+            mask_geometry,
             mask_combine,
             blend,
             lut,
@@ -2081,8 +2088,9 @@ impl GpuRenderer {
         }
 
         let graph = context.graph;
+        let node_execution = context.image_execution(node)?;
         let source_at_execution = match graph.node(node)? {
-            Node::Decoded { image, .. } => (image.width(), image.height()) == context.execution,
+            Node::Decoded { image, .. } => (image.width(), image.height()) == node_execution,
             _ => false,
         };
         if !source_at_execution {
@@ -2103,26 +2111,26 @@ impl GpuRenderer {
         let image = match graph.node(node)? {
             Node::Synthetic { .. } => {
                 let pixels = synthetic_pattern_region(
-                    context.execution.0,
-                    context.execution.1,
+                    node_execution.0,
+                    node_execution.1,
                     region.x,
                     region.y,
                     region.width,
                     region.height,
                 );
-                self.upload_source(region, context.execution, &pixels)
+                self.upload_source(region, node_execution, &pixels)
             }
             Node::Decoded { image, .. } => {
                 let source_region = source_region_for_target(
                     (image.width(), image.height()),
-                    context.execution,
+                    node_execution,
                     region,
                 );
                 let source = self.evaluate_decoded_source(context, node, image, source_region)?;
-                if (image.width(), image.height()) == context.execution {
+                if (image.width(), image.height()) == node_execution {
                     Ok(source)
                 } else {
-                    self.apply_area_downsample(&source, region, context.execution)
+                    self.apply_area_downsample(&source, region, node_execution)
                 }
             }
             Node::Exposure { input, ev } => {
@@ -2202,10 +2210,10 @@ impl GpuRenderer {
                     context.image_cache.insert((node, region), source.clone());
                     return Ok(source);
                 }
-                let radius = settings.radius(context.execution);
-                let input_region = region.expand(radius, context.execution);
+                let radius = settings.radius(node_execution);
+                let input_region = region.expand(radius, node_execution);
                 let source = self.evaluate_image(context, *input, input_region)?;
-                Ok(self.apply_gaussian_blur(&source, *settings, region, context.execution)?)
+                Ok(self.apply_gaussian_blur(&source, *settings, region, node_execution)?)
             }
             Node::LocalContrast { input, settings } => {
                 if settings.is_identity() {
@@ -2213,8 +2221,8 @@ impl GpuRenderer {
                     context.image_cache.insert((node, region), source.clone());
                     return Ok(source);
                 }
-                let radius = settings.radius(context.execution);
-                let input_region = region.expand(radius, context.execution);
+                let radius = settings.radius(node_execution);
+                let input_region = region.expand(radius, node_execution);
                 let source = self.evaluate_image(context, *input, input_region)?;
                 let blurred = self.apply_gaussian_blur(
                     &source,
@@ -2222,14 +2230,14 @@ impl GpuRenderer {
                         sigma: settings.sigma,
                     },
                     region,
-                    context.execution,
+                    node_execution,
                 )?;
                 Ok(self.apply_local_contrast(
                     &source,
                     &blurred,
                     *settings,
                     region,
-                    context.execution,
+                    node_execution,
                 )?)
             }
             Node::EdgeAwareDenoise { input, settings } => {
@@ -2238,10 +2246,52 @@ impl GpuRenderer {
                     context.image_cache.insert((node, region), source.clone());
                     return Ok(source);
                 }
-                let radius = settings.radius(context.execution);
-                let input_region = region.expand(radius, context.execution);
+                let radius = settings.radius(node_execution);
+                let input_region = region.expand(radius, node_execution);
                 let source = self.evaluate_image(context, *input, input_region)?;
-                Ok(self.apply_edge_aware_denoise(&source, *settings, region, context.execution)?)
+                Ok(self.apply_edge_aware_denoise(&source, *settings, region, node_execution)?)
+            }
+            Node::Crop { input, .. } | Node::Rotate { input, .. } | Node::Scale { input, .. } => {
+                let mut source_node = *input;
+                let mut affine = graph.frame_affine_from_parent(node)?;
+                let mut transparent_outside = matches!(graph.node(node)?, Node::Rotate { .. });
+                while matches!(
+                    graph.node(source_node)?,
+                    Node::Crop { .. } | Node::Rotate { .. } | Node::Scale { .. }
+                ) {
+                    affine = graph.frame_affine_from_parent(source_node)?.then(affine);
+                    transparent_outside |= matches!(graph.node(source_node)?, Node::Rotate { .. });
+                    source_node = match graph.node(source_node)? {
+                        Node::Crop { input, .. }
+                        | Node::Rotate { input, .. }
+                        | Node::Scale { input, .. } => *input,
+                        _ => unreachable!("geometry node was matched above"),
+                    };
+                }
+                let source_definition = graph.image_dimensions(source_node)?;
+                let source_execution = context.image_execution(source_node)?;
+                let destination_definition = graph.image_dimensions(node)?;
+                let inverse = affine.invert()?;
+                let source_region = geometry_source_region(
+                    source_definition,
+                    destination_definition,
+                    source_execution,
+                    node_execution,
+                    region,
+                    inverse,
+                );
+                let source = self.evaluate_image(context, source_node, source_region)?;
+                self.apply_image_geometry(
+                    &source,
+                    ImageGeometryRequest {
+                        output_region: region,
+                        source_definition,
+                        destination_definition,
+                        destination_execution: node_execution,
+                        inverse,
+                        transparent_outside,
+                    },
+                )
             }
             Node::ThreeWayGrade { input, settings } => {
                 let source = self.evaluate_image(context, *input, region)?;
@@ -2307,6 +2357,7 @@ impl GpuRenderer {
             | Node::ColorRangeMask { .. }
             | Node::BrushMask { .. }
             | Node::RasterMask { .. }
+            | Node::MaskTransform { .. }
             | Node::MaskBlur { .. }
             | Node::MaskInvert { .. }
             | Node::MaskCombine { .. } => {
@@ -2376,6 +2427,7 @@ impl GpuRenderer {
         region: PixelRegion,
     ) -> Result<GpuMask> {
         let node = mask.node_id();
+        let node_execution = context.mask_execution(mask)?;
         if let Some(cached) = context.mask_cache.get(&(node, region)) {
             return Ok(cached.clone());
         }
@@ -2397,32 +2449,60 @@ impl GpuRenderer {
                 self.apply_luminance_range_mask(&source, *settings)?
             }
             Node::LinearGradientMask { settings, .. } => {
-                self.apply_linear_gradient_mask(region, context.execution, *settings)
+                self.apply_linear_gradient_mask(region, node_execution, *settings)
             }
             Node::RadialMask { settings, .. } => {
-                self.apply_radial_mask(region, context.execution, *settings)
+                self.apply_radial_mask(region, node_execution, *settings)
             }
             Node::ColorRangeMask { input, settings } => {
                 let source = self.evaluate_image(context, *input, region)?;
                 self.apply_color_range_mask(&source, *settings)
             }
             Node::BrushMask { settings, .. } => {
-                self.apply_brush_mask(region, context.execution, settings)
+                self.apply_brush_mask(region, node_execution, settings)
             }
-            Node::RasterMask { mask } => {
+            Node::RasterMask { mask, .. } => {
                 let mask_dimensions = (mask.width(), mask.height());
-                if mask_dimensions == context.execution {
-                    self.upload_raster_mask_region(mask, region, context.execution)
+                if mask_dimensions == node_execution {
+                    self.upload_raster_mask_region(mask, region, node_execution)
                 } else {
                     let source_region =
-                        source_region_for_target(mask_dimensions, context.execution, region);
+                        source_region_for_target(mask_dimensions, node_execution, region);
                     let source =
                         self.upload_raster_mask_region(mask, source_region, mask_dimensions);
-                    self.apply_mask_resample(&source, region, context.execution)
+                    self.apply_mask_resample(&source, region, node_execution)
                 }
             }
+            Node::MaskTransform { input, target } => {
+                let source_definition = context.graph.mask_dimensions(*input)?;
+                let target_definition = context.graph.image_dimensions(*target)?;
+                let source_execution = context.mask_execution(*input)?;
+                let source_frame = context.graph.mask_frame(*input)?;
+                let target_frame = context.graph.image_frame(*target);
+                let inverse = context
+                    .graph
+                    .frame_affine(source_frame, target_frame)?
+                    .invert()?;
+                let source_region = geometry_source_region(
+                    source_definition,
+                    target_definition,
+                    source_execution,
+                    node_execution,
+                    region,
+                    inverse,
+                );
+                let source = self.evaluate_mask(context, *input, source_region)?;
+                self.apply_mask_geometry(
+                    &source,
+                    region,
+                    source_definition,
+                    target_definition,
+                    node_execution,
+                    inverse,
+                )?
+            }
             Node::MaskBlur { input, settings } => {
-                let radius = settings.radius(context.execution);
+                let radius = settings.radius(node_execution);
                 if radius == 0 {
                     let (input, invert_input) =
                         self.evaluate_mask_operand(context, *input, region)?;
@@ -2431,12 +2511,12 @@ impl GpuRenderer {
                         // The upstream cache entry owns this texture.
                         return Ok(input);
                     }
-                    self.apply_mask_blur(&input, *settings, invert_input, region, context.execution)
+                    self.apply_mask_blur(&input, *settings, invert_input, region, node_execution)
                 } else {
-                    let input_region = region.expand(radius, context.execution);
+                    let input_region = region.expand(radius, node_execution);
                     let (input, invert_input) =
                         self.evaluate_mask_operand(context, *input, input_region)?;
-                    self.apply_mask_blur(&input, *settings, invert_input, region, context.execution)
+                    self.apply_mask_blur(&input, *settings, invert_input, region, node_execution)
                 }
             }
             Node::MaskInvert { .. } => {
@@ -3409,6 +3489,157 @@ impl GpuRenderer {
             destination.width,
             destination.height,
             "edge-aware denoise",
+        );
+        Ok(destination)
+    }
+
+    fn apply_image_geometry(
+        &self,
+        source: &GpuImage,
+        request: ImageGeometryRequest,
+    ) -> Result<GpuImage> {
+        let destination = self.create_float_texture(
+            request.output_region,
+            request.destination_execution,
+            "image geometry",
+        );
+        let params = ImageGeometryParams {
+            inverse_row_0: [
+                request.inverse.m00 as f32,
+                request.inverse.m01 as f32,
+                request.inverse.m02 as f32,
+                0.0,
+            ],
+            inverse_row_1: [
+                request.inverse.m10 as f32,
+                request.inverse.m11 as f32,
+                request.inverse.m12 as f32,
+                0.0,
+            ],
+            source_origin: source.origin,
+            destination_origin: destination.origin,
+            source_definition_size: [request.source_definition.0, request.source_definition.1],
+            destination_definition_size: [
+                request.destination_definition.0,
+                request.destination_definition.1,
+            ],
+            source_execution_size: [source.canvas.0, source.canvas.1],
+            destination_execution_size: [
+                request.destination_execution.0,
+                request.destination_execution.1,
+            ],
+            border_mode: u32::from(request.transparent_outside),
+            _padding: [0; 3],
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("image geometry parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let source_view = source
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("image geometry bind group"),
+            layout: &self.image_geometry.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: param_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(
+            &self.image_geometry,
+            &bind_group,
+            destination.width,
+            destination.height,
+            "image geometry",
+        );
+        Ok(destination)
+    }
+
+    fn apply_mask_geometry(
+        &self,
+        source: &GpuMask,
+        output_region: PixelRegion,
+        source_definition: (u32, u32),
+        destination_definition: (u32, u32),
+        destination_execution: (u32, u32),
+        inverse: Affine2,
+    ) -> Result<GpuMask> {
+        let destination =
+            self.create_mask_texture(output_region, destination_execution, "mask geometry");
+        let params = MaskGeometryParams {
+            inverse_row_0: [
+                inverse.m00 as f32,
+                inverse.m01 as f32,
+                inverse.m02 as f32,
+                0.0,
+            ],
+            inverse_row_1: [
+                inverse.m10 as f32,
+                inverse.m11 as f32,
+                inverse.m12 as f32,
+                0.0,
+            ],
+            source_origin: source.origin,
+            destination_origin: destination.origin,
+            source_definition_size: [source_definition.0, source_definition.1],
+            destination_definition_size: [destination_definition.0, destination_definition.1],
+            source_execution_size: [source.canvas.0, source.canvas.1],
+            destination_execution_size: [destination_execution.0, destination_execution.1],
+        };
+        let param_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("mask geometry parameters"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let source_view = source
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mask geometry bind group"),
+            layout: &self.mask_geometry.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&destination_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: param_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.dispatch(
+            &self.mask_geometry,
+            &bind_group,
+            destination.width,
+            destination.height,
+            "mask geometry",
         );
         Ok(destination)
     }
@@ -5026,6 +5257,7 @@ impl RenderCache {
 
 struct RenderContext<'a> {
     graph: &'a Graph,
+    definition: (u32, u32),
     execution: (u32, u32),
     schedule: RenderSchedule,
     source_cache: HashMap<(NodeId, PixelRegion), GpuImage>,
@@ -5044,15 +5276,21 @@ struct RenderContext<'a> {
 impl<'a> RenderContext<'a> {
     fn new(
         graph: &'a Graph,
-        _root: NodeId,
+        root: NodeId,
         execution: (u32, u32),
         _region: PixelRegion,
         schedule: RenderSchedule,
         render_cache: &'a Mutex<RenderCache>,
         cache_enabled: bool,
     ) -> Result<Self> {
+        let definition = if graph.node(root)?.is_image() {
+            graph.image_dimensions(root)?
+        } else {
+            graph.mask_dimensions(MaskId::from_node_id(root))?
+        };
         Ok(Self {
             graph,
+            definition,
             execution,
             schedule,
             source_cache: HashMap::new(),
@@ -5067,6 +5305,24 @@ impl<'a> RenderContext<'a> {
             cache_misses: 0,
             cache_evictions: 0,
         })
+    }
+
+    fn execution_for_dimensions(&self, definition: (u32, u32)) -> Result<(u32, u32)> {
+        if self.definition == self.execution {
+            return Ok(definition);
+        }
+        Ok((
+            scale_dimension(definition.0, self.execution.0, self.definition.0),
+            scale_dimension(definition.1, self.execution.1, self.definition.1),
+        ))
+    }
+
+    fn image_execution(&self, node: NodeId) -> Result<(u32, u32)> {
+        self.execution_for_dimensions(self.graph.image_dimensions(node)?)
+    }
+
+    fn mask_execution(&self, mask: MaskId) -> Result<(u32, u32)> {
+        self.execution_for_dimensions(self.graph.mask_dimensions(mask)?)
     }
 
     fn cache_key(&mut self, node: NodeId, kind: CacheKind, region: PixelRegion) -> Result<String> {
@@ -5094,10 +5350,16 @@ impl<'a> RenderContext<'a> {
                 } => (None, canvas, ExecutionMode::Tiled, tile_width, tile_height),
             }
         } else {
+            let execution = match kind {
+                CacheKind::Image => self.image_execution(node)?,
+                CacheKind::Mask => self.mask_execution(MaskId::from_node_id(node))?,
+                CacheKind::Encoded => self.execution,
+                CacheKind::Source => unreachable!("source handled above"),
+            };
             let (tile_width, tile_height) = self.schedule.tile_size(self.execution);
             (
-                Some(self.execution),
-                self.execution,
+                Some(execution),
+                execution,
                 self.schedule.mode(),
                 tile_width,
                 tile_height,
@@ -5341,6 +5603,25 @@ fn choose_schedule(
             expanded_extent,
             capabilities.max_texture_dimension_2d,
         )?;
+        let required_extents_fit = {
+            let mut extents = RequiredExtents::default();
+            collect_required_extents(
+                graph,
+                root,
+                tile_extent,
+                definition,
+                execution,
+                &mut extents,
+            )?;
+            estimate_required_bytes(
+                graph,
+                definition,
+                execution,
+                &extents,
+                tile_extent,
+                capabilities,
+            )? != u64::MAX
+        };
         let estimate = estimate_tiled_bytes(
             graph,
             root,
@@ -5348,8 +5629,9 @@ fn choose_schedule(
             execution,
             tile_extent,
             expanded_extent,
+            capabilities,
         )?;
-        if textures_fit && sources_fit && estimate <= memory_budget_bytes {
+        if textures_fit && sources_fit && required_extents_fit && estimate <= memory_budget_bytes {
             return Ok(RenderSchedule::Tiled {
                 tile_width,
                 tile_height,
@@ -5360,10 +5642,12 @@ fn choose_schedule(
         let width_violates = expanded_extent.0 > capabilities.max_texture_dimension_2d
             || !dispatch_fits
             || !sources_fit
+            || !required_extents_fit
             || estimate > memory_budget_bytes;
         let height_violates = expanded_extent.1 > capabilities.max_texture_dimension_2d
             || !dispatch_fits
             || !sources_fit
+            || !required_extents_fit
             || estimate > memory_budget_bytes;
         let next_width = if width_violates {
             (tile_width / 2).max(1)
@@ -5387,8 +5671,15 @@ fn choose_schedule(
     }
 
     let expanded_extent = maximum_expanded_tile_extent(1, 1, halo, execution);
-    let estimate =
-        estimate_tiled_bytes(graph, root, definition, execution, (1, 1), expanded_extent)?;
+    let estimate = estimate_tiled_bytes(
+        graph,
+        root,
+        definition,
+        execution,
+        (1, 1),
+        expanded_extent,
+        capabilities,
+    )?;
     Err(Error::render(format!(
         "the {memory_budget_bytes}-byte memory budget or adapter limits cannot hold a 1x1 tile with its {expanded_extent:?} expanded working set estimated at {estimate} bytes"
     )))
@@ -5426,6 +5717,9 @@ fn cumulative_halo(graph: &Graph, node: NodeId, execution: (u32, u32)) -> Result
         | Node::GaussianBlur { input, .. }
         | Node::LocalContrast { input, .. }
         | Node::EdgeAwareDenoise { input, .. }
+        | Node::Crop { input, .. }
+        | Node::Rotate { input, .. }
+        | Node::Scale { input, .. }
         | Node::ThreeWayGrade { input, .. }
         | Node::SelectiveColor { input, .. }
         | Node::Lut1d { input, .. }
@@ -5456,6 +5750,9 @@ fn cumulative_halo(graph: &Graph, node: NodeId, execution: (u32, u32)) -> Result
             child_halo = cumulative_halo(graph, input.node_id(), execution)?;
         }
         Node::RasterMask { .. } => {}
+        Node::MaskTransform { input, .. } => {
+            child_halo = cumulative_halo(graph, input.node_id(), execution)?;
+        }
         Node::MaskInvert { input } => {
             child_halo = cumulative_halo(graph, input.node_id(), execution)?;
         }
@@ -5471,30 +5768,85 @@ fn cumulative_halo(graph: &Graph, node: NodeId, execution: (u32, u32)) -> Result
 }
 
 #[derive(Default)]
-struct WorkingSetCounts {
-    image_nodes: u64,
-    mask_nodes: u64,
-    decoded_sources: Vec<(u32, u32)>,
-    raster_mask_dimensions: Vec<(u32, u32)>,
-    has_mask_blur: bool,
-    extra_image_textures: u64,
+struct RequiredExtents {
+    images: HashMap<NodeId, (u32, u32)>,
+    masks: HashMap<NodeId, (u32, u32)>,
 }
 
-fn collect_working_set_counts(
+fn execution_dimensions_for_definition(
+    definition: (u32, u32),
+    root_definition: (u32, u32),
+    root_execution: (u32, u32),
+) -> Result<(u32, u32)> {
+    if definition == root_definition {
+        return Ok(root_execution);
+    }
+    Ok((
+        scale_dimension(definition.0, root_execution.0, root_definition.0),
+        scale_dimension(definition.1, root_execution.1, root_definition.1),
+    ))
+}
+
+fn collect_required_extents(
     graph: &Graph,
     node: NodeId,
-    visited: &mut HashSet<NodeId>,
-    counts: &mut WorkingSetCounts,
+    consumer_extent: (u32, u32),
+    root_definition: (u32, u32),
+    root_execution: (u32, u32),
+    extents: &mut RequiredExtents,
 ) -> Result<()> {
-    if !visited.insert(node) {
+    let value = graph.node(node)?;
+    let definition = if value.is_image() {
+        graph.image_dimensions(node)?
+    } else if matches!(
+        value,
+        Node::LuminanceRangeMask { .. }
+            | Node::LinearGradientMask { .. }
+            | Node::RadialMask { .. }
+            | Node::ColorRangeMask { .. }
+            | Node::BrushMask { .. }
+            | Node::RasterMask { .. }
+            | Node::MaskTransform { .. }
+            | Node::MaskBlur { .. }
+            | Node::MaskInvert { .. }
+            | Node::MaskCombine { .. }
+    ) {
+        graph.mask_dimensions(MaskId::from_node_id(node))?
+    } else {
+        return Ok(());
+    };
+    let execution =
+        execution_dimensions_for_definition(definition, root_definition, root_execution)?;
+    let required = (
+        consumer_extent.0.min(execution.0).max(1),
+        consumer_extent.1.min(execution.1).max(1),
+    );
+    let map = if value.is_image() {
+        &mut extents.images
+    } else {
+        &mut extents.masks
+    };
+    let changed = match map.get(&node) {
+        Some(previous) => required.0 > previous.0 || required.1 > previous.1,
+        None => true,
+    };
+    let entry = map.entry(node).or_insert(required);
+    entry.0 = entry.0.max(required.0);
+    entry.1 = entry.1.max(required.1);
+    if !changed {
         return Ok(());
     }
-    match graph.node(node)? {
-        Node::Synthetic { .. } => counts.image_nodes += 1,
-        Node::Decoded { image, .. } => {
-            counts.image_nodes += 1;
-            counts.decoded_sources.push((image.width(), image.height()));
-        }
+
+    match value {
+        Node::Synthetic { .. }
+        | Node::Decoded { .. }
+        | Node::Scalar { .. }
+        | Node::LutResource { .. }
+        | Node::LinearGradientMask { .. }
+        | Node::RadialMask { .. }
+        | Node::BrushMask { .. }
+        | Node::RasterMask { .. }
+        | Node::Output { .. } => {}
         Node::Exposure { input, .. }
         | Node::WhiteBalance { input, .. }
         | Node::Saturation { input, .. }
@@ -5506,73 +5858,212 @@ fn collect_working_set_counts(
         | Node::OklchAdjust { input, .. }
         | Node::HueBands { input, .. }
         | Node::BlackWhiteMix { input, .. }
-        | Node::GaussianBlur { input, .. }
-        | Node::LocalContrast { input, .. }
-        | Node::EdgeAwareDenoise { input, .. }
         | Node::ThreeWayGrade { input, .. }
         | Node::SelectiveColor { input, .. }
         | Node::Lut1d { input, .. }
         | Node::Lut3d { input, .. }
         | Node::ColorConvert { input, .. }
-        | Node::Opacity { input, .. } => {
-            counts.image_nodes += 1;
-            collect_working_set_counts(graph, *input, visited, counts)?;
-            let extra_textures = match graph.node(node)? {
-                Node::GaussianBlur { .. } => 1,
-                Node::LocalContrast { .. } => 2,
-                _ => 0,
-            };
-            if extra_textures != 0 {
-                counts.extra_image_textures =
-                    counts.extra_image_textures.saturating_add(extra_textures);
-            }
+        | Node::Opacity { input, .. }
+        | Node::LuminanceRangeMask { input, .. }
+        | Node::ColorRangeMask { input, .. } => {
+            collect_required_extents(
+                graph,
+                *input,
+                required,
+                root_definition,
+                root_execution,
+                extents,
+            )?;
+        }
+        Node::GaussianBlur { input, settings } => {
+            let radius = settings.radius(execution);
+            let input_extent =
+                maximum_expanded_tile_extent(required.0, required.1, radius, execution);
+            collect_required_extents(
+                graph,
+                *input,
+                input_extent,
+                root_definition,
+                root_execution,
+                extents,
+            )?;
+        }
+        Node::LocalContrast { input, settings } => {
+            let radius = settings.radius(execution);
+            let input_extent =
+                maximum_expanded_tile_extent(required.0, required.1, radius, execution);
+            collect_required_extents(
+                graph,
+                *input,
+                input_extent,
+                root_definition,
+                root_execution,
+                extents,
+            )?;
+        }
+        Node::EdgeAwareDenoise { input, settings } => {
+            let radius = settings.radius(execution);
+            let input_extent =
+                maximum_expanded_tile_extent(required.0, required.1, radius, execution);
+            collect_required_extents(
+                graph,
+                *input,
+                input_extent,
+                root_definition,
+                root_execution,
+                extents,
+            )?;
+        }
+        Node::Crop { input, .. } | Node::Rotate { input, .. } | Node::Scale { input, .. } => {
+            let source_definition = graph.image_dimensions(*input)?;
+            let source_execution = execution_dimensions_for_definition(
+                source_definition,
+                root_definition,
+                root_execution,
+            )?;
+            let inverse = graph.frame_affine_from_parent(node)?.invert()?;
+            let source_extent = transformed_required_extent(
+                required,
+                definition,
+                execution,
+                source_definition,
+                source_execution,
+                inverse,
+            );
+            collect_required_extents(
+                graph,
+                *input,
+                source_extent,
+                root_definition,
+                root_execution,
+                extents,
+            )?;
         }
         Node::Blend {
             base,
             adjusted,
             mask,
         } => {
-            counts.image_nodes += 1;
             for input in [*base, *adjusted, mask.node_id()] {
-                collect_working_set_counts(graph, input, visited, counts)?;
+                collect_required_extents(
+                    graph,
+                    input,
+                    required,
+                    root_definition,
+                    root_execution,
+                    extents,
+                )?;
             }
         }
         Node::Composite { base, top, .. } => {
-            counts.image_nodes += 1;
-            collect_working_set_counts(graph, *base, visited, counts)?;
-            collect_working_set_counts(graph, *top, visited, counts)?;
-        }
-        Node::LuminanceRangeMask { input, .. } | Node::ColorRangeMask { input, .. } => {
-            counts.mask_nodes += 1;
-            collect_working_set_counts(graph, *input, visited, counts)?;
-        }
-        Node::LinearGradientMask { .. } | Node::RadialMask { .. } | Node::BrushMask { .. } => {
-            counts.mask_nodes += 1;
-        }
-        Node::RasterMask { mask } => {
-            counts.mask_nodes += 1;
-            counts
-                .raster_mask_dimensions
-                .push((mask.width(), mask.height()));
-        }
-        Node::MaskBlur { input, .. } => {
-            counts.mask_nodes += 1;
-            counts.has_mask_blur = true;
-            collect_working_set_counts(graph, input.node_id(), visited, counts)?;
-        }
-        Node::MaskInvert { input } => {
-            counts.mask_nodes += 1;
-            collect_working_set_counts(graph, input.node_id(), visited, counts)?;
-        }
-        Node::MaskCombine { left, right, .. } => {
-            counts.mask_nodes += 1;
-            for input in [left.node_id(), right.node_id()] {
-                collect_working_set_counts(graph, input, visited, counts)?;
+            for input in [*base, *top] {
+                collect_required_extents(
+                    graph,
+                    input,
+                    required,
+                    root_definition,
+                    root_execution,
+                    extents,
+                )?;
             }
         }
-        Node::Scalar { .. } | Node::LutResource { .. } | Node::Output { .. } => {}
+        Node::MaskTransform { input, target } => {
+            let source_definition = graph.mask_dimensions(*input)?;
+            let source_execution = execution_dimensions_for_definition(
+                source_definition,
+                root_definition,
+                root_execution,
+            )?;
+            let target_definition = graph.image_dimensions(*target)?;
+            let inverse = graph
+                .frame_affine(graph.mask_frame(*input)?, graph.image_frame(*target))?
+                .invert()?;
+            let source_extent = transformed_required_extent(
+                required,
+                target_definition,
+                execution,
+                source_definition,
+                source_execution,
+                inverse,
+            );
+            collect_required_extents(
+                graph,
+                input.node_id(),
+                source_extent,
+                root_definition,
+                root_execution,
+                extents,
+            )?;
+        }
+        Node::MaskBlur { input, settings } => {
+            let radius = settings.radius(execution);
+            let input_extent =
+                maximum_expanded_tile_extent(required.0, required.1, radius, execution);
+            collect_required_extents(
+                graph,
+                input.node_id(),
+                input_extent,
+                root_definition,
+                root_execution,
+                extents,
+            )?;
+        }
+        Node::MaskInvert { input } => {
+            collect_required_extents(
+                graph,
+                input.node_id(),
+                required,
+                root_definition,
+                root_execution,
+                extents,
+            )?;
+        }
+        Node::MaskCombine { left, right, .. } => {
+            for input in [left.node_id(), right.node_id()] {
+                collect_required_extents(
+                    graph,
+                    input,
+                    required,
+                    root_definition,
+                    root_execution,
+                    extents,
+                )?;
+            }
+        }
     }
     Ok(())
+}
+
+fn transformed_required_extent(
+    target_extent: (u32, u32),
+    target_definition: (u32, u32),
+    target_execution: (u32, u32),
+    source_definition: (u32, u32),
+    source_execution: (u32, u32),
+    inverse: Affine2,
+) -> (u32, u32) {
+    let target_definition_extent = (
+        (u64::from(target_extent.0) * u64::from(target_definition.0))
+            .div_ceil(u64::from(target_execution.0))
+            .saturating_add(2)
+            .min(u64::from(u32::MAX)) as u32,
+        (u64::from(target_extent.1) * u64::from(target_definition.1))
+            .div_ceil(u64::from(target_execution.1))
+            .saturating_add(2)
+            .min(u64::from(u32::MAX)) as u32,
+    );
+    let (source_definition_width, source_definition_height) =
+        transformed_extent(target_definition_extent, inverse).unwrap_or((u32::MAX, u32::MAX));
+    (
+        (u64::from(source_definition_width) * u64::from(source_execution.0))
+            .div_ceil(u64::from(source_definition.0))
+            .saturating_add(2)
+            .min(u64::from(u32::MAX)) as u32,
+        (u64::from(source_definition_height) * u64::from(source_execution.1))
+            .div_ceil(u64::from(source_definition.1))
+            .saturating_add(2)
+            .min(u64::from(u32::MAX)) as u32,
+    )
 }
 
 fn estimate_full_frame_bytes(
@@ -5582,43 +6073,16 @@ fn estimate_full_frame_bytes(
     execution: (u32, u32),
     capabilities: &GpuCapabilities,
 ) -> Result<u64> {
-    let mut counts = WorkingSetCounts::default();
-    collect_working_set_counts(graph, root, &mut HashSet::new(), &mut counts)?;
-    let native_decoded_sources = counts
-        .decoded_sources
-        .iter()
-        .filter(|dimensions| **dimensions == execution)
-        .count() as u64;
-    let image_nodes = counts.image_nodes.saturating_sub(native_decoded_sources);
-    let area = u64::from(execution.0) * u64::from(execution.1);
-    let mut bytes = image_nodes
-        .saturating_mul(area)
-        .saturating_mul(16)
-        .saturating_add(counts.mask_nodes.saturating_mul(area).saturating_mul(4));
-    if counts.has_mask_blur {
-        bytes = bytes.saturating_add(area.saturating_mul(4));
-    }
-    bytes = bytes.saturating_add(
-        counts
-            .extra_image_textures
-            .saturating_mul(area)
-            .saturating_mul(16),
-    );
-    for dimensions in counts
-        .raster_mask_dimensions
-        .iter()
-        .filter(|dimensions| **dimensions != execution)
-    {
-        bytes = bytes.saturating_add(texture_bytes(dimensions.0, dimensions.1, 4)?);
-    }
-    bytes = bytes.saturating_add(area.saturating_mul(4));
-    for (width, height) in counts.decoded_sources {
-        if capabilities.texture_fits(width, height) {
-            bytes = bytes.saturating_add(texture_bytes(width, height, 16)?);
-        } else {
-            return Ok(u64::MAX);
-        }
-    }
+    let mut extents = RequiredExtents::default();
+    collect_required_extents(graph, root, execution, definition, execution, &mut extents)?;
+    let bytes = estimate_required_bytes(
+        graph,
+        definition,
+        execution,
+        &extents,
+        execution,
+        capabilities,
+    )?;
     if !capabilities.texture_fits(definition.0, definition.1)
         && graph_has_decoded_source(graph, root)?
     {
@@ -5639,53 +6103,102 @@ fn estimate_tiled_bytes(
     definition: (u32, u32),
     execution: (u32, u32),
     tile_extent: (u32, u32),
-    expanded_extent: (u32, u32),
+    _expanded_extent: (u32, u32),
+    capabilities: &GpuCapabilities,
 ) -> Result<u64> {
-    let mut counts = WorkingSetCounts::default();
-    collect_working_set_counts(graph, root, &mut HashSet::new(), &mut counts)?;
-    let native_decoded_sources = counts
-        .decoded_sources
-        .iter()
-        .filter(|dimensions| **dimensions == execution)
-        .count() as u64;
-    let image_nodes = counts.image_nodes.saturating_sub(native_decoded_sources);
-    let expanded_area = u64::from(expanded_extent.0) * u64::from(expanded_extent.1);
-    let mut bytes = image_nodes
-        .saturating_mul(expanded_area)
-        .saturating_mul(16)
-        .saturating_add(
-            counts
-                .mask_nodes
-                .saturating_mul(expanded_area)
-                .saturating_mul(4),
-        );
-    if counts.has_mask_blur {
-        bytes = bytes.saturating_add(expanded_area.saturating_mul(4));
+    let mut extents = RequiredExtents::default();
+    collect_required_extents(
+        graph,
+        root,
+        tile_extent,
+        definition,
+        execution,
+        &mut extents,
+    )?;
+    estimate_required_bytes(
+        graph,
+        definition,
+        execution,
+        &extents,
+        tile_extent,
+        capabilities,
+    )
+}
+
+fn estimate_required_bytes(
+    graph: &Graph,
+    root_definition: (u32, u32),
+    root_execution: (u32, u32),
+    extents: &RequiredExtents,
+    output_extent: (u32, u32),
+    capabilities: &GpuCapabilities,
+) -> Result<u64> {
+    let mut bytes = 0_u64;
+    for (node, extent) in &extents.images {
+        if !capabilities.texture_fits(extent.0, extent.1)
+            || !capabilities.dispatch_fits(extent.0, extent.1)
+        {
+            return Ok(u64::MAX);
+        }
+        let node_execution = execution_dimensions_for_definition(
+            graph.image_dimensions(*node)?,
+            root_definition,
+            root_execution,
+        )?;
+        if matches!(graph.node(*node)?, Node::Decoded { image, .. } if (image.width(), image.height()) != node_execution)
+        {
+            let source_region = maximum_source_window_extent(
+                graph.image_dimensions(*node)?,
+                node_execution,
+                *extent,
+            );
+            if !capabilities.texture_fits(source_region.0, source_region.1) {
+                return Ok(u64::MAX);
+            }
+            bytes = bytes.saturating_add(texture_bytes(source_region.0, source_region.1, 16)?);
+        }
+        bytes = bytes.saturating_add(texture_bytes(extent.0, extent.1, 16)?);
+        let extra = match graph.node(*node)? {
+            Node::GaussianBlur { .. } => 1,
+            Node::LocalContrast { .. } => 2,
+            _ => 0,
+        };
+        bytes = bytes.saturating_add(texture_bytes(extent.0, extent.1, 16)? * extra);
     }
-    bytes = bytes.saturating_add(
-        counts
-            .extra_image_textures
-            .saturating_mul(expanded_area)
-            .saturating_mul(16),
-    );
-    for dimensions in counts
-        .raster_mask_dimensions
-        .iter()
-        .filter(|dimensions| **dimensions != execution)
-    {
-        let source_extent = maximum_source_window_extent(*dimensions, execution, expanded_extent);
-        bytes = bytes.saturating_add(texture_bytes(source_extent.0, source_extent.1, 4)?);
+    for (node, extent) in &extents.masks {
+        if !capabilities.texture_fits(extent.0, extent.1)
+            || !capabilities.dispatch_fits(extent.0, extent.1)
+        {
+            return Ok(u64::MAX);
+        }
+        bytes = bytes.saturating_add(texture_bytes(extent.0, extent.1, 4)?);
+        match graph.node(*node)? {
+            Node::MaskBlur { .. } => {
+                bytes = bytes.saturating_add(texture_bytes(extent.0, extent.1, 4)?);
+            }
+            Node::RasterMask { mask, .. } => {
+                let node_execution = execution_dimensions_for_definition(
+                    (mask.width(), mask.height()),
+                    root_definition,
+                    root_execution,
+                )?;
+                if (mask.width(), mask.height()) != node_execution {
+                    let source_region = maximum_source_window_extent(
+                        (mask.width(), mask.height()),
+                        node_execution,
+                        *extent,
+                    );
+                    if !capabilities.texture_fits(source_region.0, source_region.1) {
+                        return Ok(u64::MAX);
+                    }
+                    bytes =
+                        bytes.saturating_add(texture_bytes(source_region.0, source_region.1, 4)?);
+                }
+            }
+            _ => {}
+        }
     }
-    bytes = bytes.saturating_add(
-        u64::from(tile_extent.0)
-            .saturating_mul(u64::from(tile_extent.1))
-            .saturating_mul(4),
-    );
-    for source in counts.decoded_sources {
-        let source_extent = maximum_source_window_extent(source, execution, expanded_extent);
-        bytes = bytes.saturating_add(texture_bytes(source_extent.0, source_extent.1, 16)?);
-    }
-    let _ = definition;
+    bytes = bytes.saturating_add(texture_bytes(output_extent.0, output_extent.1, 4)?);
     Ok(bytes)
 }
 
@@ -5731,6 +6244,57 @@ fn source_region_for_target(
         (x1 - x0).max(1) as u32,
         (y1 - y0).max(1) as u32,
     )
+}
+
+fn geometry_source_region(
+    source_definition: (u32, u32),
+    target_definition: (u32, u32),
+    source_execution: (u32, u32),
+    target_execution: (u32, u32),
+    target_region: PixelRegion,
+    inverse: Affine2,
+) -> PixelRegion {
+    let left =
+        f64::from(target_region.x) * f64::from(target_definition.0) / f64::from(target_execution.0);
+    let top =
+        f64::from(target_region.y) * f64::from(target_definition.1) / f64::from(target_execution.1);
+    let right = f64::from(target_region.right()) * f64::from(target_definition.0)
+        / f64::from(target_execution.0);
+    let bottom = f64::from(target_region.bottom()) * f64::from(target_definition.1)
+        / f64::from(target_execution.1);
+    let corners = [
+        inverse.transform(left, top),
+        inverse.transform(right, top),
+        inverse.transform(left, bottom),
+        inverse.transform(right, bottom),
+    ];
+    let min_x = corners
+        .iter()
+        .map(|point| point.0)
+        .fold(f64::INFINITY, f64::min);
+    let max_x = corners
+        .iter()
+        .map(|point| point.0)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let min_y = corners
+        .iter()
+        .map(|point| point.1)
+        .fold(f64::INFINITY, f64::min);
+    let max_y = corners
+        .iter()
+        .map(|point| point.1)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let x0 = ((min_x * f64::from(source_execution.0) / f64::from(source_definition.0)).floor()
+        - 2.0)
+        .clamp(0.0, f64::from(source_execution.0.saturating_sub(1))) as u32;
+    let y0 = ((min_y * f64::from(source_execution.1) / f64::from(source_definition.1)).floor()
+        - 2.0)
+        .clamp(0.0, f64::from(source_execution.1.saturating_sub(1))) as u32;
+    let x1 = ((max_x * f64::from(source_execution.0) / f64::from(source_definition.0)).ceil() + 2.0)
+        .clamp(f64::from(x0 + 1), f64::from(source_execution.0)) as u32;
+    let y1 = ((max_y * f64::from(source_execution.1) / f64::from(source_definition.1)).ceil() + 2.0)
+        .clamp(f64::from(y0 + 1), f64::from(source_execution.1)) as u32;
+    PixelRegion::new(x0, y0, x1 - x0, y1 - y0)
 }
 
 #[derive(Default)]
@@ -5783,6 +6347,9 @@ fn collect_source_kinds(graph: &Graph, node: NodeId, sources: &mut SourceKinds) 
         | Node::GaussianBlur { input, .. }
         | Node::LocalContrast { input, .. }
         | Node::EdgeAwareDenoise { input, .. }
+        | Node::Crop { input, .. }
+        | Node::Rotate { input, .. }
+        | Node::Scale { input, .. }
         | Node::ThreeWayGrade { input, .. }
         | Node::SelectiveColor { input, .. }
         | Node::Lut1d { input, .. }
@@ -5803,6 +6370,9 @@ fn collect_source_kinds(graph: &Graph, node: NodeId, sources: &mut SourceKinds) 
         | Node::ColorRangeMask { input, .. }
         | Node::BrushMask { input, .. } => collect_source_kinds(graph, *input, sources)?,
         Node::RasterMask { .. } => {}
+        Node::MaskTransform { input, .. } => {
+            collect_source_kinds(graph, input.node_id(), sources)?;
+        }
         Node::MaskBlur { input, .. } => {
             collect_source_kinds(graph, input.node_id(), sources)?;
         }
@@ -6193,6 +6763,24 @@ impl Kernel {
         )
     }
 
+    fn image_geometry(device: &wgpu::Device) -> Self {
+        let label = "image geometry";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                storage_texture_entry(1, wgpu::TextureFormat::Rgba32Float),
+                uniform_entry(2),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            include_str!("shaders/image_geometry.wgsl"),
+            bind_group_layout,
+        )
+    }
+
     fn three_way_grade(device: &wgpu::Device) -> Self {
         let label = "three-way grade";
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -6366,6 +6954,24 @@ impl Kernel {
             device,
             label,
             include_str!("shaders/mask_resample.wgsl"),
+            bind_group_layout,
+        )
+    }
+
+    fn mask_geometry(device: &wgpu::Device) -> Self {
+        let label = "mask geometry";
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                texture_entry(0, false),
+                storage_texture_entry(1, wgpu::TextureFormat::R32Float),
+                uniform_entry(2),
+            ],
+        });
+        Self::new(
+            device,
+            label,
+            include_str!("shaders/mask_geometry.wgsl"),
             bind_group_layout,
         )
     }
@@ -6867,6 +7473,43 @@ struct MaskResampleParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct ImageGeometryParams {
+    inverse_row_0: [f32; 4],
+    inverse_row_1: [f32; 4],
+    source_origin: [u32; 2],
+    destination_origin: [u32; 2],
+    source_definition_size: [u32; 2],
+    destination_definition_size: [u32; 2],
+    source_execution_size: [u32; 2],
+    destination_execution_size: [u32; 2],
+    border_mode: u32,
+    _padding: [u32; 3],
+}
+
+struct ImageGeometryRequest {
+    output_region: PixelRegion,
+    source_definition: (u32, u32),
+    destination_definition: (u32, u32),
+    destination_execution: (u32, u32),
+    inverse: Affine2,
+    transparent_outside: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MaskGeometryParams {
+    inverse_row_0: [f32; 4],
+    inverse_row_1: [f32; 4],
+    source_origin: [u32; 2],
+    destination_origin: [u32; 2],
+    source_definition_size: [u32; 2],
+    destination_definition_size: [u32; 2],
+    source_execution_size: [u32; 2],
+    destination_execution_size: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct MaskCombineParams {
     operation: u32,
     invert_left: u32,
@@ -7232,12 +7875,13 @@ mod tests {
     use crate::source::Image;
     use crate::{
         BlackWhiteMixSettings, BlackWhitePointSettings, BlendMode, BrushMaskSettings, BrushStroke,
-        ColorRangeMaskSettings, ColorSpace, ColorWheelSettings, DitherMode,
+        ColorRangeMaskSettings, ColorSpace, ColorWheelSettings, CropSettings, DitherMode,
         EdgeAwareDenoiseSettings, Error, GamutMapping, GaussianBlurSettings, Graph, HUE_BAND_COUNT,
         HueBandSettings, LinearGradientMaskSettings, LocalContrastSettings,
         LuminanceRangeMaskSettings, Lut, MAX_RGB_CURVE_POINTS, MaskBlurSettings, MaskCombineOp,
         MaskInterpretation, NodeId, OklchAdjustSettings, OutputSettings, RadialMaskSettings,
-        RasterMask, RgbCurveSettings, SelectiveColorSettings, ThreeWayGradeSettings, ToneZone,
+        RasterMask, RgbCurveSettings, RotateSettings, ScaleSettings, SelectiveColorSettings,
+        ThreeWayGradeSettings, ToneZone,
     };
 
     #[test]
@@ -7433,6 +8077,7 @@ mod tests {
                         (512, 512),
                         (tile_width, tile_height),
                         expanded_extent,
+                        &capabilities,
                     )
                     .unwrap()
                 }
@@ -7449,6 +8094,7 @@ mod tests {
                     (512, 512),
                     (tile.width, tile.height),
                     expanded_extent,
+                    &capabilities,
                 )
                 .unwrap();
                 assert!(
@@ -13088,6 +13734,473 @@ mod tests {
     }
 
     #[test]
+    fn geometry_nodes_create_frames_and_render_at_definition_dimensions() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(64, 48).unwrap();
+
+        let crop_identity = graph.crop(source, CropSettings::identity()).unwrap();
+        let crop = graph
+            .crop(
+                source,
+                CropSettings {
+                    x: 0.25,
+                    y: 0.25,
+                    width: 0.5,
+                    height: 0.5,
+                },
+            )
+            .unwrap();
+        let rotate = graph
+            .rotate(source, RotateSettings { degrees: 90.0 })
+            .unwrap();
+        let scale = graph
+            .scale(
+                source,
+                ScaleSettings {
+                    width: 32,
+                    height: 24,
+                },
+            )
+            .unwrap();
+        assert_eq!(graph.image_dimensions(crop_identity).unwrap(), (64, 48));
+        assert_eq!(graph.image_dimensions(crop).unwrap(), (32, 24));
+        assert_eq!(graph.image_dimensions(rotate).unwrap(), (48, 64));
+        assert_eq!(graph.image_dimensions(scale).unwrap(), (32, 24));
+        assert_eq!(graph.image_frame(crop_identity), None);
+        assert_eq!(graph.image_frame(crop), Some(crop));
+
+        let tiled_engine = Engine::with_memory_budget(16 * 1024).unwrap();
+        for node in [crop_identity, crop, rotate, scale] {
+            let output = graph.output(node, ColorSpace::Srgb).unwrap();
+            let full = engine.render(&graph, output, None).unwrap();
+            let tiled = tiled_engine.render(&graph, output, None).unwrap();
+            assert_eq!(tiled.diagnostics().execution_mode, ExecutionMode::Tiled);
+            assert!(max_channel_difference(&full, &tiled) <= 1);
+        }
+    }
+
+    #[test]
+    fn geometry_crop_preview_keeps_source_detail_and_rotate_scale_match_tiles() {
+        let source_image = test_image(128, 96, |x, y| {
+            let checker = ((x / 4 + y / 4) & 1) as f32;
+            [
+                checker * 1.4 - 0.1,
+                (x as f32 / 127.0) * 0.8,
+                (y as f32 / 95.0) * 0.6,
+                0.37,
+            ]
+        });
+        let crop_settings = CropSettings {
+            x: 0.1,
+            y: 0.2,
+            width: 0.6,
+            height: 0.5,
+        };
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(source_image);
+        let crop = graph.crop(source, crop_settings).unwrap();
+        let rotate = graph
+            .rotate(crop, RotateSettings { degrees: 17.5 })
+            .unwrap();
+        let scale = graph
+            .scale(
+                rotate,
+                ScaleSettings {
+                    width: 41,
+                    height: 29,
+                },
+            )
+            .unwrap();
+        let crop_output = graph.output(crop, ColorSpace::Srgb).unwrap();
+        let scale_output = graph.output(scale, ColorSpace::Srgb).unwrap();
+
+        let engine = Engine::new().unwrap();
+        let full_crop = engine.render(&graph, crop_output, None).unwrap();
+        assert_eq!(full_crop.diagnostics().definition_width, 77);
+        assert_eq!(full_crop.diagnostics().definition_height, 48);
+        assert!(full_crop.pixels.chunks_exact(4).all(|pixel| pixel[3] > 0));
+
+        let preview = engine.render(&graph, crop_output, Some(32)).unwrap();
+        assert_eq!((preview.width(), preview.height()), (32, 20));
+        assert!(preview.pixels.chunks_exact(4).any(|pixel| pixel[0] > 128));
+        assert_eq!(
+            preview.diagnostics().resampling_policy,
+            ResamplingPolicy::AreaAverage
+        );
+
+        let full_scale = engine.render(&graph, scale_output, None).unwrap();
+        let tiled_engine = Engine::with_memory_budget(40 * 1024).unwrap();
+        let tiled_scale = tiled_engine.render(&graph, scale_output, None).unwrap();
+        assert_eq!(
+            tiled_scale.diagnostics().execution_mode,
+            ExecutionMode::Tiled
+        );
+        assert!(max_channel_difference(&full_scale, &tiled_scale) <= 1);
+        assert!(
+            full_scale
+                .pixels
+                .chunks_exact(4)
+                .zip(tiled_scale.pixels.chunks_exact(4))
+                .all(|(left, right)| left[3] == right[3])
+        );
+
+        let mut rotate_graph = Graph::new();
+        let source = rotate_graph.decoded_for_test(test_image(4, 2, |x, y| {
+            [x as f32 / 4.0, y as f32, 0.5, 0.25]
+        }));
+        let rotated = rotate_graph
+            .rotate(source, RotateSettings { degrees: 90.0 })
+            .unwrap();
+        let direct_output = rotate_graph.output(source, ColorSpace::Srgb).unwrap();
+        let rotated_output = rotate_graph.output(rotated, ColorSpace::Srgb).unwrap();
+        let direct = engine.render(&rotate_graph, direct_output, None).unwrap();
+        let rotated = engine.render(&rotate_graph, rotated_output, None).unwrap();
+        assert_eq!((rotated.width(), rotated.height()), (2, 4));
+        assert_eq!(pixel(&rotated, 1, 0), pixel(&direct, 0, 0));
+        assert_eq!(pixel(&rotated, 1, 3), pixel(&direct, 3, 0));
+        assert_eq!(pixel(&rotated, 0, 0), pixel(&direct, 0, 1));
+        assert_eq!(pixel(&rotated, 0, 3), pixel(&direct, 3, 1));
+    }
+
+    #[test]
+    fn geometry_upstream_halo_matches_full_frame_and_tiles() {
+        let source_image = test_image(64, 48, |x, y| {
+            let value = ((x * 13 + y * 7) % 97) as f32 / 96.0;
+            [
+                value,
+                (1.0 - value) * 0.7,
+                value * 0.2,
+                (x as f32 + y as f32) / 112.0,
+            ]
+        });
+
+        let mut graph = Graph::new();
+        let source = graph.decoded_for_test(source_image);
+        let blurred = graph
+            .gaussian_blur(source, GaussianBlurSettings { sigma: 0.02 })
+            .unwrap();
+        let cropped = graph
+            .crop(
+                blurred,
+                CropSettings {
+                    x: 0.25,
+                    y: 0.25,
+                    width: 0.5,
+                    height: 0.5,
+                },
+            )
+            .unwrap();
+        let output = graph.output(cropped, ColorSpace::Srgb).unwrap();
+        let full = Engine::new().unwrap().render(&graph, output, None).unwrap();
+        let tiled = Engine::with_memory_budget(64 * 1024)
+            .unwrap()
+            .render(&graph, output, None)
+            .unwrap();
+        assert_eq!(full.diagnostics().execution_mode, ExecutionMode::FullFrame);
+        assert_eq!(tiled.diagnostics().execution_mode, ExecutionMode::Tiled);
+        assert!(max_channel_difference(&full, &tiled) <= 1);
+    }
+
+    #[test]
+    fn geometry_rotation_has_transparent_corners_and_scale_preserves_unclamped_rgba() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(24, 18).unwrap();
+        let rotated = graph
+            .rotate(source, RotateSettings { degrees: 45.0 })
+            .unwrap();
+        let output = graph.output(rotated, ColorSpace::Srgb).unwrap();
+        let frame = engine.render(&graph, output, None).unwrap();
+        assert_eq!((frame.width(), frame.height()), (30, 30));
+        assert_eq!(pixel(&frame, 0, 0)[3], 0);
+        assert_eq!(pixel(&frame, 29, 0)[3], 0);
+        assert!(pixel(&frame, 15, 15)[3] > 0);
+
+        let constant = test_image(24, 18, |_, _| [2.0, -0.2, 0.1, 0.37]);
+        let build = |scaled: bool| {
+            let mut graph = Graph::new();
+            let source = graph.decoded_for_test(constant.clone());
+            let image = if scaled {
+                graph
+                    .scale(
+                        source,
+                        ScaleSettings {
+                            width: 12,
+                            height: 9,
+                        },
+                    )
+                    .unwrap()
+            } else {
+                source
+            };
+            let adjusted = graph.exposure(image, -2.0).unwrap();
+            let output = graph.output(adjusted, ColorSpace::Srgb).unwrap();
+            (graph, output)
+        };
+        let (reference_graph, reference_output) = build(false);
+        let (scaled_graph, scaled_output) = build(true);
+        let reference = engine
+            .render(&reference_graph, reference_output, None)
+            .unwrap();
+        let scaled = engine.render(&scaled_graph, scaled_output, None).unwrap();
+        assert!(max_channel_difference(&reference, &scaled) <= 1);
+        assert_eq!(
+            reference.pixels.chunks_exact(4).next().unwrap()[3],
+            scaled.pixels.chunks_exact(4).next().unwrap()[3]
+        );
+    }
+
+    #[test]
+    fn geometry_rejects_invalid_parameters_and_reverse_frame_transforms() {
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(32, 24).unwrap();
+        assert!(
+            graph
+                .crop(
+                    source,
+                    CropSettings {
+                        x: 0.9,
+                        y: 0.0,
+                        width: 0.2,
+                        height: 1.0,
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            graph
+                .crop(
+                    source,
+                    CropSettings {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 0.0,
+                        height: 1.0,
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            graph
+                .rotate(source, RotateSettings { degrees: 181.0 },)
+                .is_err()
+        );
+        assert!(
+            graph
+                .scale(
+                    source,
+                    ScaleSettings {
+                        width: 0,
+                        height: 24,
+                    },
+                )
+                .is_err()
+        );
+
+        let crop = graph
+            .crop(
+                source,
+                CropSettings {
+                    x: 0.25,
+                    y: 0.25,
+                    width: 0.5,
+                    height: 0.5,
+                },
+            )
+            .unwrap();
+        let cropped_mask = graph
+            .radial_mask(
+                crop,
+                RadialMaskSettings {
+                    center_x: 0.5,
+                    center_y: 0.5,
+                    radius_x: 0.4,
+                    radius_y: 0.4,
+                    feather: 0.2,
+                },
+            )
+            .unwrap();
+        assert!(graph.transform_mask(cropped_mask, source).is_err());
+
+        let reshaped = graph
+            .scale(
+                crop,
+                ScaleSettings {
+                    width: 64,
+                    height: 48,
+                },
+            )
+            .unwrap();
+        let source_mask = graph
+            .radial_mask(
+                source,
+                RadialMaskSettings {
+                    center_x: 0.5,
+                    center_y: 0.5,
+                    radius_x: 0.4,
+                    radius_y: 0.4,
+                    feather: 0.2,
+                },
+            )
+            .unwrap();
+        let reshaped_adjusted = graph.exposure(reshaped, 0.5).unwrap();
+        assert!(
+            graph
+                .blend(reshaped, reshaped_adjusted, source_mask)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn geometry_parameters_invalidate_node_hashes_and_cached_outputs() {
+        let engine = Engine::new().unwrap();
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(64, 48).unwrap();
+        let first = graph
+            .crop(
+                source,
+                CropSettings {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.5,
+                    height: 1.0,
+                },
+            )
+            .unwrap();
+        let second = graph
+            .crop(
+                source,
+                CropSettings {
+                    x: 0.5,
+                    y: 0.0,
+                    width: 0.5,
+                    height: 1.0,
+                },
+            )
+            .unwrap();
+        assert_ne!(
+            graph.node_hash(first).unwrap(),
+            graph.node_hash(second).unwrap()
+        );
+        let first_output = graph
+            .output_named(first, ColorSpace::Srgb, "first")
+            .unwrap();
+        let second_output = graph
+            .output_named(second, ColorSpace::Srgb, "second")
+            .unwrap();
+        let first_frame = engine.render(&graph, first_output, None).unwrap();
+        let second_frame = engine.render(&graph, second_output, None).unwrap();
+        assert_ne!(first_frame.pixels, second_frame.pixels);
+        let repeated = engine.render(&graph, first_output, None).unwrap();
+        assert_eq!(repeated.pixels, first_frame.pixels);
+        assert!(repeated.diagnostics().cache_hits > 0);
+    }
+
+    #[test]
+    fn explicit_mask_transform_matches_crop_then_blend_and_round_trips() {
+        let crop_settings = CropSettings {
+            x: 0.25,
+            y: 0.0,
+            width: 0.5,
+            height: 1.0,
+        };
+
+        let mut source_graph = Graph::new();
+        let source = source_graph.synthetic_pattern(64, 48).unwrap();
+        let mask = source_graph
+            .linear_gradient_mask(
+                source,
+                LinearGradientMaskSettings {
+                    start_x: 0.2,
+                    start_y: 0.5,
+                    end_x: 0.9,
+                    end_y: 0.5,
+                },
+            )
+            .unwrap();
+        let adjusted = source_graph.exposure(source, 1.2).unwrap();
+        let full_blend = source_graph.blend(source, adjusted, mask).unwrap();
+        let full_crop = source_graph.crop(full_blend, crop_settings).unwrap();
+        let full_rotate = source_graph
+            .rotate(full_crop, RotateSettings { degrees: 17.0 })
+            .unwrap();
+        let full_scale = source_graph
+            .scale(
+                full_rotate,
+                ScaleSettings {
+                    width: 18,
+                    height: 14,
+                },
+            )
+            .unwrap();
+        let expected_output = source_graph.output(full_scale, ColorSpace::Srgb).unwrap();
+
+        let mut graph = Graph::new();
+        let source = graph.synthetic_pattern(64, 48).unwrap();
+        let crop = graph.crop(source, crop_settings).unwrap();
+        let rotate = graph
+            .rotate(crop, RotateSettings { degrees: 17.0 })
+            .unwrap();
+        let scale = graph
+            .scale(
+                rotate,
+                ScaleSettings {
+                    width: 18,
+                    height: 14,
+                },
+            )
+            .unwrap();
+        let mask = graph
+            .linear_gradient_mask(
+                source,
+                LinearGradientMaskSettings {
+                    start_x: 0.2,
+                    start_y: 0.5,
+                    end_x: 0.9,
+                    end_y: 0.5,
+                },
+            )
+            .unwrap();
+        let adjusted = graph.exposure(scale, 1.2).unwrap();
+        assert!(graph.blend(scale, adjusted, mask).is_err());
+        let transformed = graph.transform_mask(mask, scale).unwrap();
+        let blended = graph.blend(scale, adjusted, transformed).unwrap();
+        let output = graph.output(blended, ColorSpace::Srgb).unwrap();
+
+        let engine = Engine::new().unwrap();
+        let expected = engine.render(&source_graph, expected_output, None).unwrap();
+        let actual = engine.render(&graph, output, None).unwrap();
+        let difference = max_channel_difference(&expected, &actual);
+        if difference > 2 {
+            let (index, left, right, _) = expected
+                .pixels
+                .chunks_exact(4)
+                .zip(actual.pixels.chunks_exact(4))
+                .enumerate()
+                .map(|(index, (left, right))| {
+                    let difference = (0..3)
+                        .map(|channel| left[channel].abs_diff(right[channel]))
+                        .max()
+                        .unwrap();
+                    (index, left, right, difference)
+                })
+                .max_by_key(|(_, _, _, difference)| *difference)
+                .unwrap();
+            panic!(
+                "mask transform differs by {difference} at {index}: {:?} vs {:?}",
+                left, right
+            );
+        }
+        assert_eq!(actual.width(), 18);
+
+        let json = graph.canonical_bytes().unwrap();
+        let loaded = Graph::from_json(&json, &[], &[]).unwrap();
+        assert_eq!(loaded.canonical_bytes().unwrap(), json);
+        assert_eq!(loaded.output_names(), graph.output_names());
+    }
+
+    #[test]
     fn imported_raster_mask_serializes_binds_and_resamples_on_preview() {
         let coverage = (0..64 * 48)
             .map(|index| {
@@ -13120,10 +14233,41 @@ mod tests {
         assert_eq!(tiled.diagnostics().execution_mode, ExecutionMode::Tiled);
         assert!(max_channel_difference(&frame, &tiled) <= 1);
 
+        let crop = graph
+            .crop(
+                source,
+                CropSettings {
+                    x: 0.25,
+                    y: 0.0,
+                    width: 0.5,
+                    height: 1.0,
+                },
+            )
+            .unwrap();
+        let transformed = graph.transform_mask(imported, crop).unwrap();
+        let crop_adjusted = graph.exposure(crop, 1.0).unwrap();
+        let crop_blended = graph.blend(crop, crop_adjusted, transformed).unwrap();
+        graph
+            .output_named(crop_blended, ColorSpace::Srgb, "geometry")
+            .unwrap();
+        let reshaped = graph
+            .scale(
+                crop,
+                ScaleSettings {
+                    width: 64,
+                    height: 48,
+                },
+            )
+            .unwrap();
+        assert!(graph.import_mask(reshaped, &mask).is_err());
+
         let json = graph.canonical_bytes().unwrap();
         let loaded =
             Graph::from_json_with_masks(&json, &[], &[], std::slice::from_ref(&mask)).unwrap();
         assert_eq!(loaded.canonical_bytes().unwrap(), json);
+        let loaded_geometry = loaded.output_handle("geometry").unwrap();
+        let loaded_frame = engine.render(&loaded, loaded_geometry, None).unwrap();
+        assert_eq!((loaded_frame.width(), loaded_frame.height()), (32, 48));
         assert!(Graph::from_json(&json, &[], &[]).is_err());
         let mismatched = graph.synthetic_pattern(32, 24).unwrap();
         assert!(graph.import_mask(mismatched, &mask).is_err());

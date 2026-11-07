@@ -1958,3 +1958,40 @@ def test_raster_mask_alpha_coverage_and_mismatch_errors() -> None:
         with pytest.raises(ValueError, match="dimensions"):
             graph.import_mask(source, mask)
         engine.render(graph.output(source))
+
+
+def test_geometry_nodes_and_explicit_mask_transform() -> None:
+    with ct.Engine() as engine:
+        graph = ct.Graph()
+        source = graph.synthetic_pattern(width=64, height=48)
+        cropped = graph.crop(source, x=0.25, y=0.0, width=0.5, height=1.0)
+        rotated = graph.rotate(cropped, degrees=90.0)
+        scaled = graph.scale(rotated, width=18, height=14)
+        source_mask = graph.radial_mask(
+            source,
+            center_x=0.5,
+            center_y=0.5,
+            radius_x=0.4,
+            radius_y=0.3,
+            feather=0.2,
+        )
+        adjusted = graph.exposure(scaled, ev=1.0)
+        with pytest.raises(ValueError, match="mask dimensions|coordinate frame"):
+            graph.blend(scaled, adjusted, source_mask)
+        transformed = graph.transform_mask(source_mask, scaled)
+        blended = graph.blend(scaled, adjusted, transformed)
+        result = engine.render(graph.output(blended))
+        assert (result.width, result.height) == (18, 14)
+
+        document = graph.to_json()
+        loaded = ct.Graph.from_json(document)
+        restored = loaded.output_handle("main")
+        restored_result = engine.render(restored)
+        assert restored_result.to_numpy().shape == (14, 18, 3)
+
+        with pytest.raises(ValueError, match="crop"):
+            graph.crop(source, x=0.9, y=0.0, width=0.2, height=1.0)
+        with pytest.raises(ValueError, match="rotation"):
+            graph.rotate(source, degrees=181.0)
+        with pytest.raises(ValueError, match="scale"):
+            graph.scale(source, width=0, height=10)

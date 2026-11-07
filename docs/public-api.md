@@ -218,8 +218,12 @@ Implemented numerical nodes currently include:
 | `graph.gaussian_blur(image, sigma=...)` | Gaussian sigma in `0..0.02` shorter-edge units, identity `0` | Halo-safe separable RGB blur with unchanged alpha |
 | `graph.local_contrast(image, amount=..., sigma=...)` | Amount `-1..1`, sigma `0..0.02` shorter-edge units, identity amount `0` | One unsharp/local-contrast luminance-ratio node |
 | `graph.edge_aware_denoise(image, amount=..., sigma=...)` | Amount `0..1`, sigma `0..0.001` shorter-edge units, identity amount `0` | Bounded edge-aware bilateral denoise |
+| `graph.crop(image, x=..., y=..., width=..., height=...)` | Positive normalized rectangle inside the input frame; full rectangle identity | Pixel-snapped upright crop with a new coordinate frame |
+| `graph.rotate(image, degrees=...)` | Clockwise degrees in `-180..180`; zero identity | Expanded bounding-box rotation with transparent outside pixels |
+| `graph.scale(image, width=..., height=...)` | Positive integer dimensions; equal dimensions identity | Bilinear image scale with a new coordinate frame |
 | `graph.blur_mask(mask, sigma=...)` | Gaussian sigma in `0..0.02` shorter-edge units, identity `0` | Typed separable mask blur |
-| `graph.import_mask(image, mask)` | Matching raster-mask dimensions and an explicit `RasterMask` | Typed imported grayscale or alpha coverage |
+| `graph.import_mask(image, mask)` | Matching raster-mask dimensions and an explicit `RasterMask` | Typed imported grayscale or alpha coverage bound to the image frame |
+| `graph.transform_mask(mask, target_image)` | Mask frame and a destination Image in a descendant geometry frame | Explicit affine mask-coordinate transform |
 | `graph.invert_mask(mask)` | One mask | Scalar coverage inversion |
 | `graph.combine_masks(left, right, operation=...)` | Matching masks; `add`, `multiply`, or `subtract` | Clamped coverage composition |
 | `graph.blend(base, adjusted, mask)` | Two matching image branches and one matching mask | Normal blend from base to adjusted |
@@ -370,8 +374,10 @@ shape masks when neutrals must be selected.
 and combination preserve dimensions and can be chained before `blend`. The
 `Mask` handle can only be used by mask-producing or mask-consuming nodes such as
 `invert_mask`, `combine_masks`, and `blend`; passing it as an image is rejected.
-Imported and semantic mask generators fit the same typed-port contract when
-implemented.
+Every mask also carries a coordinate frame. Blends and mask combinations require
+that frame to match the image or other mask; equal pixel dimensions alone are
+not enough. Imported and semantic mask generators fit the same typed-port
+contract.
 
 Freehand painting uses the same typed mask port:
 
@@ -450,6 +456,51 @@ to the image node; an imported mask is a typed Mask node and can be combined,
 inverted, blurred, or used in `blend`. Encoded mask data is limited to 256 MiB,
 and decoder dimensions are checked against a 2 GiB estimated working-set limit
 before the full image allocation.
+
+### 5.4 Geometry and coordinate frames
+
+```python
+cropped = graph.crop(source, x=0.1, y=0.08, width=0.8, height=0.84)
+rotated = graph.rotate(cropped, degrees=-2.5)
+scaled = graph.scale(rotated, width=2400, height=1600)
+
+source_mask = graph.radial_mask(source, center_x=0.5, center_y=0.45)
+aligned_mask = graph.transform_mask(source_mask, scaled)
+local = graph.blend(
+    scaled,
+    graph.exposure(scaled, ev=0.4),
+    aligned_mask,
+)
+```
+
+Geometry uses upright image coordinates with a top-left origin and positive y
+downward. EXIF orientation was already normalized when the source was opened,
+so geometry never applies it again.
+
+`crop` accepts a finite normalized rectangle inside the source frame. Bounds snap
+to the nearest definition pixel using round-half-up. The full `0, 0, 1, 1`
+rectangle returns the upstream image unchanged.
+
+`rotate` accepts clockwise degrees in `-180..180`. The output frame expands to
+the rotated bounding box. Pixel centers outside the original image are
+transparent black, while in-image RGB remains unclamped. Zero degrees returns
+the upstream image unchanged.
+
+`scale` accepts exact positive output dimensions. It maps the full input frame
+to the full output frame. Equal dimensions return the upstream image unchanged.
+
+Image geometry samples scene-linear straight RGBA bilinearly. Crop and scale
+clamp at the source edge; rotation is transparent outside. Alpha is interpolated
+without premultiplication. Contiguous geometry nodes are composed into one
+affine sample, avoiding cumulative interpolation drift. A grading node between
+geometry nodes ends that composition.
+
+A mask is bound to the frame of the image that generated or imported it. Blend,
+composite, and mask-combination nodes reject masks from another frame even when
+their dimensions happen to match. `transform_mask(mask, target_image)` is the
+only cross-geometry mask path: it composes the crop/rotate/scale affine path and
+samples coverage once in the destination frame. Transforming back to an
+ancestor or to an unrelated frame is an error rather than a guessed resample.
 
 ## 7. Rendering
 
@@ -694,6 +745,10 @@ values, LUT and raster-mask descriptors, and built-in color-profile
 name/version metadata. The JSON is canonical and byte-stable. It never contains
 Python object pointers, callbacks, module paths, LUT or mask payloads,
 temporary GPU identities, or source file paths.
+
+Raster-mask nodes also serialize their Image frame input. Rebinding the same
+mask payload into a different geometry frame must go through an explicit
+`transform_mask` node rather than silently changing the resource node's frame.
 
 RAW source nodes contain the SHA-256 content hash, decoder name/version, detected
 format, and structured camera-profile identity. `sources` is an explicit

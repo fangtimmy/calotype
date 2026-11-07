@@ -296,6 +296,47 @@ area-average mask resample produces execution-sized coverage; it uses explicit
 texture loads and no hardware filtering sampler. Graph JSON contains only the
 mask descriptor and never the payload.
 
+### 6.2 Geometry and node-local execution
+
+Geometry does not change the single render scheduler into a second pipeline.
+Each image and mask node has definition dimensions and a coordinate frame, and
+executes at the same scale as the root output:
+
+```text
+node_execution_width  = round(node_definition_width  * root_execution_width
+                              / root_definition_width)
+node_execution_height = round(node_definition_height * root_execution_height
+                              / root_definition_height)
+```
+
+The root `long_edge` still selects preview execution dimensions. A source feeding
+a crop therefore keeps enough resolution for the cropped region instead of being
+pre-resized to the final frame. A tile request is recursively mapped through the
+geometry graph; upstream nodes allocate only the transformed source window plus
+the bilinear tap allowance.
+
+`geometry.crop`, `geometry.rotate`, and `geometry.scale` share one manual
+bilinear `Rgba32Float` geometry kernel. `mask.transform` uses the equivalent
+`R32Float` kernel. The destination pixel center is converted through definition
+geometry, the inverse affine transform, and source execution geometry. There is
+no hardware filtering sampler or platform branch.
+
+Crop and scale clamp source sampling to the edge. Expanded rotation returns
+transparent RGBA outside the source rectangle. Non-finite bilinear taps select
+the nearest integer tap, preserving the documented deterministic fallback.
+Straight alpha is interpolated directly; RGB is never clamped to `0..1`.
+
+Contiguous geometry nodes are collapsed into one affine sample while lowering
+the image path. A pointwise, grading, mask, or composite node terminates the
+chain. Mask transforms compose the same affine path, and graph validation
+rejects implicit frame changes.
+
+The working-set planner records required textures per node instead of assuming
+every intermediate has root execution dimensions. It includes transformed
+source windows, decoded-source uploads, raster-mask uploads, and multi-pass
+filter intermediates before choosing full-frame or tiled execution. No geometry
+node bypasses cache keys, memory accounting, or adapter texture/dispatch limits.
+
 Resource aliasing and buffer/texture reuse are allowed only when lifetimes are
 proven disjoint.
 
@@ -505,6 +546,7 @@ Conformance covers:
 - Mask generation and compositing.
 - Spatial filtering at tile boundaries.
 - Resize and output transforms.
+- Crop, rotate, scale, and explicit mask-coordinate transforms.
 - Statistics.
 - Serialization and cache round trips.
 

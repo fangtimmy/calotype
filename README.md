@@ -14,7 +14,8 @@ luminance, geometric, OKLCh color-range, and freehand brush masks, mask inversio
 and combination, typed mask blur, imported grayscale/alpha raster masks, and
 masked blending support local adjustments. Shared-halo separable Gaussian blur,
 local contrast, and edge-aware denoise provide spatial detail without a fixed
-pipeline.
+pipeline. Explicit crop, rotate, and scale nodes create upright coordinate
+frames, with typed mask transforms and node-local preview/export geometry.
 Registered 1D/3D `.cube` LUTs, explicit color-space conversions, straight-alpha
 opacity and blend-mode compositing, gamut compression, and deterministic output
 dither extend the same free-form DAG.

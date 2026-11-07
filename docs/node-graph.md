@@ -178,6 +178,12 @@ shorter-edge-relative radii and feathers, and EXIF-upright geometry are evaluate
 against the execution resolution so they stay aligned with image content at any
 preview size.
 
+Every image node also has a coordinate frame. Pointwise nodes preserve their
+input frame; geometry nodes create a new frame. All reachable nodes execute at
+the same scale as the root output, so a source feeding a crop remains larger
+than the cropped preview instead of being resized to the final output before the
+crop. Masks bind to a frame, not merely to dimensions.
+
 Output encoding does not resize. The execution resolution is chosen before graph
 evaluation and reported in render diagnostics.
 
@@ -346,7 +352,10 @@ The implemented node registry is:
 | `spatial.gaussian_blur` | Image | Image |
 | `spatial.local_contrast` | Image | Image |
 | `spatial.edge_aware_denoise` | Image | Image |
-| `resource.mask` | none | Mask |
+| `geometry.crop` | Image | Image |
+| `geometry.rotate` | Image | Image |
+| `geometry.scale` | Image | Image |
+| `resource.mask` | Image frame | Mask |
 | `color.lut_1d` | Image, Lut | Image |
 | `color.lut_3d` | Image, Lut | Image |
 | `color.convert` | Image | Image |
@@ -358,16 +367,18 @@ The implemented node registry is:
 | `mask.blur` | Mask | Mask |
 | `mask.invert` | Mask | Mask |
 | `mask.combine` | Mask, Mask | Mask |
+| `mask.transform` | Mask, Image target | Mask |
 | `composite.blend` | Image, Image, Mask | Image |
 | `composite.opacity` | Image, Scalar | Image |
 | `composite.blend_mode` | Image, Image, Scalar | Image |
 | `output.display` | Image | Output |
 
-All current registry entries are version 1 except `output.display`, whose
-version 2 adds output gamut/dither policy and built-in profile metadata. Their
-versions are independent: upgrading one row does not change or invalidate any
-other row. A document using the previous `output.display` version is rejected
-rather than migrated implicitly.
+All current registry entries are version 1 except `output.display` and
+`resource.mask`, whose version 2 adds output gamut/dither policy plus built-in
+profile metadata for outputs, and an explicit coordinate-frame image input for
+imported masks. Their versions are independent: upgrading one row does not
+change or invalidate any other row. A document using a previous version is
+rejected rather than migrated implicitly.
 
 The B09 parameter objects are
 `{"red": [[x, y], ...], "green": [[x, y], ...], "blue": [[x, y], ...]}`,
@@ -415,7 +426,42 @@ an explicit `RasterMask` binding; missing, duplicate, incompatible, and
 dimension-mismatched bindings are errors. Grayscale samples and alpha coverage
 are normalized to `0..1`; RGB-only images are rejected rather than silently
 converted to luminance. Imported masks are orientation-normalized at ingestion
-and never receive an ICC/color transform.
+and never receive an ICC/color transform. The resource node's Image input
+records the coordinate frame in which the mask is defined.
+
+The B10.3 geometry parameter objects are:
+
+```json
+{"x": 0.1, "y": 0.2, "width": 0.6, "height": 0.5}
+{"degrees": 12.5}
+{"width": 2048, "height": 1365}
+```
+
+respectively for `geometry.crop`, `geometry.rotate`, and `geometry.scale`.
+`mask.transform` has no scalar parameters; its Mask input is the source
+coverage and its Image input names the destination coordinate frame.
+
+Geometry rules frozen by [geometry.md](geometry.md):
+
+- Upright frames use a top-left origin, x right, y down, and pixel boundaries
+  `[0, width] x [0, height]`.
+- Crop coordinates are finite normalized values inside the input frame and
+  snap to round-half-up pixel boundaries. The full rectangle is identity.
+- Rotation degrees are finite in `-180..=180`, clockwise in the y-down frame.
+  The output expands to the rotated bounding box; outside pixels are
+  transparent. Zero degrees is identity.
+- Scale takes positive integer output dimensions and maps the full input frame
+  to the full output frame. Equal dimensions are identity.
+- Image geometry interpolates straight RGBA bilinearly in scene-linear space.
+  Crop/scale clamp at the edge; expanded rotation is transparent outside.
+  Negative RGB and highlights above one are not clamped.
+- A mask crossing geometry requires `mask.transform`. It composes the exact
+  source-to-target affine path and samples coverage once. Reverse, unrelated,
+  and implicit frame changes are rejected.
+- Blends, composites, and mask combinations require matching frame identities.
+  Equal dimensions alone are insufficient.
+- Contiguous geometry nodes are composed into one affine sample. A pointwise or
+  grading node between them ends that fused geometry run.
 
 Source nodes persist a content and decoder identity, never a path or process
 identity:

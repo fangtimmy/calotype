@@ -2,6 +2,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::Photo;
+use crate::geometry::{
+    Affine2, CropSettings, RotateSettings, ScaleSettings, crop_affine, crop_pixels, rotate_affine,
+    rotate_dimensions, scale_affine, scale_dimensions,
+};
 use crate::lut::{Lut, LutDimension};
 use crate::raw::SourceIdentity;
 use crate::source::Image;
@@ -595,6 +599,18 @@ pub(crate) enum Node {
         input: NodeId,
         settings: EdgeAwareDenoiseSettings,
     },
+    Crop {
+        input: NodeId,
+        settings: CropSettings,
+    },
+    Rotate {
+        input: NodeId,
+        settings: RotateSettings,
+    },
+    Scale {
+        input: NodeId,
+        settings: ScaleSettings,
+    },
     ThreeWayGrade {
         input: NodeId,
         settings: ThreeWayGradeSettings,
@@ -658,7 +674,12 @@ pub(crate) enum Node {
         settings: BrushMaskSettings,
     },
     RasterMask {
+        frame: NodeId,
         mask: Arc<crate::RasterMask>,
+    },
+    MaskTransform {
+        input: MaskId,
+        target: NodeId,
     },
     MaskBlur {
         input: MaskId,
@@ -710,6 +731,9 @@ impl Node {
                 | Self::GaussianBlur { .. }
                 | Self::LocalContrast { .. }
                 | Self::EdgeAwareDenoise { .. }
+                | Self::Crop { .. }
+                | Self::Rotate { .. }
+                | Self::Scale { .. }
                 | Self::ThreeWayGrade { .. }
                 | Self::Blend { .. }
                 | Self::SelectiveColor { .. }
@@ -931,6 +955,33 @@ impl Graph {
         Ok(self.push(Node::EdgeAwareDenoise { input, settings }))
     }
 
+    pub fn crop(&mut self, input: NodeId, settings: CropSettings) -> Result<NodeId> {
+        self.require_working_image(input)?;
+        crop_pixels(self.image_dimensions(input)?, settings)?;
+        if settings.is_identity() {
+            return Ok(input);
+        }
+        Ok(self.push(Node::Crop { input, settings }))
+    }
+
+    pub fn rotate(&mut self, input: NodeId, settings: RotateSettings) -> Result<NodeId> {
+        self.require_working_image(input)?;
+        rotate_dimensions(self.image_dimensions(input)?, settings.degrees)?;
+        if settings.is_identity() {
+            return Ok(input);
+        }
+        Ok(self.push(Node::Rotate { input, settings }))
+    }
+
+    pub fn scale(&mut self, input: NodeId, settings: ScaleSettings) -> Result<NodeId> {
+        self.require_working_image(input)?;
+        scale_dimensions(settings)?;
+        if settings.is_identity(self.image_dimensions(input)?) {
+            return Ok(input);
+        }
+        Ok(self.push(Node::Scale { input, settings }))
+    }
+
     pub fn three_way_grade(
         &mut self,
         input: NodeId,
@@ -1007,13 +1058,42 @@ impl Graph {
             )));
         }
         if let Some(id) = self.raster_mask_nodes.get(mask.id()) {
+            if self.mask_frame(MaskId(*id))? != self.image_frame(image) {
+                return Err(Error::graph(
+                    "the same raster mask is already bound to another coordinate frame; use transform_mask explicitly",
+                ));
+            }
             return Ok(MaskId(*id));
         }
         let id = self.push(Node::RasterMask {
+            frame: image,
             mask: Arc::new(mask.clone()),
         });
         self.raster_mask_nodes.insert(mask.id().to_string(), id);
         Ok(MaskId(id))
+    }
+
+    pub fn transform_mask(&mut self, input: MaskId, target: NodeId) -> Result<MaskId> {
+        self.require_image(target)?;
+        let source_frame = self.mask_frame(input)?;
+        let target_frame = self.image_frame(target);
+        if source_frame == target_frame {
+            if self.mask_dimensions(input)? != self.image_dimensions(target)? {
+                return Err(Error::graph(
+                    "mask dimensions must match the transform target image",
+                ));
+            }
+            return Ok(input);
+        }
+        self.frame_affine(source_frame, target_frame)?;
+        if source_frame.is_some()
+            && self.mask_dimensions(input)? != self.frame_dimensions(source_frame)?
+        {
+            return Err(Error::graph(
+                "mask dimensions do not match its declared source frame",
+            ));
+        }
+        Ok(MaskId(self.push(Node::MaskTransform { input, target })))
     }
 
     pub fn blur_mask(&mut self, input: MaskId, settings: MaskBlurSettings) -> Result<MaskId> {
@@ -1037,6 +1117,11 @@ impl Graph {
         if self.mask_dimensions(right)? != dimensions {
             return Err(Error::graph("combined masks must have matching dimensions"));
         }
+        if self.mask_frame(left)? != self.mask_frame(right)? {
+            return Err(Error::graph(
+                "combined masks must be in the same coordinate frame",
+            ));
+        }
         Ok(MaskId(self.push(Node::MaskCombine {
             left,
             right,
@@ -1058,9 +1143,19 @@ impl Graph {
                 "masked blend image branches must have matching color spaces",
             ));
         }
+        if self.image_frame(adjusted) != self.image_frame(base) {
+            return Err(Error::graph(
+                "masked blend image branches must be in the same coordinate frame",
+            ));
+        }
         if self.mask_dimensions(mask)? != dimensions {
             return Err(Error::graph(
                 "mask dimensions must match the masked blend images",
+            ));
+        }
+        if self.mask_frame(mask)? != self.image_frame(base) {
+            return Err(Error::graph(
+                "masked blend requires the mask to be in the image coordinate frame; use transform_mask explicitly across geometry",
             ));
         }
         Ok(self.push(Node::Blend {
@@ -1183,6 +1278,11 @@ impl Graph {
                 "composite image branches must have matching color spaces",
             ));
         }
+        if self.image_frame(top) != self.image_frame(base) {
+            return Err(Error::graph(
+                "composite image branches must be in the same coordinate frame",
+            ));
+        }
         if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
             return Err(Error::graph("opacity must be finite and between 0 and 1"));
         }
@@ -1209,6 +1309,11 @@ impl Graph {
         if self.image_color_space(top)? != base_space {
             return Err(Error::graph(
                 "composite image branches must have matching color spaces",
+            ));
+        }
+        if self.image_frame(top) != self.image_frame(base) {
+            return Err(Error::graph(
+                "composite image branches must be in the same coordinate frame",
             ));
         }
         let value = self.scalar_value(scalar)?;
@@ -1364,6 +1469,14 @@ impl Graph {
             | Node::ColorConvert { input, .. }
             | Node::Opacity { input, .. }
             | Node::Composite { base: input, .. } => self.image_dimensions(*input),
+            Node::Crop { input, settings } => {
+                let (_, dimensions) = crop_pixels(self.image_dimensions(*input)?, *settings)?;
+                Ok(dimensions)
+            }
+            Node::Rotate { input, settings } => {
+                rotate_dimensions(self.image_dimensions(*input)?, settings.degrees)
+            }
+            Node::Scale { settings, .. } => scale_dimensions(*settings),
             Node::Scalar { .. } | Node::LutResource { .. } => Err(Error::graph(format!(
                 "value node {id} cannot be used as an image input"
             ))),
@@ -1373,6 +1486,7 @@ impl Graph {
             | Node::ColorRangeMask { .. }
             | Node::BrushMask { .. }
             | Node::RasterMask { .. }
+            | Node::MaskTransform { .. }
             | Node::MaskBlur { .. }
             | Node::MaskInvert { .. }
             | Node::MaskCombine { .. } => Err(Error::graph(format!(
@@ -1391,13 +1505,145 @@ impl Graph {
             | Node::RadialMask { input, .. }
             | Node::ColorRangeMask { input, .. }
             | Node::BrushMask { input, .. } => self.image_dimensions(*input),
-            Node::RasterMask { mask } => Ok((mask.width(), mask.height())),
+            Node::RasterMask { mask, .. } => Ok((mask.width(), mask.height())),
+            Node::MaskTransform { target, .. } => self.image_dimensions(*target),
             Node::MaskBlur { input, .. } => self.mask_dimensions(*input),
             Node::MaskInvert { input } => self.mask_dimensions(*input),
             Node::MaskCombine { left, .. } => self.mask_dimensions(*left),
             _ => Err(Error::graph(format!(
                 "node {} is not a mask node",
                 id.node_id()
+            ))),
+        }
+    }
+
+    pub(crate) fn image_frame(&self, id: NodeId) -> Option<NodeId> {
+        match self.node(id) {
+            Ok(Node::Crop { .. } | Node::Rotate { .. } | Node::Scale { .. }) => Some(id),
+            Ok(Node::Synthetic { .. } | Node::Decoded { .. }) => None,
+            Ok(
+                Node::Exposure { input, .. }
+                | Node::WhiteBalance { input, .. }
+                | Node::Saturation { input, .. }
+                | Node::Contrast { input, .. }
+                | Node::LogToneCurve { input, .. }
+                | Node::BlackWhitePoint { input, .. }
+                | Node::ToneZone { input, .. }
+                | Node::RgbCurve { input, .. }
+                | Node::OklchAdjust { input, .. }
+                | Node::HueBands { input, .. }
+                | Node::BlackWhiteMix { input, .. }
+                | Node::GaussianBlur { input, .. }
+                | Node::LocalContrast { input, .. }
+                | Node::EdgeAwareDenoise { input, .. }
+                | Node::ThreeWayGrade { input, .. }
+                | Node::SelectiveColor { input, .. }
+                | Node::Lut1d { input, .. }
+                | Node::Lut3d { input, .. }
+                | Node::ColorConvert { input, .. }
+                | Node::Opacity { input, .. }
+                | Node::Blend { base: input, .. }
+                | Node::Composite { base: input, .. },
+            ) => self.image_frame(*input),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn mask_frame(&self, id: MaskId) -> Result<Option<NodeId>> {
+        Ok(match self.node(id.node_id())? {
+            Node::LuminanceRangeMask { input, .. }
+            | Node::LinearGradientMask { input, .. }
+            | Node::RadialMask { input, .. }
+            | Node::ColorRangeMask { input, .. }
+            | Node::BrushMask { input, .. } => self.image_frame(*input),
+            Node::RasterMask { frame, .. } => self.image_frame(*frame),
+            Node::MaskTransform { target, .. } => self.image_frame(*target),
+            Node::MaskBlur { input, .. } | Node::MaskInvert { input } => self.mask_frame(*input)?,
+            Node::MaskCombine { left, .. } => self.mask_frame(*left)?,
+            _ => {
+                return Err(Error::graph(format!(
+                    "node {} is not a mask node",
+                    id.node_id()
+                )));
+            }
+        })
+    }
+
+    pub(crate) fn frame_dimensions(&self, frame: Option<NodeId>) -> Result<(u32, u32)> {
+        match frame {
+            Some(node) => self.image_dimensions(node),
+            None => Err(Error::graph(
+                "the shared normalized source frame has no single pixel dimension",
+            )),
+        }
+    }
+
+    pub(crate) fn frame_affine(
+        &self,
+        source: Option<NodeId>,
+        target: Option<NodeId>,
+    ) -> Result<Affine2> {
+        if source == target {
+            return Ok(Affine2::identity());
+        }
+        let Some(mut frame) = target else {
+            return Err(Error::graph(
+                "a geometry frame cannot be transformed back into the shared source frame",
+            ));
+        };
+        let mut path = Vec::new();
+        loop {
+            path.push(frame);
+            let parent = self.frame_parent(frame)?;
+            if parent == source {
+                break;
+            }
+            let Some(parent_frame) = parent else {
+                return Err(Error::graph(
+                    "mask frame is not an ancestor of the destination geometry frame",
+                ));
+            };
+            frame = parent_frame;
+        }
+
+        let mut affine = Affine2::identity();
+        for child in path.into_iter().rev() {
+            affine = affine.then(self.frame_affine_from_parent(child)?);
+        }
+        Ok(affine)
+    }
+
+    pub(crate) fn frame_parent(&self, frame: NodeId) -> Result<Option<NodeId>> {
+        let input = match self.node(frame)? {
+            Node::Crop { input, .. } | Node::Rotate { input, .. } | Node::Scale { input, .. } => {
+                *input
+            }
+            _ => {
+                return Err(Error::graph(format!(
+                    "node {frame} is not a geometry frame"
+                )));
+            }
+        };
+        Ok(self.image_frame(input))
+    }
+
+    pub(crate) fn frame_affine_from_parent(&self, frame: NodeId) -> Result<Affine2> {
+        match self.node(frame)? {
+            Node::Crop { input, settings } => {
+                let input_dimensions = self.image_dimensions(*input)?;
+                let (pixels, _) = crop_pixels(input_dimensions, *settings)?;
+                crop_affine(input_dimensions, pixels)
+            }
+            Node::Rotate { input, settings } => {
+                let input_dimensions = self.image_dimensions(*input)?;
+                let output_dimensions = rotate_dimensions(input_dimensions, settings.degrees)?;
+                rotate_affine(input_dimensions, output_dimensions, settings.degrees)
+            }
+            Node::Scale { input, settings } => {
+                scale_affine(self.image_dimensions(*input)?, scale_dimensions(*settings)?)
+            }
+            _ => Err(Error::graph(format!(
+                "node {frame} is not a geometry frame"
             ))),
         }
     }
@@ -1441,9 +1687,11 @@ impl Graph {
             | Node::EdgeAwareDenoise { .. }
             | Node::ThreeWayGrade { .. }
             | Node::SelectiveColor { .. } => Ok(ColorSpace::Rec2020Linear),
-            Node::Blend { base, .. } | Node::Opacity { input: base, .. } => {
-                self.image_color_space(*base)
-            }
+            Node::Crop { input, .. }
+            | Node::Rotate { input, .. }
+            | Node::Scale { input, .. }
+            | Node::Blend { base: input, .. }
+            | Node::Opacity { input, .. } => self.image_color_space(*input),
             Node::Lut1d { input, .. }
             | Node::Lut3d { input, .. }
             | Node::ColorConvert { input, .. } => {
@@ -1475,6 +1723,7 @@ impl Graph {
             | Node::ColorRangeMask { .. }
             | Node::BrushMask { .. }
             | Node::RasterMask { .. }
+            | Node::MaskTransform { .. }
             | Node::MaskBlur { .. }
             | Node::MaskInvert { .. }
             | Node::MaskCombine { .. } => Err(Error::graph(format!(

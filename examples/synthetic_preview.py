@@ -4,6 +4,7 @@ import calotype as ct
 
 output = Path(__file__).parent.parent / "artifacts" / "synthetic-preview.png"
 monochrome_output = Path(__file__).parent.parent / "artifacts" / "synthetic-monochrome.png"
+geometry_output = Path(__file__).parent.parent / "artifacts" / "synthetic-geometry.png"
 output.parent.mkdir(parents=True, exist_ok=True)
 
 with ct.Engine() as engine:
@@ -34,6 +35,10 @@ with ct.Engine() as engine:
     result = graph.output(graded, color_space="display-p3")
     monochrome = graph.black_white_mix(graded, weights=[0.2, 0.7, 0.1])
     monochrome_result = graph.output(monochrome, color_space="display-p3")
+    cropped = graph.crop(source, x=0.08, y=0.10, width=0.84, height=0.80)
+    rotated = graph.rotate(cropped, degrees=-2.0)
+    geometrically_graded = graph.scale(rotated, width=1280, height=800)
+    geometry_result = graph.output(geometrically_graded, color_space="display-p3")
 
     analysis = engine.analyze(
         result,
@@ -48,6 +53,8 @@ with ct.Engine() as engine:
     print(preview.diagnostics)
     preview.save(output)
     engine.render(monochrome_result, long_edge=1200).save(monochrome_output)
+    engine.render(geometry_result, long_edge=1200).save(geometry_output)
 
 print(output)
 print(monochrome_output)
+print(geometry_output)

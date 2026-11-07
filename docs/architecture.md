@@ -97,7 +97,7 @@ The minimum public runtime model is:
 | --- | --- |
 | `Engine` | Owns the adapter, device, decoder registry, profile store, and render caches |
 | `Image` or `Photo` | Owns one immutable decoded source and its metadata |
-| `Graph` | Owns nodes, edges, and registered content-addressed LUT and raster-mask resources; can serialize and restore its definition |
+| `Graph` | Owns nodes, edges, coordinate frames, and registered content-addressed LUT and raster-mask resources; can serialize and restore its definition |
 | `Node` | A typed handle to one graph operation and its ports |
 | `RenderResult` | Owns rendered image data, statistics, and output metadata |
 | `ProfileStore` | Internal future boundary for resolving camera and ICC profiles by stable identifiers |
@@ -195,6 +195,8 @@ There is no central fixed grading pipeline. A graph is validated and compiled:
 4. Determine required color transforms and output precision.
 5. Separate graph definition dimensions from requested execution dimensions,
    choosing source resampling and a full-frame or tile schedule.
+   Geometry nodes create explicit upright coordinate frames while preserving
+   node-local definition dimensions through that schedule.
 6. Query caches using node and dependency hashes.
 7. Emit GPU passes for missing work.
 8. Reuse or evict intermediates according to the memory budget.
