@@ -27,3 +27,38 @@ cd "$venv"
     --platform "$platform-wheel" \
     --output "$output"
 
+# Validate the documented examples against the installed wheel in a clean
+# environment. The encoded fixture is generated with the standard library so
+# this step has no dependency on the repository's test helpers.
+fixture_dir="$(mktemp -d)"
+"$venv/bin/python" - "$fixture_dir/encoded.png" <<'PY'
+import struct
+import sys
+import zlib
+
+
+def chunk(kind: bytes, data: bytes) -> bytes:
+    return (
+        struct.pack(">I", len(data))
+        + kind
+        + data
+        + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    )
+
+
+width = height = 8
+row = bytes(value * 36 for value in range(width)) * 3
+raw = b"".join(b"\x00" + row for _ in range(height))
+png = (
+    b"\x89PNG\r\n\x1a\n"
+    + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+    + chunk(b"IDAT", zlib.compress(raw))
+    + chunk(b"IEND", b"")
+)
+with open(sys.argv[1], "wb") as handle:
+    handle.write(png)
+PY
+
+"$venv/bin/python" "$root/examples/synthetic_preview.py"
+"$venv/bin/python" "$root/examples/encoded_preview.py" "$fixture_dir/encoded.png"
+

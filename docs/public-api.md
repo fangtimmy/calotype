@@ -828,8 +828,9 @@ Adding a new adapter should require no change to the Rust core.
 
 ## 14. API stability
 
-Before 1.0, concrete names and signatures may change. The following concepts are
-contractual:
+The first released SDK version is `0.1.0`, exposed as `calotype.__version__`
+and matching the wheel filename. Before 1.0, concrete names and signatures may
+change across releases. The following concepts are contractual:
 
 - The Python package is the public surface.
 - Resource ownership is explicit.

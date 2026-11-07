@@ -308,20 +308,17 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 
 ## Current Wave
 
-- B12 Wave 1 (`B12.1`) selects the MIT license, adds `LICENSE`,
-  `THIRD_PARTY_NOTICES.md`, the vendored `licenses/rawler-LGPL-2.1.txt`, and
-  `docs/decisions/0007-licensing-and-wheel-matrix.md`. Wheel metadata in
-  `pyproject.toml` records the `cp310-abi3`, Python `>=3.10`, macOS/Linux
-  matrix that CI already builds and smoke-tests.
+- B12 Wave 2 (`B12.2`) is complete. It freezes the first SDK version `0.1.0`
+  (`calotype.__version__`), adds installation, supported-format, color-policy,
+  and troubleshooting docs, and validates clean-environment wheel plus
+  documented synthetic and encoded examples. The final acceptance ran the Linux
+  container, real RAW, enforced performance budgets, and conformance.
 
 ## Next Batch
 
-The authoritative execution queue is [PLAN.md](PLAN.md). B12 is still `Next`.
-The next wave is `B12.2`: installation, supported-format, color-policy, and
-troubleshooting docs, the first frozen SDK version, and clean-environment
-wheel plus documented RAW/encoded examples. B12.2 is the final B12 wave and
-also runs the Linux container, real-RAW, performance, and conformance
-acceptance.
+The authoritative execution queue is [PLAN.md](PLAN.md). B01-B12 are complete.
+O01 (optional adapters and helper packages) and O02 (verified lens-correction
+packs) remain deferred and are not scheduled as waves.
 
 ## Verification
 
@@ -339,6 +336,25 @@ uv run pytest -q
 
 Latest batch verification:
 
+- B12 Wave 2 local portable gate: 168 Rust tests passed with three ignored
+  benchmarks, Clippy with `-D warnings`, `cargo fmt`, Ruff check/format,
+  release extension rebuild, and 49 Python tests passed.
+- B12 Wave 2 final Linux container acceptance passed on
+  `llvmpipe (LLVM 15.0.6, 256 bits)` via Vulkan. Source-vs-wheel conformance is
+  `max_delta=0` for sRGB, Display P3, geometry, monochrome-alpha, and
+  quantization-boundary, and the `manylinux_2_35_x86_64` wheel runs the
+  documented synthetic and encoded examples from a clean environment.
+- B12 Wave 2 real-RAW acceptance opened three Sony ILCE-7CM2 ARW files with
+  orientations `1`, `6`, and `8`, `linear-rec2020` profile, and
+  `rawler-camera-matrix` camera profile; previews rendered through the shared
+  path.
+- B12 Wave 2 enforced local performance on Intel UHD 630/Vulkan:
+  common-grading cache-miss `72.947 ms`, single-leaf `15.451 ms`,
+  output-cache-hit `5.386 ms`; brush-mask-1024 `28.144 ms`. All within budget.
+- B12 Wave 2 freezes SDK `0.1.0` and exposes `calotype.__version__`. New docs:
+  `install.md`, `formats.md`, `color-policy.md`, `troubleshooting.md`.
+  `scripts/test-installed-wheel.sh` now also runs the documented synthetic and
+  encoded examples from the installed wheel.
 - B12 Wave 1 local portable gate: Rust tests, Clippy with `-D warnings`,
   `cargo fmt`, Ruff check/format, release extension rebuild, and Python tests
   all pass. The change is documentation and packaging metadata; no render,
@@ -458,7 +474,7 @@ Latest batch verification:
   verified scene-linear Rec.2020 and camera profile metadata, exercised
   orientations `1`, `6`, and `8`, and rendered 800-pixel sRGB and Display P3
   outputs through the B09 grading nodes with embedded ICC profiles.
-- B11 is complete. B12 Wave 1 (`B12.1`) is complete; `B12.2` is the active wave.
+- B11 and B12 are complete. O01 and O02 remain deferred.
 - B09 Wave 2 passes the portable gate with 132 Rust tests passed and one
   ignored benchmark, Clippy with `-D warnings`, Ruff check/format, release
   `maturin develop`, and 45 Python tests on the current Linux/Vulkan host.

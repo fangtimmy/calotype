@@ -52,7 +52,7 @@ document may maintain a competing "next steps" list.
 | B09 | Tone and color grading breadth | B08 | Complete |
 | B10 | Spatial detail, masks, and geometry | B06, B09 | Complete |
 | B11 | Conformance and performance suite | B02, B07, B10 | Complete |
-| B12 | Release readiness | B11 | Next |
+| B12 | Release readiness | B11 | Complete |
 | O01 | Optional adapters and helper packages | B12 | Deferred |
 | O02 | Verified lens-correction packs | B12 | Deferred |
 
@@ -60,7 +60,7 @@ Statuses are `Next`, `Pending`, `Complete`, or `Blocked`. Exactly one incomplete
 milestone may be `Next`; later milestones are promoted only after the current
 milestone is accepted.
 
-Active execution slice: `B12.2` (Wave 2).
+Active execution slice: none. B01-B12 are complete; O01 and O02 remain deferred.
 
 ## Milestone A: general execution core
 
@@ -473,7 +473,7 @@ Implementation waves:
 - `B12.1` (Wave 1, complete): Build the supported macOS and Linux wheel matrix,
   select the project license and third-party notices, and complete the rawler
   LGPL-2.1 distribution/relinking compliance review.
-- `B12.2` (Wave 2): Add installation, supported-format, color-policy, and
+- `B12.2` (Wave 2, complete): Add installation, supported-format, color-policy, and
   troubleshooting docs, freeze the first SDK version, and validate
   clean-environment wheel and documented RAW/encoded examples.
 

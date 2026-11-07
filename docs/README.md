@@ -5,13 +5,14 @@ the other way around.
 
 ## Start here
 
-1. [Architecture](architecture.md)
+1. [Installation](install.md)
 2. [Public Python API](public-api.md)
 3. [Typed image graph](node-graph.md)
 4. [Color management](color.md)
-5. [Inspection and scopes](inspection.md)
-6. [RAW and decoded image ingestion](raw.md)
+5. [RAW and decoded image ingestion](raw.md)
+6. [Inspection and scopes](inspection.md)
 7. [Geometry and coordinate frames](geometry.md)
+8. [Architecture](architecture.md)
 
 ## Why these boundaries exist
 
@@ -34,6 +35,10 @@ The following rules apply throughout the documentation:
 
 | Document | Purpose |
 | --- | --- |
+| [install.md](install.md) | Installation, supported platforms, and the first SDK version |
+| [formats.md](formats.md) | Supported input and output formats |
+| [color-policy.md](color-policy.md) | Release-facing color policy summary |
+| [troubleshooting.md](troubleshooting.md) | Common installation and decode failures |
 | [architecture.md](architecture.md) | System layers, ownership, lifecycle, and dependency direction |
 | [public-api.md](public-api.md) | Python SDK contract and error model |
 | [node-graph.md](node-graph.md) | Free-form typed DAG model, evaluation, caches, and serialization |
@@ -58,6 +63,7 @@ The following rules apply throughout the documentation:
 
 ## Documentation status
 
-These documents describe the target architecture. Numeric performance targets
-are engineering goals, not claims about current performance. API examples are
-illustrative until the first SDK release.
+The first SDK release is `0.1.0` (`calotype.__version__`). These documents
+describe implemented behavior, not future APIs. Numeric performance targets are
+engineering goals; the enforced benchmark budgets are listed in
+[testing.md](testing.md#9-performance-benchmarks).

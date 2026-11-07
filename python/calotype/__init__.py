@@ -25,6 +25,7 @@ from ._native import (
     Statistics,
     UnsupportedFormatError,
     UnsupportedProfileError,
+    __version__,
 )
 
 __all__ = [
@@ -54,4 +55,5 @@ __all__ = [
     "Statistics",
     "UnsupportedFormatError",
     "UnsupportedProfileError",
+    "__version__",
 ]

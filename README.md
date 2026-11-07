@@ -155,6 +155,10 @@ cargo test
 ./scripts/test-linux-container.sh
 ```
 
+Install from a wheel with `uv pip install`, or build from source as above. The
+SDK is `cp310-abi3` for Python 3.10+ on macOS (Metal) and Linux (Vulkan). See
+[docs/install.md](docs/install.md) for the supported matrix.
+
 The Linux script builds a Debian environment with Mesa lavapipe and runs the
 same Gate commands inside Vulkan. CI also builds and smoke-tests abi3 wheels on
 macOS and Linux. The Linux source tree is copied into the image; only the
@@ -226,6 +230,10 @@ wgpu
 ## Documentation
 
 - [Documentation index](docs/README.md)
+- [Installation](docs/install.md)
+- [Supported formats](docs/formats.md)
+- [Color policy](docs/color-policy.md)
+- [Troubleshooting](docs/troubleshooting.md)
 - [Architecture](docs/architecture.md)
 - [Public Python API](docs/public-api.md)
 - [Inspection and scopes](docs/inspection.md)
