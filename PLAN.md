@@ -50,8 +50,8 @@ document may maintain a competing "next steps" list.
 | B07 | Encoded input and ICC handling | B02, B06 | Complete |
 | B08 | LUTs, color transforms, and compositing | B03, B04 | Complete |
 | B09 | Tone and color grading breadth | B08 | Complete |
-| B10 | Spatial detail, masks, and geometry | B06, B09 | Next |
-| B11 | Conformance and performance suite | B02, B07, B10 | Pending |
+| B10 | Spatial detail, masks, and geometry | B06, B09 | Complete |
+| B11 | Conformance and performance suite | B02, B07, B10 | Next |
 | B12 | Release readiness | B11 | Pending |
 | O01 | Optional adapters and helper packages | B12 | Deferred |
 | O02 | Verified lens-correction packs | B12 | Deferred |

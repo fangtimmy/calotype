@@ -2,8 +2,8 @@
 
 Updated: 2026-11-07
 Branch: `rewrite/rust-core`
-Latest code commit: `9f9bb57 feat: add spatial detail and imported masks`.
-Milestone acceptance: GitHub Actions run `42272582539` (success after retry).
+Latest code commit: `9c6ae96 feat: add geometry and coordinate transforms`.
+Milestone acceptance: GitHub Actions run `42320039467` (success).
 
 ## Objective
 
@@ -177,7 +177,8 @@ Iterate toward a general, cross-platform professional RAW grading engine:
   serializes a stable ID, type, implementation version, typed inputs/outputs,
   and explicit parameters. The schema discriminates Image, Mask, Lut, Scalar,
   and Output ports. Node implementation versions are registered per node type;
-  all current types are version 1 except `output.display` version 2.
+  all current types are version 1 except `output.display` version 2 and
+  `resource.mask` version 2.
 - Graph JSON is compact and byte-stable. Repeated serialization and
   `save -> load -> save` produce identical bytes. Unknown schema/version, node
   type/version, document or parameter fields, port kinds, and forward references
@@ -204,8 +205,9 @@ Iterate toward a general, cross-platform professional RAW grading engine:
   curve, OKLCh selective color, three-way color grading, typed luminance,
   geometric, OKLCh color-range and freehand brush masks, typed mask blur,
   imported grayscale/alpha raster masks, inversion and combination, masked
-  blending, separable image blur, local contrast, edge-aware denoise,
-  sRGB/Display P3 export, bounded node and mask inspection, a bounded
+  blending, separable image blur, local contrast, edge-aware denoise, crop,
+  rotate, scale, explicit mask transforms, sRGB/Display P3 export, bounded
+  node and mask inspection, a bounded
   diagnostic RGB view, and bounded process-local GPU caches, creative 1D/3D
   LUTs, explicit color conversion, straight-alpha blend-mode compositing, and
   output gamut/dither policy.
@@ -306,37 +308,36 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 
 ## Current Wave
 
-- B10 Wave 1 (`B10.1` + `B10.2`) is complete in commit `9f9bb57`, has passed
-  the complete portable gate, and is accepted by GitHub Actions run
-  [`42272582539`](https://github.com/fangtimmy/calotype/actions/runs/42272582539).
-- `spatial.gaussian_blur` v1, `spatial.local_contrast` v1, and
-  `spatial.edge_aware_denoise` v1 share the existing halo planner. They preserve
-  straight alpha, do not clamp negative or `>1` RGB, pass through non-finite
-  centers, and are full-frame/tiled equivalent.
-- Imported raster masks are content-addressed `resource.mask` nodes backed by
-  `ct.RasterMask`. Grayscale and alpha coverage are supported with EXIF
-  orientation normalization; RGB-only masks are rejected. Graph loading
-  requires explicit `masks=` bindings and rejects missing, duplicate,
-  incompatible, or dimension-mismatched resources. Encoded inputs are limited
-  to 256 MiB, and decoded working memory is bounded before full allocation.
-- The 1024-point freehand brush benchmark is committed as an ignored internal
-  test. On the current Intel UHD 630/Vulkan (Mesa 26.1.6) host, the unindexed
-  seven-run median was `406.618 ms`; the final bounded tile-segment indexing
-  measurement was `40.819 ms`, within the agreed `50 ms` interactive budget.
-  The benchmark reports adapter, backend, dimensions, graph shape, and cache
-  diagnostics.
-- The complete local portable gate passes 147 Rust tests with two ignored
-  benchmarks, Clippy with `-D warnings`, Ruff check/format, the release
-  extension rebuild, and 48 Python tests. GitHub Actions macOS 26/Metal and
-  Linux/Vulkan pass the same 147/2 Rust and 48 Python tests, wheel builds, and
-  conformance. The first macOS timing attempt was a runner outlier at
-  `117.499 ms`; an unchanged retry passed at `72.673 ms`.
+- B10 Wave 2 (`B10.3`, double-sized) is complete in commit `9c6ae96`, has
+  passed the complete portable gate, and is accepted by GitHub Actions run
+  [`42320039467`](https://github.com/fangtimmy/calotype/actions/runs/42320039467).
+  With this final B10 wave, the B10 milestone is complete and B11 is `Next`.
+- `geometry.crop` v1, `geometry.rotate` v1, and `geometry.scale` v1 create
+  upright coordinate frames while preserving node-local definition dimensions
+  and the shared preview/export execution schedule. Crop snaps normalized
+  round-half-up bounds to pixels, rotation expands to its bounding box with
+  transparent outside corners, scale maps the full frame, and all three share
+  one manual scene-linear bilinear `Rgba32Float` kernel with edge clamp and no
+  RGB or alpha clipping.
+- `mask.transform` v1 binds masks to an explicit destination image frame. It
+  composes the exact source-to-target affine path through crop/rotate/scale,
+  samples `R32Float` coverage once, clamps in-frame coverage to `0..=1`, and
+  rejects reverse, unrelated, or implicit frame changes. Blends, composites,
+  and mask combinations require matching frame identity, not just equal
+  dimensions.
+- `resource.mask` advances to node version 2 because it now serializes an
+  explicit coordinate-frame image input. `output.display` remains version 2;
+  the new geometry nodes and `mask.transform` are version 1.
+- Contiguous geometry nodes compose into one affine sample. A pointwise or
+  grading node between them ends the fused geometry run, so geometry is never
+  silently fused across a nonlinear operation.
 
 ## Next Batch
 
-The authoritative execution queue is [PLAN.md](PLAN.md). The next wave is the
-double-sized `B10.3: crop, rotate, scale, and explicit mask-coordinate
-transforms`. Freeze its geometry contract before implementation.
+The authoritative execution queue is [PLAN.md](PLAN.md). The next wave is
+`B11.1` + `B11.2`: per-node CPU references plus fixed composition oracles,
+followed by golden conformance and benchmark suite work. No second general CPU
+DAG renderer is introduced.
 
 ## Verification
 
@@ -354,6 +355,26 @@ uv run pytest -q
 
 Latest batch verification:
 
+- B10 Wave 2 local portable gate: 157 Rust tests passed with two ignored
+  benchmarks, Clippy with `-D warnings`, Ruff check/format, release extension
+  rebuild, and 49 Python tests passed.
+- B10 Wave 2 focused coverage includes crop pixel snapping and identity,
+  expanded rotation bounds and transparent corners, exact scale dimensions,
+  unclamped RGB and straight alpha, contiguous geometry composition,
+  preview/export scaling, explicit mask transforms through nested
+  crop/rotate/scale paths, frame-aware blend/mask validation, geometry cache
+  invalidation, and full-frame/tiled equality including an upstream spatial
+  halo feeding a crop.
+- GitHub Actions run
+  [`42320039467`](https://github.com/fangtimmy/calotype/actions/runs/42320039467)
+  passes on commit `9c6ae96`: macOS 26/Metal, Linux/Vulkan, and cross-backend
+  conformance all succeed.
+- `common-grading-v1` on the macOS 26 Apple Paravirtual Metal runner reports a
+  cache-miss graph median of `98.714 ms`, single-leaf change median of
+  `23.763 ms`, and output-cache-hit median of `6.319 ms`. Output-cache hits
+  are recorded separately and are not treated as graph execution.
+- `brush-mask-1024-v1` on the same runner reports `26.913 ms` at `2048x1365`,
+  below the enforced `50 ms` budget.
 - B10 Wave 1 local portable gate: 147 Rust tests passed with two ignored
   benchmarks, Clippy with `-D warnings`, Ruff check/format, release extension
   rebuild, and 48 Python tests passed.
@@ -401,7 +422,7 @@ Latest batch verification:
   verified scene-linear Rec.2020 and camera profile metadata, exercised
   orientations `1`, `6`, and `8`, and rendered 800-pixel sRGB and Display P3
   outputs through the B09 grading nodes with embedded ICC profiles.
-- B09 is complete. B10 is `Next`, with `B10.1` + `B10.2` as the active wave.
+- B10 is complete. B11 is `Next`, with `B11.1` + `B11.2` as the active wave.
 - B09 Wave 2 passes the portable gate with 132 Rust tests passed and one
   ignored benchmark, Clippy with `-D warnings`, Ruff check/format, release
   `maturin develop`, and 45 Python tests on the current Linux/Vulkan host.
