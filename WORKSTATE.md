@@ -347,6 +347,13 @@ Latest batch verification:
   matrix is `cp310-abi3` with `requires-python >=3.10`, one macOS Metal wheel
   and one Linux Vulkan wheel built from the shared source tree; no other
   platforms are claimed.
+- B12 Wave 1 CI run
+  [`42327715446`](https://github.com/fangtimmy/calotype/actions/runs/42327715446)
+  passes on commit `a8f4b91`. The macOS common-grading cache-miss gate was
+  briefly over budget on two noisy runner attempts (`123.3 ms`, `105.6 ms`)
+  with no source change, then passed unchanged on retry at `93.5 ms`;
+  single-leaf `22.0 ms`, output-cache-hit `5.4 ms`, and the 1024-point brush
+  gate all passed. Linux/Vulkan and cross-backend conformance passed.
 - B11 Wave 2 local portable gate: 168 Rust tests passed with three ignored
   benchmarks, Clippy with `-D warnings`, Ruff check/format, release extension
   rebuild, and 49 Python tests passed.
