@@ -54,6 +54,7 @@ The following rules apply throughout the documentation:
 - [ADR 0004: No UI, CLI, or protocol in the engine](decisions/0004-no-ui-cli-or-protocol-core.md)
 - [ADR 0005: Decoder boundary and profile data](decisions/0005-decoder-boundary.md)
 - [ADR 0006: rawler as the initial RAW decoder](decisions/0006-rawler-decoder.md)
+- [ADR 0007: Project license and wheel matrix](decisions/0007-licensing-and-wheel-matrix.md)
 
 ## Documentation status
 

@@ -248,7 +248,17 @@ new camera family, input format, color space, or supported platform is added.
 Project-specific implementation notes and benchmark results belong in the test
 or performance documentation. They must not leak into core architecture.
 
+## Distribution
+
+The SDK is distributed as a single abi3 wheel per platform, built by `maturin`
+from the shared Rust + `wgpu` + WGSL source tree. `cp310-abi3` serves Python
+3.10 and later. The only supported platforms are macOS (Metal) and Linux
+(Vulkan), mirroring the CI wheel builds. See
+`docs/decisions/0007-licensing-and-wheel-matrix.md` for the full matrix.
+
 ## License
 
-No license has been selected yet. Add one before distributing the project or
-accepting external contributions.
+The calotype Python SDK and Rust workspace are licensed under the MIT License
+(`LICENSE`). The `rawler` RAW decoder remains under LGPL-2.1; its license text
+and relinking obligations are documented in `THIRD_PARTY_NOTICES.md` and
+vendored at `licenses/rawler-LGPL-2.1.txt`.

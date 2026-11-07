@@ -8,7 +8,20 @@ version = "0.1.0"
 description = "A GPU-backed image grading engine driven from Python"
 readme = "README.md"
 requires-python = ">=3.10"
+license = "MIT"
 dependencies = ["numpy>=2.0"]
+classifiers = [
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: Implementation :: CPython",
+  "Programming Language :: Rust",
+]
 
 [dependency-groups]
 dev = [

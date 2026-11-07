@@ -308,26 +308,20 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 
 ## Current Wave
 
-- B11 is complete. Its final wave (`B11.3` + `B11.4`) landed in commit
-  `df26aa5` and passed the single portable gate, one Linux container run, real
-  RAW acceptance, named performance scenarios, and cross-platform conformance.
-- `crates/calotype-core/src/fuzz.rs` adds deterministic bounded fuzz harnesses
-  for graph JSON, LUT tables, raster masks, encoded PNG probing, and
-  file-probe/rawler entry points. Every malformed input must return a typed
-  error rather than panic.
-- Device-loss and out-of-memory boundaries are tested through a one-byte
-  memory budget that classifies the 1x1-tile failure as `ImageTooLarge`,
-  capability/storage-limit checks, and explicit error-kind classification.
-  Device loss itself remains a `Render` error until a recovery API exists.
-- `choose_schedule` now returns `ImageTooLarge` for the final 1x1-tile
-  budget/adapter fallback, matching the public contract in `docs/gpu.md`.
+- B12 Wave 1 (`B12.1`) selects the MIT license, adds `LICENSE`,
+  `THIRD_PARTY_NOTICES.md`, the vendored `licenses/rawler-LGPL-2.1.txt`, and
+  `docs/decisions/0007-licensing-and-wheel-matrix.md`. Wheel metadata in
+  `pyproject.toml` records the `cp310-abi3`, Python `>=3.10`, macOS/Linux
+  matrix that CI already builds and smoke-tests.
 
 ## Next Batch
 
-The authoritative execution queue is [PLAN.md](PLAN.md). B12 is now `Next`.
-The next wave is `B12.1`: the macOS/Linux wheel matrix, project license and
-third-party notices, and the rawler LGPL-2.1 distribution/relinking compliance
-review.
+The authoritative execution queue is [PLAN.md](PLAN.md). B12 is still `Next`.
+The next wave is `B12.2`: installation, supported-format, color-policy, and
+troubleshooting docs, the first frozen SDK version, and clean-environment
+wheel plus documented RAW/encoded examples. B12.2 is the final B12 wave and
+also runs the Linux container, real-RAW, performance, and conformance
+acceptance.
 
 ## Verification
 
@@ -345,6 +339,14 @@ uv run pytest -q
 
 Latest batch verification:
 
+- B12 Wave 1 local portable gate: Rust tests, Clippy with `-D warnings`,
+  `cargo fmt`, Ruff check/format, release extension rebuild, and Python tests
+  all pass. The change is documentation and packaging metadata; no render,
+  graph, or benchmark code changed.
+- B12 Wave 1 ships MIT licensing and rawler LGPL-2.1 compliance. The wheel
+  matrix is `cp310-abi3` with `requires-python >=3.10`, one macOS Metal wheel
+  and one Linux Vulkan wheel built from the shared source tree; no other
+  platforms are claimed.
 - B11 Wave 2 local portable gate: 168 Rust tests passed with three ignored
   benchmarks, Clippy with `-D warnings`, Ruff check/format, release extension
   rebuild, and 49 Python tests passed.
@@ -449,7 +451,7 @@ Latest batch verification:
   verified scene-linear Rec.2020 and camera profile metadata, exercised
   orientations `1`, `6`, and `8`, and rendered 800-pixel sRGB and Display P3
   outputs through the B09 grading nodes with embedded ICC profiles.
-- B11 is complete. B12 is `Next`, with `B12.1` as the active wave.
+- B11 is complete. B12 Wave 1 (`B12.1`) is complete; `B12.2` is the active wave.
 - B09 Wave 2 passes the portable gate with 132 Rust tests passed and one
   ignored benchmark, Clippy with `-D warnings`, Ruff check/format, release
   `maturin develop`, and 45 Python tests on the current Linux/Vulkan host.

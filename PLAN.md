@@ -60,7 +60,7 @@ Statuses are `Next`, `Pending`, `Complete`, or `Blocked`. Exactly one incomplete
 milestone may be `Next`; later milestones are promoted only after the current
 milestone is accepted.
 
-Active execution slice: `B12.1` (Wave 1).
+Active execution slice: `B12.2` (Wave 2).
 
 ## Milestone A: general execution core
 
@@ -470,9 +470,9 @@ Exit criteria:
 
 Implementation waves:
 
-- `B12.1` (Wave 1): Build the supported macOS and Linux wheel matrix, select
-  the project license and third-party notices, and complete the rawler LGPL-2.1
-  distribution/relinking compliance review.
+- `B12.1` (Wave 1, complete): Build the supported macOS and Linux wheel matrix,
+  select the project license and third-party notices, and complete the rawler
+  LGPL-2.1 distribution/relinking compliance review.
 - `B12.2` (Wave 2): Add installation, supported-format, color-policy, and
   troubleshooting docs, freeze the first SDK version, and validate
   clean-environment wheel and documented RAW/encoded examples.
