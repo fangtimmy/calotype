@@ -699,6 +699,30 @@ def main() -> None:
         mask,
     ) = build_graph()
 
+    geometry_graph = ct.Graph()
+    geometry_source = geometry_graph.synthetic_pattern(width=320, height=200)
+    cropped = geometry_graph.crop(
+        geometry_source,
+        x=0.08,
+        y=0.10,
+        width=0.84,
+        height=0.80,
+    )
+    rotated = geometry_graph.rotate(cropped, degrees=-3.0)
+    scaled = geometry_graph.scale(rotated, width=310, height=230)
+    geometry_mask = geometry_graph.radial_mask(
+        geometry_source,
+        center_x=0.5,
+        center_y=0.5,
+        radius_x=0.4,
+        radius_y=0.3,
+        feather=0.2,
+    )
+    aligned_mask = geometry_graph.transform_mask(geometry_mask, scaled)
+    adjusted = geometry_graph.exposure(scaled, ev=0.35)
+    geometry_blend = geometry_graph.blend(scaled, adjusted, aligned_mask)
+    geometry_output = geometry_graph.output(geometry_blend, color_space="srgb")
+
     with ct.Engine() as engine:
         manifest = {
             "schema_version": 3,
@@ -742,6 +766,13 @@ def main() -> None:
                     args.output,
                     cross_platform_analysis=False,
                     expected_alpha=115,
+                ),
+                "geometry": render_output(
+                    engine,
+                    geometry_output,
+                    "geometry",
+                    args.output,
+                    cross_platform_analysis=False,
                 ),
             },
             "upstream_image_analysis": analysis_manifest(

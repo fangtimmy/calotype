@@ -495,6 +495,15 @@ tile-segment records.
 
 Performance work must preserve color behavior and cross-platform equivalence.
 
+The versioned `performance-scenarios-v1` benchmark measures four graph-level
+scenarios on one synthetic source: a 2K-long-edge preview, a repeated preview
+with no graph change, a single leaf parameter change, and a tiled export on a
+bounded-memory engine. It reports seven-run medians, the tiled execution mode,
+and adapter/backend/driver identity. Decode and file encode are host-codec
+boundaries outside the GPU graph and are not claimed as GPU execution;
+readback is included in every rendered frame timing and has no separate GPU
+stage.
+
 ## 12. Device loss and errors
 
 The engine distinguishes:

@@ -77,6 +77,14 @@ Cover:
   equivalence.
 - Tile halo calculations.
 - Serialization and canonical hashing.
+- Per-node CPU reference evaluators for pointwise grading nodes and the
+  separable Gaussian blur oracle, kept independent of the GPU renderer and
+  compared to GPU output within documented f32 tolerances.
+- Fixed composition oracles for exposure-after-contrast and
+  white-balance-after-saturation, plus a cross-platform geometry/mask-transform
+  conformance output that runs alongside `grading-mask-chain-v3`.
+- The versioned `performance-scenarios-v1` benchmark for 2K preview, repeated
+  preview, single-parameter change, and bounded-memory tiled export.
 - Error classification.
 
 ### 3.2 SDK contract tests

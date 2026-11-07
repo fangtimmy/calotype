@@ -7871,7 +7871,7 @@ mod tests {
         required_rgba8unorm_usages, source_region_for_target, srgb_decode, target_dimensions,
         validate_analysis_options,
     };
-    use crate::color::{oklab_to_rec2020_reference, rec2020_to, rec2020_to_oklab_reference};
+    use crate::color::{oklab_to_rec2020_reference, rec2020_to};
     use crate::source::Image;
     use crate::{
         BlackWhiteMixSettings, BlackWhitePointSettings, BlendMode, BrushMaskSettings, BrushStroke,
@@ -9834,6 +9834,100 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "run explicitly for the versioned performance scenario suite"]
+    fn performance_scenarios_v1_benchmark() {
+        const RUNS: usize = 7;
+
+        let engine = Engine::new().unwrap();
+        let preview_build = |exposure_amount: f32| {
+            let mut graph = Graph::new();
+            let source = graph.synthetic_pattern(3000, 2000).unwrap();
+            let image = graph.exposure(source, exposure_amount).unwrap();
+            let image = graph.contrast(image, 0.12).unwrap();
+            let output = graph.output(image, ColorSpace::Srgb).unwrap();
+            (graph, output)
+        };
+
+        let (warmup_graph, warmup_output) = preview_build(0.2);
+        let _warmup = engine
+            .render(&warmup_graph, warmup_output, Some(2048))
+            .unwrap();
+
+        let mut preview_samples = Vec::with_capacity(RUNS);
+        for index in 0..RUNS {
+            let (graph, output) = preview_build(0.2 + index as f32 * 0.01);
+            let frame = engine.render(&graph, output, Some(2048)).unwrap();
+            preview_samples.push(frame.render_time_ms());
+        }
+
+        let (cache_graph, cache_output) = preview_build(0.25);
+        engine
+            .render(&cache_graph, cache_output, Some(2048))
+            .unwrap();
+        let mut cache_hit_samples = Vec::with_capacity(RUNS);
+        for _ in 0..RUNS {
+            let frame = engine
+                .render(&cache_graph, cache_output, Some(2048))
+                .unwrap();
+            cache_hit_samples.push(frame.render_time_ms());
+        }
+
+        let mut leaf_samples = Vec::with_capacity(RUNS);
+        for index in 0..RUNS {
+            let mut graph = Graph::new();
+            let source = graph.synthetic_pattern(3000, 2000).unwrap();
+            let image = graph.exposure(source, 0.2 + index as f32 * 0.02).unwrap();
+            let image = graph.contrast(image, 0.12).unwrap();
+            let output = graph.output(image, ColorSpace::Srgb).unwrap();
+            let frame = engine.render(&graph, output, Some(2048)).unwrap();
+            leaf_samples.push(frame.render_time_ms());
+        }
+
+        let tiled_engine = Engine::with_memory_budget(24 * 1024 * 1024).unwrap();
+        let export_build = |exposure_amount: f32| {
+            let mut graph = Graph::new();
+            let source = graph.synthetic_pattern(2048, 1365).unwrap();
+            let image = graph.exposure(source, exposure_amount).unwrap();
+            let image = graph
+                .gaussian_blur(image, GaussianBlurSettings { sigma: 0.006 })
+                .unwrap();
+            let output = graph.output(image, ColorSpace::Srgb).unwrap();
+            (graph, output)
+        };
+        let (warmup_graph, warmup_output) = export_build(0.2);
+        let _warmup = tiled_engine
+            .render(&warmup_graph, warmup_output, None)
+            .unwrap();
+        let mut export_samples = Vec::with_capacity(RUNS);
+        let mut export_mode = None;
+        for index in 0..RUNS {
+            let (graph, output) = export_build(0.2 + index as f32 * 0.01);
+            let frame = tiled_engine.render(&graph, output, None).unwrap();
+            export_samples.push(frame.render_time_ms());
+            export_mode = Some(frame.diagnostics().execution_mode);
+        }
+
+        let adapter = engine.adapter_info();
+        let report = serde_json::json!({
+            "scenario": "performance-scenarios-v1",
+            "runs": RUNS,
+            "warmup_excluded": true,
+            "adapter": adapter.name,
+            "backend": adapter.backend,
+            "device_type": adapter.device_type,
+            "driver": adapter.driver,
+            "preview_2k_median_ms": median(&mut preview_samples),
+            "repeated_preview_median_ms": median(&mut cache_hit_samples),
+            "parameter_change_median_ms": median(&mut leaf_samples),
+            "tiled_export_median_ms": median(&mut export_samples),
+            "tiled_export_mode": export_mode.map(ExecutionMode::name),
+            "decode_readback_encode_note":
+                "decode and file encode are host-codec boundaries outside the GPU graph; readback is included in every rendered frame timing and has no separate GPU stage",
+        });
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    }
+
+    #[test]
     fn cache_reuses_siblings_and_only_recomputes_changed_downstream_nodes() {
         let engine = Engine::with_memory_budget(16 * 1024 * 1024).unwrap();
         let mut graph = Graph::new();
@@ -10584,90 +10678,6 @@ mod tests {
         pixel
     }
 
-    fn rgb_curve_reference(points: &[(f32, f32)], value: f32) -> f64 {
-        let points: Vec<(f64, f64)> = points
-            .iter()
-            .map(|(x, y)| (f64::from(*x), f64::from(*y)))
-            .collect();
-        let value = f64::from(value);
-        let first = points[0];
-        let second = points[1];
-        let segment = |left: (f64, f64), right: (f64, f64)| {
-            left.1 + (value - left.0) * (right.1 - left.1) / (right.0 - left.0)
-        };
-        if value <= first.0 {
-            return segment(first, second);
-        }
-        let last = points[points.len() - 1];
-        let previous = points[points.len() - 2];
-        if value >= last.0 {
-            return segment(previous, last);
-        }
-        for pair in points.windows(2) {
-            if value <= pair[1].0 {
-                return segment(pair[0], pair[1]);
-            }
-        }
-        last.1
-    }
-
-    fn oklch_cpu_reference(rgb: [f32; 3], settings: OklchAdjustSettings) -> [f32; 3] {
-        let lab = rec2020_to_oklab_reference(rgb);
-        let chroma = lab[1].hypot(lab[2]);
-        let hue = if chroma <= 1.0e-7 {
-            0.0
-        } else {
-            (lab[2].atan2(lab[1]).to_degrees() + 360.0).rem_euclid(360.0)
-        };
-        let adjusted_hue = (hue + settings.hue_shift).rem_euclid(360.0).to_radians();
-        let adjusted_chroma = chroma * settings.chroma_scale;
-        oklab_to_rec2020_reference([
-            lab[0] + settings.lightness_offset,
-            adjusted_chroma * adjusted_hue.cos(),
-            adjusted_chroma * adjusted_hue.sin(),
-        ])
-    }
-
-    fn hue_distance(left: f32, right: f32) -> f32 {
-        let delta = (left.rem_euclid(360.0) - right.rem_euclid(360.0)).abs();
-        delta.min(360.0 - delta)
-    }
-
-    fn hue_bands_cpu_reference(
-        rgb: [f32; 3],
-        bands: &[HueBandSettings; HUE_BAND_COUNT],
-    ) -> [f32; 3] {
-        let lab = rec2020_to_oklab_reference(rgb);
-        let chroma = lab[1].hypot(lab[2]);
-        if chroma <= 1.0e-7 {
-            return rgb;
-        }
-        let hue = (lab[2].atan2(lab[1]).to_degrees() + 360.0).rem_euclid(360.0);
-        let mut hue_shift = 0.0;
-        let mut chroma_scale = 0.0;
-        let mut lightness_offset = 0.0;
-        let mut total = 0.0;
-        for (index, band) in bands.iter().enumerate() {
-            let distance = hue_distance(hue, index as f32 * 45.0);
-            let weight = if distance >= 45.0 {
-                0.0
-            } else {
-                0.5 + 0.5 * (std::f32::consts::PI * distance / 45.0).cos()
-            };
-            hue_shift += band.hue_shift * weight;
-            chroma_scale += band.chroma_scale * weight;
-            lightness_offset += band.lightness_offset * weight;
-            total += weight;
-        }
-        let hue = (hue + hue_shift / total).to_radians();
-        let chroma = chroma * chroma_scale / total;
-        oklab_to_rec2020_reference([
-            lab[0] + lightness_offset / total,
-            chroma * hue.cos(),
-            chroma * hue.sin(),
-        ])
-    }
-
     #[test]
     fn tone_zones_scale_luminance_at_their_zones_and_preserve_neutrality() {
         let engine = Engine::new().unwrap();
@@ -10696,6 +10706,128 @@ mod tests {
         let adjusted = analyze_tone_pixel(&engine, colored, 0.37, ToneZone::Shadows, 0.5);
         for (actual, source) in adjusted.rgb_mean.into_iter().zip(colored) {
             assert!((actual - f64::from(source * 2.0)).abs() < 2.0e-5);
+        }
+    }
+
+    #[test]
+    fn pointwise_nodes_match_cpu_references() {
+        let engine = Engine::new().unwrap();
+        let samples = [
+            [0.05, 0.08, 0.12],
+            [0.18, 0.35, 0.71],
+            [-0.2, 0.1, 0.4],
+            [0.8, 1.5, -0.25],
+        ];
+        let alpha = 0.37;
+        let tolerance = 2.0e-5;
+
+        for rgb in samples {
+            let expected = crate::references::exposure(rgb, 0.4);
+            let actual = analyze_working_pixel(&engine, rgb, alpha, |graph, source| {
+                graph.exposure(source, 0.4).unwrap()
+            });
+            assert_rgb_close(&actual.rgb_mean, expected, tolerance, "exposure", rgb);
+
+            let expected = crate::references::white_balance(rgb, 5200.0, 8.0);
+            let actual = analyze_working_pixel(&engine, rgb, alpha, |graph, source| {
+                graph.white_balance(source, 5200.0, 8.0).unwrap()
+            });
+            assert_rgb_close(&actual.rgb_mean, expected, tolerance, "white balance", rgb);
+
+            let expected = crate::references::saturation(rgb, 0.8);
+            let actual = analyze_working_pixel(&engine, rgb, alpha, |graph, source| {
+                graph.saturation(source, 0.8).unwrap()
+            });
+            assert_rgb_close(&actual.rgb_mean, expected, tolerance, "saturation", rgb);
+
+            let expected = crate::references::contrast(rgb, 0.25);
+            let actual = analyze_working_pixel(&engine, rgb, alpha, |graph, source| {
+                graph.contrast(source, 0.25).unwrap()
+            });
+            assert_rgb_close(&actual.rgb_mean, expected, tolerance, "contrast", rgb);
+
+            let points = vec![(-1.0, -0.6), (0.0, 0.0), (1.0, 1.1)];
+            let expected = crate::references::log_tone_curve(rgb, &points);
+            let actual = analyze_working_pixel(&engine, rgb, alpha, |graph, source| {
+                graph.log_tone_curve(source, points.clone()).unwrap()
+            });
+            assert_rgb_close(&actual.rgb_mean, expected, tolerance, "log tone curve", rgb);
+
+            let expected = crate::references::black_white_point(rgb, 0.02, 0.95);
+            let actual = analyze_working_pixel(&engine, rgb, alpha, |graph, source| {
+                graph
+                    .black_white_point(
+                        source,
+                        BlackWhitePointSettings {
+                            black_point: 0.02,
+                            white_point: 0.95,
+                        },
+                    )
+                    .unwrap()
+            });
+            assert_rgb_close(
+                &actual.rgb_mean,
+                expected,
+                tolerance,
+                "black/white point",
+                rgb,
+            );
+
+            for zone in [
+                ToneZone::Blacks,
+                ToneZone::Shadows,
+                ToneZone::Highlights,
+                ToneZone::Whites,
+            ] {
+                let expected = crate::references::tone_zone(rgb, 0.5, zone);
+                let actual = analyze_working_pixel(&engine, rgb, alpha, |graph, source| {
+                    graph.tone_zone(source, zone, 0.5).unwrap()
+                });
+                assert_rgb_close(&actual.rgb_mean, expected, tolerance, "tone zone", rgb);
+            }
+
+            let weights = [0.2, 0.65, 0.15];
+            let expected = crate::references::black_white_mix(rgb, weights);
+            let actual = analyze_working_pixel(&engine, rgb, alpha, |graph, source| {
+                graph
+                    .black_white_mix(source, BlackWhiteMixSettings { weights })
+                    .unwrap()
+            });
+            assert_rgb_close(
+                &actual.rgb_mean,
+                expected,
+                tolerance,
+                "black/white mix",
+                rgb,
+            );
+
+            let expected = crate::references::exposure_then_contrast(rgb, 0.4, 0.25);
+            let actual = analyze_working_pixel(&engine, rgb, alpha, |graph, source| {
+                let exposed = graph.exposure(source, 0.4).unwrap();
+                graph.contrast(exposed, 0.25).unwrap()
+            });
+            assert_rgb_close(
+                &actual.rgb_mean,
+                expected,
+                tolerance,
+                "exposure -> contrast",
+                rgb,
+            );
+        }
+    }
+
+    fn assert_rgb_close(
+        actual: &[f64],
+        expected: [f32; 3],
+        tolerance: f64,
+        label: &str,
+        input: [f32; 3],
+    ) {
+        for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                (actual - f64::from(expected)).abs() < tolerance,
+                "{label} {input:?} channel {index}: {actual} != {expected}"
+            );
         }
     }
 
@@ -10835,9 +10967,9 @@ mod tests {
                 graph.rgb_curve(source, settings.clone()).unwrap()
             });
             let expected = [
-                rgb_curve_reference(&settings.red, rgb[0]),
-                rgb_curve_reference(&settings.green, rgb[1]),
-                rgb_curve_reference(&settings.blue, rgb[2]),
+                crate::references::rgb_curve(&settings.red, rgb[0]),
+                crate::references::rgb_curve(&settings.green, rgb[1]),
+                crate::references::rgb_curve(&settings.blue, rgb[2]),
             ];
             for (actual, expected) in actual.rgb_mean.into_iter().zip(expected) {
                 assert!(
@@ -10952,7 +11084,7 @@ mod tests {
             let actual = analyze_working_pixel(&engine, rgb, 0.37, |graph, source| {
                 graph.oklch_adjust(source, settings).unwrap()
             });
-            let expected = oklch_cpu_reference(rgb, settings);
+            let expected = crate::references::oklch_adjust(rgb, settings);
             for (actual, expected) in actual.rgb_mean.into_iter().zip(expected) {
                 assert!(
                     (actual - f64::from(expected)).abs() < 3.0e-5,
@@ -10977,7 +11109,7 @@ mod tests {
         let center_actual = analyze_working_pixel(&engine, center_rgb, 0.37, |graph, source| {
             graph.hue_bands(source, center_bands).unwrap()
         });
-        let center_expected = hue_bands_cpu_reference(center_rgb, &center_bands);
+        let center_expected = crate::references::hue_bands(center_rgb, &center_bands);
         for (actual, expected) in center_actual.rgb_mean.into_iter().zip(center_expected) {
             assert!((actual - f64::from(expected)).abs() < 3.0e-5);
         }
@@ -11002,7 +11134,7 @@ mod tests {
         let midpoint_actual = analyze_working_pixel(&engine, midpoint_rgb, 1.0, |graph, source| {
             graph.hue_bands(source, midpoint_bands).unwrap()
         });
-        let midpoint_expected = hue_bands_cpu_reference(midpoint_rgb, &midpoint_bands);
+        let midpoint_expected = crate::references::hue_bands(midpoint_rgb, &midpoint_bands);
         for (actual, expected) in midpoint_actual.rgb_mean.into_iter().zip(midpoint_expected) {
             assert!((actual - f64::from(expected)).abs() < 3.0e-5);
         }
@@ -11015,7 +11147,7 @@ mod tests {
         let wrap_actual = analyze_working_pixel(&engine, wrap_rgb, 1.0, |graph, source| {
             graph.hue_bands(source, wrap_bands).unwrap()
         });
-        let wrap_expected = hue_bands_cpu_reference(wrap_rgb, &wrap_bands);
+        let wrap_expected = crate::references::hue_bands(wrap_rgb, &wrap_bands);
         for (actual, expected) in wrap_actual.rgb_mean.into_iter().zip(wrap_expected) {
             assert!((actual - f64::from(expected)).abs() < 3.0e-5);
         }
@@ -11024,7 +11156,7 @@ mod tests {
             let actual = analyze_working_pixel(&engine, rgb, 0.37, |graph, source| {
                 graph.hue_bands(source, wrap_bands).unwrap()
             });
-            let expected = hue_bands_cpu_reference(rgb, &wrap_bands);
+            let expected = crate::references::hue_bands(rgb, &wrap_bands);
             for (actual, expected) in actual.rgb_mean.into_iter().zip(expected) {
                 assert!(
                     (actual - f64::from(expected)).abs() < 3.0e-5,

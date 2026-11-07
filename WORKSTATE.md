@@ -308,36 +308,31 @@ Iterate toward a general, cross-platform professional RAW grading engine:
 
 ## Current Wave
 
-- B10 Wave 2 (`B10.3`, double-sized) is complete in commit `9c6ae96`, has
-  passed the complete portable gate, and is accepted by GitHub Actions run
-  [`42320039467`](https://github.com/fangtimmy/calotype/actions/runs/42320039467).
-  With this final B10 wave, the B10 milestone is complete and B11 is `Next`.
-- `geometry.crop` v1, `geometry.rotate` v1, and `geometry.scale` v1 create
-  upright coordinate frames while preserving node-local definition dimensions
-  and the shared preview/export execution schedule. Crop snaps normalized
-  round-half-up bounds to pixels, rotation expands to its bounding box with
-  transparent outside corners, scale maps the full frame, and all three share
-  one manual scene-linear bilinear `Rgba32Float` kernel with edge clamp and no
-  RGB or alpha clipping.
-- `mask.transform` v1 binds masks to an explicit destination image frame. It
-  composes the exact source-to-target affine path through crop/rotate/scale,
-  samples `R32Float` coverage once, clamps in-frame coverage to `0..=1`, and
-  rejects reverse, unrelated, or implicit frame changes. Blends, composites,
-  and mask combinations require matching frame identity, not just equal
-  dimensions.
-- `resource.mask` advances to node version 2 because it now serializes an
-  explicit coordinate-frame image input. `output.display` remains version 2;
-  the new geometry nodes and `mask.transform` are version 1.
-- Contiguous geometry nodes compose into one affine sample. A pointwise or
-  grading node between them ends the fused geometry run, so geometry is never
-  silently fused across a nonlinear operation.
+- B11 Wave 1 (`B11.1` + `B11.2`) is implemented and pending the single
+  portable gate. B11 remains `Next`; only the final B11 wave closes the
+  milestone.
+- `crates/calotype-core/src/references.rs` adds independent per-node CPU
+  reference evaluators for exposure, white balance, saturation, contrast,
+  log-luminance tone curve, black/white point, tone zones, RGB curve,
+  OKLCh adjustment, hue bands, black/white mix, and separable Gaussian blur.
+  The module is test-only and does not build a second CPU DAG renderer.
+- Fixed composition oracles cover exposure-after-contrast and
+  white-balance-after-saturation. A new GPU-vs-CPU test compares all pointwise
+  nodes within `2e-5` on synthetic single-pixel fixtures.
+- The grading-mask-chain-v3 conformance fixture gains a cross-platform
+  geometry output (crop, rotate, scale, explicit mask transform, and blend),
+  compared with the existing bounded cross-backend tolerances.
+- A versioned `performance-scenarios-v1` benchmark reports seven-run medians
+  for 2K preview, repeated preview, single-parameter change, and bounded-memory
+  tiled export, with adapter/backend/driver identity and a documented
+  decode/readback/encode boundary note.
 
 ## Next Batch
 
 The authoritative execution queue is [PLAN.md](PLAN.md). The next wave is
-`B11.1` + `B11.2`: per-node CPU references plus fixed composition oracles,
-followed by golden conformance and benchmark suite work. No second general CPU
-DAG renderer is introduced.
+`B11.3` + `B11.4`: fuzz targets for file probing, metadata, graph JSON, ICC,
+and LUT parsing, then device-loss and out-of-memory behavior tests where the
+backend permits deterministic simulation.
 
 ## Verification
 
@@ -355,6 +350,16 @@ uv run pytest -q
 
 Latest batch verification:
 
+- B11 Wave 1 focused Rust tests: `references` (3), `pointwise_nodes_match_cpu_references` (1),
+  and `performance_scenarios_v1_benchmark` (1, ignored) pass. The benchmark
+  reports, on Intel UHD 630/Vulkan debug: 2K preview `29.070 ms`, repeated
+  preview `5.241 ms`, parameter change `5.376 ms`, and tiled export
+  `761.260 ms` in `tiled` mode; these are debug-profile diagnostics, not CI
+  budgets.
+- `tests/conformance/render_fixture.py` generates the new geometry output and
+  full manifest locally; the geometry output uses bounded (non-strict)
+  cross-platform analysis because bilinear sampling and transparent rotation
+  corners are backend-sensitive.
 - B10 Wave 2 local portable gate: 157 Rust tests passed with two ignored
   benchmarks, Clippy with `-D warnings`, Ruff check/format, release extension
   rebuild, and 49 Python tests passed.

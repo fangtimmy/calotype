@@ -60,7 +60,7 @@ Statuses are `Next`, `Pending`, `Complete`, or `Blocked`. Exactly one incomplete
 milestone may be `Next`; later milestones are promoted only after the current
 milestone is accepted.
 
-Active execution slice: `B11.1` (Wave 1; starts once the B10 acceptance run passes).
+Active execution slice: `B11.3` (Wave 2).
 
 ## Milestone A: general execution core
 
@@ -427,6 +427,22 @@ provides a real distortion model and calibration metadata.
 ## Milestone C: verification and release
 
 ### B11: Conformance and performance suite
+
+Implementation waves:
+
+- `B11.1` (Wave 1, Complete): Add independent per-node CPU reference evaluators for the
+  grading, spatial, and geometry nodes already shipped, plus a small set of
+  fixed composition oracles. These are test/documentation references only; they
+  must not grow into a second general-purpose CPU DAG renderer with scheduling,
+  masks, caches, or color management.
+- `B11.2` (Wave 1, Complete): Add golden cross-platform conformance cases and documented
+  tolerances, then add versioned benchmark scenarios covering decode, 2K
+  preview, cache hit, parameter change, tiled export, readback, and encode.
+- `B11.3` (Wave 2): Add fuzz targets for file probing, metadata, graph JSON,
+  ICC, and LUT parsing. Untrusted input must not panic across the native
+  boundary.
+- `B11.4` (Wave 2): Add device-loss and out-of-memory behavior tests where the
+  backend permits deterministic simulation.
 
 Scope:
 

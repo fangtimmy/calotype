@@ -14,6 +14,8 @@ mod graph_schema;
 mod lut;
 mod raster_mask;
 mod raw;
+#[cfg(test)]
+mod references;
 mod render;
 mod source;
 
